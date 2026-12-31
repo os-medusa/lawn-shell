@@ -1,0 +1,399 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Causal contract tests based on Lawn Compositor 3b2dad0c87e13a240acd3f4da1e8bd651538a321:
+// notification.rs, notification_models.rs, notification_server.rs, notification_popups.rs.
+use super::*;
+
+fn n(sender: &str, app: &str, title: &str) -> Notification {
+    Notification {
+        service: sender.into(),
+        app_name: app.into(),
+        summary: title.into(),
+        ..Notification::default()
+    }
+}
+
+fn submit(
+    s: &mut NotificationState,
+    n: Notification,
+    replaces: u32,
+    policy: Policy,
+    ms: u64,
+) -> (u32, Vec<Event>) {
+    s.notify(n, replaces, policy, ms as i64, ms).unwrap()
+}
+
+fn ids(s: &NotificationState) -> Vec<u32> {
+    s.banners().map(|n| n.id).collect()
+}
+fn closed(events: &[Event], id: u32, reason: CloseReason) -> bool {
+    events.contains(&Event::Closed { id, reason })
+}
+fn center() -> Policy {
+    Policy {
+        application_mode: ApplicationMode::CenterOnly,
+        ..Policy::default()
+    }
+}
+
+#[test]
+fn default_fields_grouping_and_action_pairs() {
+    let mut note = Notification::default();
+    assert_eq!(
+        (note.id, note.timeout, note.urgency, note.value),
+        (0, -1, 1, -1)
+    );
+    note.app_name = "ÄPP".into();
+    assert_eq!(note.application_key(), "äpp");
+    note.desktop_entry = "org.Example.App".into();
+    assert_eq!(note.group_key(), "org.Example.App");
+    note.app_name.clear();
+    note.desktop_entry.clear();
+    note.app_icon = "fallback".into();
+    assert_eq!(note.group_key(), "fallback");
+    note.actions = ["default", "Activate", "read", "Read now", "ignored"]
+        .map(str::to_owned)
+        .to_vec();
+    assert!(note.has_action("default"));
+    assert!(note.has_action("read"));
+    assert!(!note.has_action("Read now"));
+    assert!(!note.has_action("ignored"));
+    assert_eq!(
+        note.action_list(),
+        [Action {
+            key: "read".into(),
+            label: "Read now".into()
+        }]
+    );
+}
+
+#[test]
+fn sender_scoped_repetition_and_replacement_have_exact_window() {
+    let mut s = NotificationState::default();
+    let (a, _) = submit(&mut s, n(":1.1", "App", "Some"), 0, Policy::default(), 0);
+    let (again, ev) = submit(&mut s, n(":1.1", "App", "Some"), 0, Policy::default(), 999);
+    assert_eq!(again, a);
+    assert!(ev.is_empty());
+    let (b, _) = submit(&mut s, n(":1.1", "App", "Some"), 0, Policy::default(), 1000);
+    assert_ne!(b, a);
+    let (c, _) = submit(&mut s, n(":1.2", "App", "Some"), b, Policy::default(), 1001);
+    assert_ne!(c, b);
+    assert_eq!(s.revoke(":1.2", a), None);
+    let generation = s.banner_generation(b).unwrap();
+    let (replacement, ev) = submit(
+        &mut s,
+        n(":1.1", "App", "Changed"),
+        b,
+        Policy::default(),
+        1002,
+    );
+    assert_eq!(b, replacement);
+    assert!(
+        matches!(&ev[..], [Event::Replaced(v)] if v.summary=="Changed" && v.created==Some(1000) && v.updated==Some(1002))
+    );
+    assert_ne!(s.banner_generation(b), Some(generation));
+    assert!(s.dismiss_banner(b, generation).is_empty());
+    assert_eq!(ids(&s), [a, b, c]);
+    let events = s.revoke(":1.1", b).unwrap();
+    assert!(closed(&events, b, CloseReason::Revoked));
+    assert_eq!(s.revoke(":1.1", b), None);
+    assert_eq!(ids(&s), [a, c]);
+}
+
+#[test]
+fn repeat_window_uses_monotonic_not_wall_clock_and_foreign_equal_payload_never_aliases() {
+    let mut s = NotificationState::default();
+    let (a, _) = s
+        .notify(n(":1.1", "App", "A"), 0, Policy::default(), 9000, 100)
+        .unwrap();
+    let (b, _) = s
+        .notify(n(":1.1", "App", "A"), 0, Policy::default(), -9000, 1099)
+        .unwrap();
+    assert_eq!(a, b);
+    let (c, _) = s
+        .notify(n(":1.2", "App", "A"), 0, Policy::default(), -9000, 1100)
+        .unwrap();
+    assert_ne!(a, c);
+}
+
+#[test]
+fn cap_expires_oldest_only_and_history_is_inert() {
+    let mut s = NotificationState::default();
+    for i in 0..5 {
+        let mut note = n(":1.1", "App", &i.to_string());
+        note.actions = vec!["read".into(), "Read".into()];
+        submit(&mut s, note, 0, Policy::default(), i);
+    }
+    let (_, events) = submit(&mut s, n(":1.1", "App", "5"), 0, Policy::default(), 5);
+    assert_eq!(ids(&s), [2, 3, 4, 5, 6]);
+    assert!(closed(&events, 1, CloseReason::Expired));
+    assert_eq!(s.history().len(), 1);
+    assert!(s.history()[0].actions.is_empty());
+    assert_eq!(s.revoke(":1.1", 1), None);
+}
+
+#[test]
+fn dnd_center_off_critical_and_lock_have_distinct_policies() {
+    let mut s = NotificationState::default();
+    let dnd = Policy {
+        do_not_disturb: true,
+        ..Policy::default()
+    };
+    let (a, _) = submit(&mut s, n(":1.1", "A", "A"), 0, dnd, 0);
+    assert!(ids(&s).is_empty());
+    assert_eq!(s.history()[0].id, a);
+    let mut critical = n(":1.1", "B", "Critical");
+    critical.urgency = 2;
+    let (b, _) = submit(&mut s, critical.clone(), 0, dnd, 1);
+    assert_eq!(ids(&s), [b]);
+    let off = Policy {
+        application_mode: ApplicationMode::Off,
+        ..Policy::default()
+    };
+    let (c, _) = submit(&mut s, critical.clone(), 0, off, 2);
+    assert_ne!(c, b);
+    assert_eq!(s.revoke(":1.1", c), None);
+    let ev = s.set_suppressed(true);
+    assert!(closed(&ev, b, CloseReason::Expired));
+    assert!(ids(&s).is_empty());
+    let (d, _) = submit(&mut s, critical, 0, Policy::default(), 3);
+    assert!(ids(&s).is_empty());
+    assert_eq!(s.history()[0].id, d);
+    s.set_suppressed(false);
+    assert!(ids(&s).is_empty());
+}
+
+#[test]
+fn expiration_only_visible_unhovered_starts_and_restarts_full_interval() {
+    let mut s = NotificationState::default();
+    let mut note = n(":1.1", "App", "A");
+    note.timeout = 1;
+    let (id, _) = submit(&mut s, note, 0, Policy::default(), 0);
+    let g = s.banner_generation(id).unwrap();
+    assert!(s.tick(9000).is_empty());
+    s.set_banner_visible(id, g, true, 9000);
+    assert!(s.tick(11999).is_empty());
+    s.set_banner_hovered(id, g, true, 11999);
+    assert!(s.tick(20000).is_empty());
+    s.set_banner_hovered(id, g, false, 20000);
+    assert!(s.tick(22999).is_empty());
+    assert!(closed(&s.tick(23000), id, CloseReason::Expired));
+}
+
+#[test]
+fn replacement_changes_timer_only_for_summary_body_value_and_timer_flags() {
+    let mut s = NotificationState::default();
+    let (id, _) = submit(&mut s, n(":1.1", "App", "A"), 0, Policy::default(), 0);
+    let g = s.banner_generation(id).unwrap();
+    s.set_banner_visible(id, g, true, 0);
+    let mut note = n(":1.1", "App", "A");
+    note.app_icon = "new".into();
+    submit(&mut s, note.clone(), id, Policy::default(), 1000);
+    let g2 = s.banner_generation(id).unwrap();
+    assert_ne!(g, g2);
+    // Stale hover cannot suppress current timer.
+    s.set_banner_hovered(id, g, true, 1100);
+    assert!(s.tick(6999).is_empty());
+    assert!(closed(&s.tick(7000), id, CloseReason::Expired));
+    let (id, _) = submit(&mut s, note.clone(), 0, Policy::default(), 8000);
+    let g = s.banner_generation(id).unwrap();
+    s.set_banner_visible(id, g, true, 8000);
+    note.value = 10;
+    submit(&mut s, note.clone(), id, Policy::default(), 10000);
+    assert!(s.tick(15000).is_empty());
+    assert!(s.tick(16999).is_empty());
+    assert!(closed(&s.tick(17000), id, CloseReason::Expired));
+}
+
+#[test]
+fn persistent_timeout_and_urgency_override_timer() {
+    let mut s = NotificationState::default();
+    let mut a = n(":1.1", "App", "A");
+    a.timeout = 0;
+    let mut b = n(":1.1", "App", "B");
+    b.timeout = 100;
+    b.urgency = 2;
+    let (a, _) = submit(&mut s, a, 0, Policy::default(), 0);
+    let (b, _) = submit(&mut s, b, 0, Policy::default(), 1);
+    for id in [a, b] {
+        let g = s.banner_generation(id).unwrap();
+        s.set_banner_visible(id, g, true, 10);
+    }
+    assert!(s.tick(u64::MAX).is_empty());
+}
+
+#[test]
+fn action_click_is_exact_current_pair_key_then_close_and_not_repeated() {
+    let mut s = NotificationState::default();
+    let mut a = n(":1.1", "App", "A");
+    a.actions = vec!["open".into(), "Open".into()];
+    let (id, _) = submit(&mut s, a, 0, Policy::default(), 0);
+    let g = s.banner_generation(id).unwrap();
+    assert!(s.invoke_banner_action(id, g, "Open").is_empty());
+    assert_eq!(
+        s.invoke_banner_action(id, g, "open"),
+        [
+            Event::ActionInvoked {
+                id,
+                key: "open".into()
+            },
+            Event::Closed {
+                id,
+                reason: CloseReason::DismissedByUser
+            }
+        ]
+    );
+    assert!(s.invoke_banner_action(id, g, "open").is_empty());
+    assert!(s.history().is_empty());
+}
+
+#[test]
+fn history_groups_move_to_front_replace_exact_id_and_bound() {
+    let mut s = NotificationState::default();
+    let (a, _) = submit(&mut s, n(":1.1", "A", "a"), 0, center(), 0);
+    submit(&mut s, n(":1.1", "B", "b"), 0, center(), 1);
+    submit(&mut s, n(":1.1", "A", "c"), 0, center(), 2);
+    let summaries = |s: &NotificationState| {
+        s.history()
+            .iter()
+            .map(|n| n.summary.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(summaries(&s), ["c", "a", "b"]);
+    let history_token = s.history_generation();
+    submit(&mut s, n(":1.1", "A", "updated"), a, center(), 3);
+    assert_eq!(summaries(&s), ["updated", "c", "b"]);
+    assert!(s.remove_history(history_token, &[0]).is_empty());
+    let generation = s.history_generation();
+    assert!(!s.remove_history(generation, &[1, 1, usize::MAX]).is_empty());
+    assert_eq!(summaries(&s), ["updated", "b"]);
+    for i in 0..201 {
+        submit(&mut s, n(":1.1", "C", &i.to_string()), 0, center(), 100 + i);
+    }
+    assert_eq!(s.history().len(), HISTORY_LIMIT);
+    assert_eq!(s.history()[0].summary, "200");
+    let history_token = s.history_generation();
+    s.clear_history(history_token);
+    assert!(s.history().is_empty());
+}
+
+#[test]
+fn stored_history_is_grouped_capped_and_never_has_live_authority() {
+    let mut s = NotificationState::default();
+    let mut a = n(":1.1", "A", "a");
+    a.id = 99;
+    a.actions = vec!["open".into(), "Open".into()];
+    let b = n(":1.1", "B", "b");
+    let c = n(":1.1", "A", "c");
+    s.replace_history(vec![a, b, c]);
+    assert_eq!(
+        s.history()
+            .iter()
+            .map(|n| n.summary.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "c", "b"]
+    );
+    assert!(
+        s.history()
+            .iter()
+            .all(|n| n.id == 0 && n.actions.is_empty())
+    );
+    assert_eq!(s.revoke(":1.1", 99), None);
+}
+
+#[test]
+fn center_live_bound_closes_evicted_and_removed_once_but_revoke_preserves_inert_history() {
+    let mut s = NotificationState::default();
+    let (first, _) = submit(&mut s, n(":1.1", "A", "0"), 0, center(), 0);
+    for i in 1..HISTORY_LIMIT {
+        submit(
+            &mut s,
+            n(":1.1", "A", &i.to_string()),
+            0,
+            center(),
+            i as u64,
+        );
+    }
+    let (last, events) = submit(&mut s, n(":1.2", "A", "last"), 0, center(), 999);
+    assert!(closed(&events, first, CloseReason::Expired));
+    assert_eq!(s.revoke(":1.1", first), None);
+    let token = s.history_generation();
+    let second = s.history()[1].id;
+    let events = s.remove_history(token, &[0, 0, 1]);
+    assert!(closed(&events, last, CloseReason::DismissedByUser));
+    assert!(closed(&events, second, CloseReason::DismissedByUser));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, Event::Closed { .. }))
+            .count(),
+        2
+    );
+    assert_eq!(s.revoke(":1.2", last), None);
+    let id = s.history()[0].id;
+    let events = s.revoke(":1.1", id).unwrap();
+    assert!(closed(&events, id, CloseReason::Revoked));
+    assert_eq!(s.history()[0].id, id);
+    let generation = s.history_generation();
+    let events = s.remove_history(generation, &[0]);
+    assert_eq!(events, [Event::HistoryChanged]);
+}
+
+#[test]
+fn off_replaces_same_owner_without_mutating_current_banner_or_its_generation() {
+    let mut s = NotificationState::default();
+    let (id, _) = submit(&mut s, n(":1.1", "App", "old"), 0, Policy::default(), 0);
+    let generation = s.banner_generation(id);
+    let off = Policy {
+        application_mode: ApplicationMode::Off,
+        ..Policy::default()
+    };
+    let (new, events) = submit(&mut s, n(":1.1", "App", "new"), id, off, 1);
+    assert_eq!(new, id);
+    assert!(events.is_empty());
+    assert_eq!(s.open(id).unwrap().summary, "old");
+    assert_eq!(s.banner_generation(id), generation);
+}
+
+#[test]
+fn id_exhaustion_fail_closed_no_zero_wrap_missing_sender_no_mutation() {
+    let mut s = NotificationState {
+        next_id: Some(u32::MAX),
+        ..NotificationState::default()
+    };
+    assert_eq!(
+        s.notify(n("", "App", "A"), 0, Policy::default(), 0, 0),
+        Err(NotifyError::MissingSender)
+    );
+    let (last, _) = submit(&mut s, n(":1.1", "App", "A"), 0, Policy::default(), 0);
+    assert_eq!(last, u32::MAX);
+    assert_eq!(
+        s.notify(n(":1.1", "App", "B"), 0, Policy::default(), 1, 1),
+        Err(NotifyError::IdExhausted)
+    );
+    let (replacement, _) = submit(&mut s, n(":1.1", "App", "C"), last, Policy::default(), 2);
+    assert_eq!(replacement, last);
+    assert_eq!(
+        s.revoke(":1.1", last).unwrap(),
+        [Event::Closed {
+            id: last,
+            reason: CloseReason::Revoked
+        }]
+    );
+    assert_eq!(
+        s.notify(n(":1.1", "App", "D"), 0, Policy::default(), 3, 3),
+        Err(NotifyError::IdExhausted)
+    );
+}
+
+#[test]
+fn center_promoted_to_banner_cannot_be_closed_by_stale_history_click() {
+    let mut s = NotificationState::default();
+    let (id, _) = submit(&mut s, n(":1.1", "App", "history"), 0, center(), 0);
+    let old = s.history_generation();
+    let (same, events) = submit(&mut s, n(":1.1", "App", "banner"), id, Policy::default(), 1);
+    assert_eq!(same, id);
+    assert!(events.contains(&Event::HistoryChanged));
+    assert!(s.remove_history(old, &[0]).is_empty());
+    assert!(s.history().is_empty());
+    assert_eq!(ids(&s), [id]);
+}
