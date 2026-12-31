@@ -5,3 +5,5 @@ pub mod model;
 pub mod presentation;
 #[cfg(feature = "gui")]
 pub mod view;
+
+pub mod roster_v3;

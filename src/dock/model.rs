@@ -6,7 +6,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-const MAX_TASKS: usize = 512;
+pub(super) const MAX_TASKS: usize = 512;
 const MAX_PINS: usize = 128;
 const MAX_APPS: usize = 4096;
 const MAX_TEXT: usize = 512;
@@ -255,7 +255,7 @@ impl DockModel {
         self.pending = Some(ticket);
         Some(ticket)
     }
-    fn owns_pending(&self, ticket: RefreshTicket) -> bool {
+    pub(super) fn owns_pending(&self, ticket: RefreshTicket) -> bool {
         self.unlocked
             && self.scope == Some(ticket.scope)
             && self.observation_route == ObservationRoute::OneShot
