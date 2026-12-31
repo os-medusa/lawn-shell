@@ -49,10 +49,17 @@ pub mod frame_assets;
 
 pub mod group_clear;
 
-// Detached proof reducer for the future trusted #16 adapter. No native host
-// can mint these observations on the current pinned GPUI/Toolkit runtime.
+// Detached proof reducer for the future trusted #16 adapter. The optional
+// native feedback seam below does not supply the missing host authority.
 #[allow(
     dead_code,
     reason = "Future authenticated content-presentation adapter is intentionally unwired"
 )]
 mod content_gate;
+
+#[cfg(feature = "native-frame-presentation")]
+#[allow(
+    dead_code,
+    reason = "Optional native content feedback is intentionally unwired"
+)]
+mod native_frame_presentation;

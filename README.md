@@ -42,7 +42,7 @@ The migration is based on the reviewed Lawn Compositor snapshot `3b2dad0c87e13a2
 ## Build and run
 
 The workspace pins Rust 1.100.1 and Lawn Toolkit 6ba55a8. Ordinary builds use
-stock GPUI Fast 0.1.24; native frame feedback is not enabled. On Linux with the
+stock GPUI Fast 0.1.24; native frame feedback is not enabled by default. On Linux with the
 standard GPUI Fast Wayland build dependencies installed:
 
 ```sh
@@ -55,6 +55,9 @@ cargo run --locked -- --version
 ```
 
 For the optional original native short-date formatter, install ICU4C development files and pkg-config (Debian/Ubuntu: `libicu-dev`, `pkg-config`), then run `cargo build --locked --features native-locale`. Its deterministic native tests use `TZ=UTC LC_ALL=C cargo test --locked --no-default-features --features native-locale`.
+
+The optional, unmounted [native frame feedback adapter](docs/native-frame-presentation.md)
+requires explicitly prepared GPUI overlays. Ordinary builds do not use them.
 
 The executable currently exposes help and version only. The module service
 can be exercised with isolated fixtures; normal startup is deliberately not
