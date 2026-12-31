@@ -366,3 +366,42 @@ fn slider_source_math_and_one_shot_power_review() {
     );
     assert!(d.finish(logout, true).is_none());
 }
+
+#[test]
+fn passive_bluetooth_remains_visible_without_power_or_device_action_and_clears_pending() {
+    let mut c = shown();
+    assert!(action(&mut c, Intent::Tile(Tile::Bluetooth), 1).is_some());
+    assert!(current(&c).pending_bluetooth.is_some());
+    let mut passive = observed();
+    passive.bluetooth.as_mut().unwrap().read_only = true;
+    c.observe(passive, 2).unwrap();
+    let frame = current(&c);
+    assert!(frame.pending_bluetooth.is_none());
+    let card = frame.view.card(Tile::Bluetooth).unwrap();
+    assert_eq!(card.checked, Some(true));
+    assert!(!card.enabled);
+    assert!(action(&mut c, Intent::Tile(Tile::Bluetooth), 3).is_none());
+    assert!(action(&mut c, Intent::OpenDetail(Detail::Bluetooth), 4).is_some());
+    let frame = current(&c);
+    let detail = frame.detail.unwrap();
+    assert_eq!(detail.switch, Some((false, true)));
+    assert!(detail.known && detail.body_visible);
+    assert_eq!(detail.rows.len(), 1);
+    assert!(detail.rows[0].active);
+    assert!(!detail.rows[0].enabled);
+    assert!(
+        detail
+            .labels
+            .iter()
+            .any(|label| label == "Controls unavailable")
+    );
+    assert!(action(&mut c, Intent::Toggle(false), 5).is_none());
+    assert!(
+        action(
+            &mut c,
+            Intent::Row(RowAction::Bluetooth("/org/bluez/hci0/dev_AA".into())),
+            6
+        )
+        .is_none()
+    );
+}

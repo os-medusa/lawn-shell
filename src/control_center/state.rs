@@ -97,6 +97,9 @@ impl Default for BluetoothDevice {
 pub struct BluetoothState {
     pub available: bool,
     pub enabled: bool,
+    /// A passive BlueZ observation carries no pairing/power/connect owner.
+    /// Keep the actual values visible without authorizing any controls.
+    pub read_only: bool,
     pub devices: Vec<BluetoothDevice>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

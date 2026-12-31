@@ -610,10 +610,12 @@ impl ObservationBook {
     pub fn cancel_read(&mut self, ticket: ReadTicket) -> Result<bool, BookError> {
         self.finish_read(ticket, Update::Unavailable(ticket.owner.domain))
     }
+    pub(super) fn ticket_current(&self, ticket: ReadTicket) -> bool {
+        self.current(ticket.owner)
+            && self.slots[ticket.owner.domain.index()].pending == Some(ticket)
+    }
     pub fn finish_read(&mut self, ticket: ReadTicket, update: Update) -> Result<bool, BookError> {
-        if !self.current(ticket.owner)
-            || self.slots[ticket.owner.domain.index()].pending != Some(ticket)
-        {
+        if !self.ticket_current(ticket) {
             return Ok(false);
         }
         // Consume before validation, even if an exact reply is malformed.

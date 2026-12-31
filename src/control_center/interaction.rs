@@ -338,7 +338,7 @@ impl ControlCenter {
                     .observed
                     .bluetooth
                     .as_ref()
-                    .is_none_or(|b| !b.available || b.enabled == target))
+                    .is_none_or(|b| !b.available || b.read_only || b.enabled == target))
         {
             self.bluetooth_pending = None;
         }
@@ -426,7 +426,7 @@ impl ControlCenter {
     }
     fn bluetooth(&mut self, value: bool, now: u64) -> Option<Dispatch> {
         let b = self.observed.bluetooth.as_ref()?;
-        if !b.available || b.enabled == value || self.bluetooth_pending.is_some() {
+        if !b.available || b.read_only || b.enabled == value || self.bluetooth_pending.is_some() {
             return None;
         }
         self.bluetooth_pending = Some((value, now.checked_add(BLUETOOTH_PENDING_MS)?));
@@ -757,13 +757,11 @@ impl ControlCenter {
                 Some(Dispatch::framework(plan.request))
             }
             RowAction::Bluetooth(path) => {
-                let d = self
-                    .observed
-                    .bluetooth
-                    .as_ref()?
-                    .devices
-                    .iter()
-                    .find(|d| d.path == path)?;
+                let state = self.observed.bluetooth.as_ref()?;
+                if state.read_only {
+                    return None;
+                }
+                let d = state.devices.iter().find(|d| d.path == path)?;
                 Some(Dispatch::framework(F::SetBluetoothDeviceConnected {
                     path,
                     connected: !d.connected,

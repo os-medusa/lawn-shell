@@ -48,6 +48,7 @@ pub(super) fn observed() -> ServiceState {
         bluetooth: Some(BluetoothState {
             available: true,
             enabled: true,
+            read_only: false,
             devices: vec![BluetoothDevice {
                 path: "/org/bluez/hci0/dev_AA".into(),
                 name: "Headphones".into(),

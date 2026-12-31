@@ -284,7 +284,13 @@ impl ViewState {
                     .unwrap_or("Unavailable")
                     .into(),
             ),
-            card(Tile::Bluetooth, bluetooth, bt, bt.is_some(), on_off(bt)),
+            card(
+                Tile::Bluetooth,
+                bluetooth,
+                bt,
+                bt.is_some() && s.bluetooth.as_ref().is_some_and(|b| !b.read_only),
+                on_off(bt),
+            ),
             card(
                 Tile::DarkMode,
                 true,
@@ -512,7 +518,10 @@ impl PanelState {
             Detail::Bluetooth => {
                 if let Some(b) = &s.bluetooth {
                     view.known = true;
-                    view.switch = Some((b.available, b.enabled));
+                    view.switch = Some((b.available && !b.read_only, b.enabled));
+                    if b.read_only {
+                        view.labels.push("Controls unavailable".into());
+                    }
                     for d in &b.devices {
                         let mut row = PanelRow::new(
                             RowAction::Bluetooth(d.path.clone()),
@@ -522,7 +531,7 @@ impl PanelState {
                         row.active = d.connected;
                         row.bold = d.connected;
                         row.busy = d.busy;
-                        row.enabled = b.available && b.enabled && !d.busy;
+                        row.enabled = b.available && b.enabled && !d.busy && !b.read_only;
                         if d.battery_percentage >= 0 {
                             row.trailing = format!("{}%", d.battery_percentage);
                         }
