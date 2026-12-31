@@ -7,7 +7,9 @@ use super::{
     markup::{ProjectionLimits, project_body},
     model::Notification,
     presentation::{BannerKey, CARD_WIDTH, CentreEntry, FramePin, GAP, Stack, centre_entries},
+    thumbnails::{RowImages, ThumbnailSnapshot},
 };
+use gpui::{AnyElement, ObjectFit, RenderImage, StyledImage, img};
 use gpui::{
     App, Div, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
     Window, div, px,
@@ -23,7 +25,7 @@ use lawn_toolkit::ui::{
     icon::{Icon, ThemeIcon, theme_icon_path},
     progress::{ProgressModel, progress},
 };
-use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
+use std::{cell::RefCell, collections::BTreeSet, rc::Rc, sync::Arc};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BannerOp {
@@ -297,8 +299,85 @@ fn action_button_width(count: usize) -> f64 {
     debug_assert!((1..=MAX_VISIBLE_ACTIONS).contains(&count));
     (f64::from(CARD_WIDTH) - 2. * CARD_PAD_X - ACTION_GAP * (count - 1) as f64) / count as f64
 }
+const THUMB_SIZE: f64 = 40.;
+const THUMB_GAP: f64 = 10.;
+fn has_thumb(images: Option<&RowImages>) -> bool {
+    images.is_some_and(|images| images.thumbnail.is_some())
+}
+fn body_width(full: f64, images: Option<&RowImages>) -> f64 {
+    (full
+        - if has_thumb(images) {
+            THUMB_SIZE + THUMB_GAP
+        } else {
+            0.
+        })
+    .max(1.)
+}
+fn body_height(
+    label: &Label,
+    full: f64,
+    images: Option<&RowImages>,
+    window: &Window,
+    cx: &App,
+) -> f64 {
+    label
+        .height_for_width(body_width(full, images), window, cx)
+        .max(if has_thumb(images) { THUMB_SIZE } else { 0. })
+}
+fn verified_image(image: &Arc<RenderImage>, size: f64, selector: String, cx: &App) -> AnyElement {
+    // The Render variant is already decoded verified pixels. Never give img
+    // a string/URI or an unverified path from the notification model.
+    div()
+        .size(px(size as f32))
+        .flex_none()
+        .rounded(px(Theme::current(cx).small_radius as f32))
+        .overflow_hidden()
+        .debug_selector(move || selector)
+        .child(img(image.clone()).size_full().object_fit(ObjectFit::Cover))
+        .into_any_element()
+}
+fn projected_icon(
+    note: &Notification,
+    images: Option<&RowImages>,
+    selector: String,
+    window: &mut Window,
+    cx: &App,
+) -> AnyElement {
+    if let Some(icon) = images.and_then(|i| i.icon.as_ref()) {
+        verified_image(icon, ICON_SIZE, selector, cx)
+    } else {
+        app_icon(note, window, cx)
+    }
+}
+fn projected_body(
+    label: &Label,
+    images: Option<&RowImages>,
+    selector: String,
+    window: &Window,
+    cx: &App,
+) -> Div {
+    let mut row = div()
+        .flex()
+        .items_start()
+        .min_w_0()
+        .gap(px(THUMB_GAP as f32))
+        .child(label.element(window, cx).flex_1().min_w_0());
+    if let Some(thumb) = images.and_then(|i| i.thumbnail.as_ref()) {
+        row = row.child(verified_image(thumb, THUMB_SIZE, selector, cx));
+    }
+    row
+}
 /// Uses the same native toolkit shaper and button hint as the rendered card.
 pub fn measured_banner_height(note: &Notification, window: &Window, cx: &App) -> u32 {
+    measured_banner_height_with_images(note, None, window, cx)
+}
+/// Use the exact immutable projection that will be rendered for this frame.
+pub fn measured_banner_height_with_images(
+    note: &Notification,
+    images: Option<&RowImages>,
+    window: &Window,
+    cx: &App,
+) -> u32 {
     let text = labels(note, false);
     let close_height = close_button_height(window, cx);
     let header = text.app.size_hint(window, cx).height.max(close_height);
@@ -312,7 +391,7 @@ pub fn measured_banner_height(note: &Notification, window: &Window, cx: &App) ->
         + 6.
         + text.title.size_hint(window, cx).height
         + 6.
-        + text.body.height_for_width(banner_body_width(), window, cx)
+        + body_height(&text.body, banner_body_width(), images, window, cx)
         + progress_model(note).map_or(0., |p| 6. + p.size_hint().height);
     (24. + text_h.max(ICON_SIZE) + action_height)
         .ceil()
@@ -326,6 +405,7 @@ fn banner_card(
     key: BannerKey,
     frame: FramePin,
     dispatch: Dispatch,
+    images: Option<&RowImages>,
     window: &mut Window,
     cx: &App,
 ) -> impl IntoElement {
@@ -337,7 +417,13 @@ fn banner_card(
     let icon = div()
         .size(px(ICON_SIZE as f32))
         .flex_none()
-        .child(app_icon(note, window, cx));
+        .child(projected_icon(
+            note,
+            images,
+            format!("banner-image-icon-{}", key.id),
+            window,
+            cx,
+        ));
     let mut column = div()
         .flex()
         .flex_col()
@@ -367,9 +453,16 @@ fn banner_card(
                 .gap(px(6.))
                 .on_click(move |_, _, cx| click(banner_intent(frame, key, BannerOp::Click), cx))
                 .child(text.title.element(window, cx))
-                .child(text.body.element(window, cx)),
+                .child(projected_body(
+                    &text.body,
+                    images,
+                    format!("banner-thumbnail-{}", key.id),
+                    window,
+                    cx,
+                )),
         );
-    if let Some(model) = progress_model(note) {
+    if let Some(mut model) = progress_model(note) {
+        model.set_preferred_width(Some(body_width(banner_body_width(), images)));
         column = column.child(
             progress(format!("banner-progress-{}", key.id), &model, cx)
                 .accessibility_label("Notification progress"),
@@ -438,6 +531,17 @@ pub fn banner_stack(
     window: &mut Window,
     cx: &App,
 ) -> Option<Div> {
+    banner_stack_with_thumbnails(stack, frame, notes, None, dispatch, window, cx)
+}
+pub fn banner_stack_with_thumbnails(
+    stack: &Stack,
+    frame: FramePin,
+    notes: &[(BannerKey, Notification)],
+    thumbnails: Option<&ThumbnailSnapshot>,
+    dispatch: Dispatch,
+    window: &mut Window,
+    cx: &App,
+) -> Option<Div> {
     if stack.admission != frame.admission || stack.width != CARD_WIDTH {
         return None;
     }
@@ -450,10 +554,19 @@ pub fn banner_stack(
         let (_, note) = notes
             .iter()
             .find(|(candidate, note)| candidate == key && note.id == key.id)?;
-        if measured_banner_height(note, window, cx) != *height {
+        let images = thumbnails.and_then(|t| t.banner(frame.admission, *key, note));
+        if measured_banner_height_with_images(note, images, window, cx) != *height {
             return None;
         }
-        root = root.child(banner_card(note, *key, frame, dispatch.clone(), window, cx));
+        root = root.child(banner_card(
+            note,
+            *key,
+            frame,
+            dispatch.clone(),
+            images,
+            window,
+            cx,
+        ));
     }
     Some(root)
 }
@@ -684,6 +797,15 @@ pub fn centre_panel(
     window: &mut Window,
     cx: &App,
 ) -> Div {
+    centre_panel_with_thumbnails(snapshot, None, dispatch, window, cx)
+}
+pub fn centre_panel_with_thumbnails(
+    snapshot: &CentreSnapshot<'_>,
+    thumbnails: Option<&ThumbnailSnapshot>,
+    dispatch: Dispatch,
+    window: &mut Window,
+    cx: &App,
+) -> Div {
     let theme = Theme::current(cx);
     let frame = snapshot.frame;
     let generation = snapshot.generation;
@@ -809,6 +931,8 @@ pub fn centre_panel(
                 expanded,
             } => {
                 let note = &snapshot.history[index];
+                let images =
+                    thumbnails.and_then(|t| t.history(frame.admission, generation, index, note));
                 let detail = snapshot.detailed.contains(&index);
                 let mut text = labels(note, detail);
                 if note.summary.is_empty() {
@@ -822,7 +946,13 @@ pub fn centre_panel(
                 let icon = div()
                     .size(px(ICON_SIZE as f32))
                     .flex_none()
-                    .child(app_icon(note, window, cx));
+                    .child(projected_icon(
+                        note,
+                        images,
+                        format!("history-image-icon-{index}"),
+                        window,
+                        cx,
+                    ));
                 let mut title_row = div()
                     .flex()
                     .items_center()
@@ -858,8 +988,14 @@ pub fn centre_panel(
                 if has_subtitle {
                     column = column.child(text.app.element(window, cx));
                 }
-                if !text.body.text().is_empty() {
-                    column = column.child(text.body.element(window, cx));
+                if !text.body.text().is_empty() || has_thumb(images) {
+                    column = column.child(projected_body(
+                        &text.body,
+                        images,
+                        format!("history-thumbnail-{index}"),
+                        window,
+                        cx,
+                    ));
                 }
                 if hidden > 0 {
                     column = column.child(group_more_button(
@@ -895,6 +1031,7 @@ pub fn centre_panel(
                     - ICON_SIZE
                     - ICON_GAP)
                     .max(1.);
+                let available = body_width(available, images);
                 let expandable = !note.body.is_empty()
                     && (project_body(&note.body, ProjectionLimits::default()).truncated
                         || (!detail
@@ -1611,5 +1748,122 @@ mod native_peek_tests {
         visual.update(|w, cx| w.draw(cx).clear(cx));
         assert!(visual.debug_bounds("centre-peek-0-1").is_none());
         assert!(visual.debug_bounds("centre-peek-0-2").is_none());
+    }
+}
+
+#[cfg(all(test, feature = "ui-tests"))]
+mod native_thumbnail_tests {
+    use super::super::{
+        cache_image::{PinnedNotificationImages, load_cache_image},
+        presentation::{Admission, layout},
+        thumbnails::{ThumbnailBuilder, ThumbnailRequest},
+    };
+    use super::*;
+    use gpui::{Context, Render, TestAppContext};
+    use std::{fs, os::unix::fs::PermissionsExt};
+    fn sample() -> (String, super::super::cache_image::VerifiedCacheImage) {
+        let temp = tempfile::tempdir().unwrap();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let p = temp.path().join(format!(
+            "{}.png",
+            lawn_toolkit::base::uuid::Uuid::generate()
+        ));
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, 2, 2);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&[20u8, 40, 60].repeat(4)).unwrap();
+            writer.finish().unwrap();
+        }
+        fs::write(&p, bytes).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+        let pixels = load_cache_image(temp.path(), &p).unwrap().unwrap();
+        (p.to_str().unwrap().to_owned(), pixels)
+    }
+    struct BannerFixture {
+        note: Notification,
+        snapshot: ThumbnailSnapshot,
+    }
+    impl Render for BannerFixture {
+        fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let admission = Admission {
+                session_epoch: 1,
+                output_epoch: 2,
+            };
+            let frame = FramePin {
+                admission,
+                frame_epoch: 3,
+            };
+            let key = BannerKey {
+                id: self.note.id,
+                generation: 1,
+            };
+            let images = self.snapshot.banner(admission, key, &self.note);
+            let height = measured_banner_height_with_images(&self.note, images, w, cx);
+            let stack = layout(Some(admission), 1200, 900, &[(key, height)]).unwrap();
+            banner_stack_with_thumbnails(
+                &stack,
+                frame,
+                &[(key, self.note.clone())],
+                Some(&self.snapshot),
+                Rc::new(|_, _| {}),
+                w,
+                cx,
+            )
+            .unwrap()
+        }
+    }
+    #[gpui::test]
+    fn native_verified_thumbnail_uses_source_geometry(cx: &mut TestAppContext) {
+        cx.update(lawn_toolkit::ui::init);
+        let (reference, pixels) = sample();
+        let (_host, visual) = cx.add_window_view(move |_, cx| {
+            let note = Notification {
+                id: 1,
+                app_name: "Synthetic".into(),
+                app_icon: "example".into(),
+                summary: "Thumbnail".into(),
+                body: "Short body".into(),
+                image: reference.clone(),
+                ..Default::default()
+            };
+            let admission = Admission {
+                session_epoch: 1,
+                output_epoch: 2,
+            };
+            let key = BannerKey {
+                id: 1,
+                generation: 1,
+            };
+            let r = ThumbnailRequest::banner(admission, 1, key, &note).unwrap();
+            let mut b = ThumbnailBuilder::new(admission, 1, 0);
+            assert!(b.accept(
+                &r,
+                &r,
+                PinnedNotificationImages {
+                    pin: r.pin(),
+                    icon_reference: note.app_icon.clone(),
+                    image_reference: reference,
+                    icon: None,
+                    image: Some(pixels)
+                },
+                cx
+            ));
+            let snapshot = b.finish();
+            assert_eq!(
+                body_width(283., snapshot.banner(admission, key, &note)),
+                233.
+            );
+            BannerFixture { note, snapshot }
+        });
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        let thumb = visual.debug_bounds("banner-thumbnail-1").unwrap();
+        let card = visual.debug_bounds("banner-bounds-1").unwrap();
+        let near = |a: gpui::Pixels, b: gpui::Pixels| assert!(f32::from(a - b).abs() <= 1.);
+        near(thumb.size.width, px(40.));
+        near(thumb.size.height, px(40.));
+        near(thumb.right(), card.right() - px(14.));
     }
 }
