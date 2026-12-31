@@ -7,7 +7,7 @@ import unittest
 from check_trace import check
 
 
-def fixture(first_extra=()):
+def fixture(first_extra=(), first_retry=None):
     """Three actual-shaped but synthetic root sequences."""
     lines = [
         'wl_registry#2.global(7, "wl_output", 4)',
@@ -26,6 +26,7 @@ def fixture(first_extra=()):
         receipt = 50 + attempt
         buffer = 60 + attempt
         serial = 70 + attempt
+        render = 1
         lines.extend([
             f'SHELL-FIXTURE-OPEN attempt={attempt} expected=Some(DisplayId(17))',
             f'zwlr_layer_shell_v1#19.get_layer_surface(new id zwlr_layer_surface_v1#{layer}, wl_surface#{surface}, wl_output#17, 2, "lawn-shell-content-feedback-fixture")',
@@ -36,29 +37,44 @@ def fixture(first_extra=()):
             f'zwlr_layer_surface_v1#{layer}.set_exclusive_zone(0)',
             f'zwlr_layer_surface_v1#{layer}.configure({serial}, 96, 96)',
             f'zwlr_layer_surface_v1#{layer}.ack_configure({serial})',
+            f'SHELL-FIXTURE-REGISTER attempt={attempt} render=1 expected=Some(DisplayId(17))',
             f'wp_presentation#18.feedback(wl_surface#{surface}, new id wp_presentation_feedback#{receipt})',
             f'wl_surface#{surface}.attach(wl_buffer#{buffer}, 0, 0)',
             f'wl_surface#{surface}.commit()',
             f'wp_presentation_feedback#{receipt}.sync_output(wl_output#17)',
             f'wp_presentation_feedback#{receipt}.presented(0, 1, 0, 0, 0, 1, 0)',
-            f'SHELL-FIXTURE-WIRE attempt={attempt} output=Some(DisplayId(17))',
         ])
+        if attempt == 1 and first_retry is not None:
+            render = 2
+            lines.extend([
+                'SHELL-FIXTURE-REAUTHOR attempt=1 from=1 to=2 terminal=Cancelled',
+                'SHELL-FIXTURE-REGISTER attempt=1 render=2 expected=Some(DisplayId(17))',
+            ])
+            if first_retry == "new-wire":
+                lines.extend([
+                    f'wp_presentation#18.feedback(wl_surface#{surface}, new id wp_presentation_feedback#91)',
+                    f'wl_surface#{surface}.attach(wl_buffer#92, 0, 0)',
+                    f'wl_surface#{surface}.commit()',
+                    'wp_presentation_feedback#91.sync_output(wl_output#17)',
+                    'wp_presentation_feedback#91.presented(0, 2, 0, 0, 0, 2, 0)',
+                ])
+        lines.append(f'SHELL-FIXTURE-WIRE attempt={attempt} render={render} output=Some(DisplayId(17))')
         if attempt == 1:
             lines.extend(first_extra)
         if attempt == 3:
-            lines.append('SHELL-FIXTURE-STALE old=2 successor=3 ignored=true successor_pending=true')
+            lines.append('SHELL-FIXTURE-STALE old=2/1 successor=3/1 ignored=true successor_pending=true')
         if attempt in (1, 3):
-            lines.append(f'SHELL-FIXTURE-CONTENT-ONLY attempt={attempt} prepared=true current=false actions=false')
+            lines.append(f'SHELL-FIXTURE-CONTENT-ONLY attempt={attempt} render={render} prepared=true current=false actions=false')
         lines.append(f'wl_surface#{surface}.destroy()')
     lines.append('PASS SHELL-CONTENT-FEEDBACK synthetic-owner native-layer content-only no-actions')
     return lines
 
 
 class RetainedMappingTests(unittest.TestCase):
-    def verify(self, extra=()):
+    def verify(self, extra=(), first_retry=None):
         # The synthetic regression must not print the real qualification marker.
         with contextlib.redirect_stdout(io.StringIO()):
-            check(fixture(extra))
+            check(fixture(extra, first_retry))
 
     def test_mapped_no_buffer_commit_retains_empty_input(self):
         self.verify(['wl_surface#21.commit()'])
@@ -91,6 +107,29 @@ class RetainedMappingTests(unittest.TestCase):
                 'wl_surface#21.attach(wl_buffer#81, 0, 0)',
                 'wl_surface#21.commit()',
             ])
+
+    def test_same_root_reauthor_accepts_only_fresh_native_feedback(self):
+        self.verify(first_retry="new-wire")
+        with self.assertRaisesRegex(AssertionError, "prior exact wire evidence for this new draw"):
+            self.verify(first_retry="old-only")
+
+    def test_duplicate_or_unordered_registration_is_rejected(self):
+        with self.assertRaisesRegex(AssertionError, "registration lacks exact new authoring"):
+            self.verify(['SHELL-FIXTURE-REGISTER attempt=1 render=2 expected=Some(DisplayId(17))'])
+        with self.assertRaisesRegex(AssertionError, "duplicate/old registration"):
+            self.verify(['SHELL-FIXTURE-REGISTER attempt=1 render=1 expected=Some(DisplayId(17))'])
+
+    def test_retired_native_root_cannot_register_or_credit_wire(self):
+        lines = fixture()
+        next_registration = lines.index('SHELL-FIXTURE-REGISTER attempt=2 render=1 expected=Some(DisplayId(17))')
+        lines.insert(next_registration, 'SHELL-FIXTURE-REGISTER attempt=1 render=2 expected=Some(DisplayId(17))')
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(AssertionError, "registration lacks current isolated root"):
+            check(lines)
+        lines = fixture()
+        first_wire = lines.index('SHELL-FIXTURE-WIRE attempt=1 render=1 output=Some(DisplayId(17))')
+        lines.insert(first_wire, 'wl_surface#21.destroy()')
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(AssertionError, "wire marker lacks current isolated root"):
+            check(lines)
 
     def test_unknown_attach_is_not_assumed_unmapped(self):
         with self.assertRaisesRegex(AssertionError, "unknown attach state"):

@@ -77,7 +77,9 @@ struct Probe {
     host: Rc<RefCell<FixtureHost>>,
     reports: async_channel::Sender<Result<Registration>>,
     surface: u64,
-    attempted: bool,
+    requested: u64,
+    registered: u64,
+    native: Option<(WindowId, PresentationSurface)>,
 }
 
 impl Probe {
@@ -91,6 +93,9 @@ impl Probe {
         if output != self.host.borrow().output
             || w.display(cx).is_none_or(|d| u64::from(d.id()) != output.display)
             || w.presentation_surface().is_none()
+            || self.native.as_ref().is_some_and(|(id, native)| {
+                *id != w.window_handle().window_id() || w.presentation_surface().as_ref() != Some(native)
+            })
             || w.scale_factor() != 1.0
             || w.viewport_size() != size(px(SIDE as f32), px(SIDE as f32))
             || w.bounds().size != size(px(SIDE as f32), px(SIDE as f32))
@@ -98,7 +103,7 @@ impl Probe {
             return None;
         }
         Some(ConfigureContent {
-            epoch: self.surface,
+            epoch: self.requested,
             surface: self.surface,
             role: Role::Centre,
             output,
@@ -108,8 +113,12 @@ impl Probe {
         })
     }
 
-    fn register(&self, w: &mut Window, cx: &App) -> Result<Registration> {
+    fn register(&mut self, w: &mut Window, cx: &App) -> Result<Registration> {
         let configure = self.sample(w, cx).ok_or("root viewport/display not current")?;
+        let native = w.presentation_surface().ok_or("native root unavailable")?;
+        let id = w.window_handle().window_id();
+        if self.native.is_none() { self.native = Some((id, native)); }
+        eprintln!("SHELL-FIXTURE-REGISTER attempt={} render={} expected={:?}", self.surface, self.requested, Some(DisplayId::new(configure.output.display)));
         let mut host = self.host.borrow_mut();
         let FixtureHost { controller, gate, owner, .. } = &mut *host;
         let admission = controller.admission().ok_or("synthetic admission missing")?;
@@ -117,11 +126,24 @@ impl Probe {
             admission, configure.surface, configure.output,
             configure.width, configure.height, configure.content.clone(),
         ).ok_or("fixture frame unavailable")?;
-        let completion = track_root(gate, controller, *owner, &frame, w, configure)
-            .map_err(|err| format!("track_root: {err:?}"))?;
+        let completion = match track_root(gate, controller, *owner, &frame, w, configure) {
+            Ok(value) => value,
+            Err(err) => {
+                controller.withdraw(frame.pin);
+                let _ = gate.reconcile(controller);
+                return Err(format!("track_root: {err:?}"));
+            }
+        };
         // Independent raw observer of the same real native root draw, solely
         // to show the held old attempt was presented before retirement.
-        let witness = w.frame_presentation().map_err(|err| format!("raw witness: {err:?}"))?;
+        let witness = match w.frame_presentation() {
+            Ok(value) => value,
+            Err(err) => {
+                controller.withdraw(frame.pin);
+                let _ = gate.reconcile(controller);
+                return Err(format!("raw witness: {err:?}"));
+            }
+        };
         Ok(Registration { witness, completion: Box::pin(completion) })
     }
 
@@ -130,6 +152,33 @@ impl Probe {
         let mut host = self.host.borrow_mut();
         let FixtureHost { controller, gate, .. } = &mut *host;
         observe_root(gate, controller, w, configure.as_ref(), completed)
+    }
+
+    // A rejected feedback result retires only its exact frame, not the
+    // still-live native window. GPUI configure may supersede the first
+    // authored scene just after open_window. Reauthor different content
+    // on that same current root; never reuse an old receipt or surface.
+    fn reauthor(&mut self, w: &Window, cx: &mut Context<Self>, render: u64, terminal: &str) -> bool {
+        if self.requested != render || self.registered != render
+            || render >= MAX_ATTEMPTS as u64 || self.sample(w, cx).is_none()
+        {
+            return false;
+        }
+        self.requested += 1;
+        eprintln!("SHELL-FIXTURE-REAUTHOR attempt={} from={render} to={} terminal={terminal}", self.surface, self.requested);
+        cx.notify();
+        true
+    }
+
+    fn retire_rejected(&self, w: &Window, cx: &App, completed: Completion) -> bool {
+        let frame = completed.0.frame().clone();
+        if self.consume(w, cx, completed) != Outcome::RetireExact {
+            return false;
+        }
+        let host = self.host.borrow();
+        !host.controller.is_prepared(host.owner, &frame)
+            && !host.controller.is_current(host.owner, &frame)
+            && !host.controller.centre_current(frame.pin, HISTORY)
     }
 
     fn check_content_only(&self, w: &Window, cx: &App, ticket: &Ticket) -> bool {
@@ -159,20 +208,21 @@ impl Probe {
 
 impl Render for Probe {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.attempted {
-            self.attempted = true;
+        if self.registered != self.requested {
+            self.registered = self.requested;
             let registration = self.register(w, cx);
-            // One registration per actual native root, no retries on this
-            // frame or reusing requested WindowOptions as configure evidence.
+            // Exactly one registration per newly authored root draw.
             let _ = self.reports.try_send(registration);
         }
-        // Deliberately no public content or interactive elements.
-        div().size_full().bg(rgb(if self.surface % 2 == 0 { 0x113366 } else { 0x442200 }))
+        // Change the actual rendered scene for each fresh request. No public
+        // content or interactive elements.
+        div().size_full().bg(rgb(if (self.surface + self.requested) % 2 == 0 { 0x113366 } else { 0x442200 }))
     }
 }
 
 struct Opened {
     surface: u64,
+    render: u64,
     handle: WindowHandle<Probe>,
     completed: Completion,
 }
@@ -191,58 +241,68 @@ async fn close(cx: &mut AsyncApp, host: &Rc<RefCell<FixtureHost>>, surface: u64,
 }
 
 async fn open_presented(cx: &mut AsyncApp, host: &Rc<RefCell<FixtureHost>>) -> Result<Opened> {
-    for _ in 0..MAX_ATTEMPTS {
-        let (surface, selected) = {
-            let mut state = host.borrow_mut();
-            state.next_surface = state.next_surface.checked_add(1).ok_or("fixture surface overflow")?;
-            (state.next_surface, DisplayId::new(state.output.display))
-        };
-        eprintln!("SHELL-FIXTURE-OPEN attempt={surface} expected={:?}", Some(selected));
-        let shared = host.clone();
-        let (reports, receiver) = async_channel::bounded(1);
-        let handle = cx.open_window(WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                point(px(0.), px(0.)), size(px(SIDE as f32), px(SIDE as f32)),
-            ))),
-            titlebar: None,
-            focus: false,
-            show: true,
-            display_id: Some(selected),
-            kind: WindowKind::LayerShell(LayerShellOptions {
-                namespace: "lawn-shell-content-feedback-fixture".into(),
-                layer: Layer::Top,
-                anchor: Anchor::TOP | Anchor::LEFT,
-                exclusive_zone: Some(px(0.)),
-                exclusive_edge: None,
-                margin: None,
-                keyboard_interactivity: KeyboardInteractivity::None,
-            }),
-            is_movable: false, is_resizable: false, is_minimizable: false,
-            ..Default::default()
-        }, move |w, cx| {
-            // GPUI performs first draw during open_window; disallow input first.
-            w.set_input_region(Some(&[]));
-            cx.new(|_| Probe { host: shared, reports, surface, attempted: false })
-        }).await.map_err(|err| format!("open fixture layer: {err:?}"))?;
+    let (surface, selected) = {
+        let mut state = host.borrow_mut();
+        state.next_surface = state.next_surface.checked_add(1).ok_or("fixture surface overflow")?;
+        (state.next_surface, DisplayId::new(state.output.display))
+    };
+    eprintln!("SHELL-FIXTURE-OPEN attempt={surface} expected={:?}", Some(selected));
+    let shared = host.clone();
+    let (reports, receiver) = async_channel::bounded(1);
+    let handle = cx.open_window(WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+            point(px(0.), px(0.)), size(px(SIDE as f32), px(SIDE as f32)),
+        ))),
+        titlebar: None,
+        focus: false,
+        show: true,
+        display_id: Some(selected),
+        kind: WindowKind::LayerShell(LayerShellOptions {
+            namespace: "lawn-shell-content-feedback-fixture".into(),
+            layer: Layer::Top,
+            anchor: Anchor::TOP | Anchor::LEFT,
+            exclusive_zone: Some(px(0.)),
+            exclusive_edge: None,
+            margin: None,
+            keyboard_interactivity: KeyboardInteractivity::None,
+        }),
+        is_movable: false, is_resizable: false, is_minimizable: false,
+        ..Default::default()
+    }, move |w, cx| {
+        // GPUI performs first draw during open_window; disallow input first.
+        w.set_input_region(Some(&[]));
+        cx.new(|_| Probe {
+            host: shared, reports, surface, requested: 1, registered: 0, native: None,
+        })
+    }).await.map_err(|err| format!("open fixture layer: {err:?}"))?;
+    for render in 1..=MAX_ATTEMPTS as u64 {
         let registration = receiver.recv().await.map_err(|_| "no root registration")?;
         let Registration { witness, completion } = match registration {
             Ok(r) => r,
             Err(error) => {
-                eprintln!("SHELL-FIXTURE-FRESH attempt={surface} reason={error}");
+                // An initial inapplicable current sample/registration is not
+                // evidence to re-label requested geometry. Fail explicitly.
                 close(cx, host, surface, handle).await?;
-                continue;
+                return Err(format!("fixture registration {surface}/{render}: {error}"));
             }
         };
         let terminal = witness.await;
         let completed = completion.await;
         match terminal {
             FramePresentationOutcome::Presented { output } if output == Some(selected) => {
-                eprintln!("SHELL-FIXTURE-WIRE attempt={surface} output={output:?}");
-                return Ok(Opened { surface, handle, completed });
+                eprintln!("SHELL-FIXTURE-WIRE attempt={surface} render={render} output={output:?}");
+                return Ok(Opened { surface, render, handle, completed });
             }
             FramePresentationOutcome::Cancelled | FramePresentationOutcome::Discarded => {
-                eprintln!("SHELL-FIXTURE-FRESH attempt={surface} reason={terminal:?}");
-                close(cx, host, surface, handle).await?;
+                let terminal_name = format!("{terminal:?}");
+                let retry = handle.update(cx, |view, w, cx| {
+                    view.retire_rejected(w, cx, completed)
+                        && view.reauthor(w, cx, render, &terminal_name)
+                }).map_err(|err| format!("retire/re-author update: {err:?}"))?;
+                if !retry {
+                    close(cx, host, surface, handle).await?;
+                    return Err(format!("no exact fresh authoring possible for {surface}/{render}: {terminal_name}"));
+                }
             }
             other => {
                 close(cx, host, surface, handle).await?;
@@ -250,18 +310,19 @@ async fn open_presented(cx: &mut AsyncApp, host: &Rc<RefCell<FixtureHost>>) -> R
             }
         }
     }
-    Err("no exact current native feedback in eight fresh attempts".into())
+    close(cx, host, surface, handle).await?;
+    Err("no exact current native feedback in eight new draws of the same live root".into())
 }
 
 async fn positive(cx: &mut AsyncApp, opened: Opened) -> Result<(u64, WindowHandle<Probe>)> {
-    let Opened { surface, handle, completed } = opened;
+    let Opened { surface, render, handle, completed } = opened;
     let ticket = completed.0.clone();
     let passed = handle.update(cx, |view, w, cx| {
         view.consume(w, cx, completed) == Outcome::ContentOnly
             && view.check_content_only(w, cx, &ticket)
     }).map_err(|err| format!("positive current update: {err:?}"))?;
     if !passed { return Err("actual receipt did not yield content-only on current prepared frame".into()); }
-    eprintln!("SHELL-FIXTURE-CONTENT-ONLY attempt={surface} prepared=true current=false actions=false");
+    eprintln!("SHELL-FIXTURE-CONTENT-ONLY attempt={surface} render={render} prepared=true current=false actions=false");
     Ok((surface, handle))
 }
 
@@ -277,6 +338,7 @@ async fn verify(cx: &mut AsyncApp) -> Result<()> {
     // Hold actual old callback after independent real positive witness.
     let old = open_presented(cx, &host).await?;
     let old_surface = old.surface;
+    let old_render = old.render;
     let old_native = old.completed.0.native().clone();
     close(cx, &host, old_surface, old.handle).await?;
     let successor = open_presented(cx, &host).await?;
@@ -292,7 +354,7 @@ async fn verify(cx: &mut AsyncApp) -> Result<()> {
     if !ignored {
         return Err("old native completion disturbed successor pending slot".into());
     }
-    eprintln!("SHELL-FIXTURE-STALE old={old_surface} successor={} ignored=true successor_pending=true", successor.surface);
+    eprintln!("SHELL-FIXTURE-STALE old={old_surface}/{old_render} successor={}/{} ignored=true successor_pending=true", successor.surface, successor.render);
     let (surface, handle) = positive(cx, successor).await?;
     close(cx, &host, surface, handle).await?;
     eprintln!("PASS SHELL-CONTENT-FEEDBACK synthetic-owner native-layer content-only no-actions");

@@ -15,12 +15,19 @@ def check(lines):
     selected = None
     current_attempt = None
     opens, roots, roles, registry_for = {}, {}, {}, {}
+    registrations, next_render = {}, {}
     globals_for, active_globals, modes, scales, transforms = {}, {}, {}, {}, {}
     regions, input_empty, attach, mapped, pending = {}, {}, {}, {}, {}
     role_state, positive_wire, prior, content = {}, {}, {}, []
     stale = None
     destroyed = set()
     passed = False
+
+    def live_attempt(attempt):
+        entry = opens.get(attempt)
+        return (current_attempt == attempt and entry is not None
+                and roots.get(entry[3]) == entry and attempt not in destroyed)
+
     for original in lines:
         line = original.replace("@", "#")
         if match := re.search(r"SHELL-FIXTURE-SELECTED output=Some\(DisplayId\((\d+)\)\) viewport=800x600", line):
@@ -30,6 +37,19 @@ def check(lines):
             current_attempt = int(match[1])
             assert selected == match[2] and current_attempt not in opens, "attempt changed selected display"
             opens[current_attempt] = None
+            next_render[current_attempt] = 1
+        if match := re.search(r"SHELL-FIXTURE-REGISTER attempt=(\d+) render=(\d+) expected=Some\(DisplayId\((\d+)\)\)", line):
+            attempt, render = map(int, match.groups()[:2])
+            assert match[3] == selected and live_attempt(attempt), "registration lacks current isolated root/output"
+            assert next_render.get(attempt) == render and 1 <= render <= 8, "registration lacks exact new authoring"
+            assert registrations.get(attempt, 0) < render, "duplicate/old registration"
+            registrations[attempt] = render
+        if match := re.search(r"SHELL-FIXTURE-REAUTHOR attempt=(\d+) from=(\d+) to=(\d+) terminal=(Cancelled|Discarded)", line):
+            attempt, old_render, new_render = map(int, match.groups()[:3])
+            assert live_attempt(attempt), "reauthor lacks current isolated root"
+            assert registrations.get(attempt) == old_render and next_render.get(attempt) == old_render
+            assert new_render == old_render + 1 and new_render <= 8 and (attempt, old_render) not in prior
+            next_render[attempt] = new_render
         if match := re.search(r'wl_registry#(\d+)\.global\((\d+), "wl_output", \d+\)', line):
             active_globals.setdefault(match[1], set()).add(match[2])
         if match := re.search(r'wl_registry#(\d+)\.global_remove\((\d+)\)', line):
@@ -86,7 +106,9 @@ def check(lines):
             entry = roots.get(match[2])
             # Mesa's separate manager is not the GPUI role owner.
             if entry and registry_for.get(match[1]) == entry[1]:
-                pending[match[3]] = {"entry": entry, "commit": None, "outputs": set()}
+                render = registrations.get(entry[0])
+                if render is not None:
+                    pending[match[3]] = {"entry": entry, "render": render, "commit": None, "outputs": set()}
         if match := re.search(r"wl_surface#(\d+)\.attach\(([^,]+),", line):
             if match[1] in roots:
                 buffer = match[2]
@@ -101,6 +123,9 @@ def check(lines):
                 submitted = attach.pop(surface, None)
                 if submitted is not None:
                     mapped[surface] = submitted
+                    if not submitted:
+                        role["configure"] = None
+                        role["ack"] = None
                 new_buffer = submitted is True
                 # Input/role-only commits also apply to the retained mapped
                 # buffer; checking only new attachments misses this case.
@@ -125,7 +150,7 @@ def check(lines):
                 # Only exact live, current configure and newly attached buffer
                 # with mapped selected output qualifies. Discarded/superseded
                 # receipts do not contribute even if a later frame succeeds.
-                if (commit is not None and commit[0] and commit[1] is not None
+                if (live_attempt(attempt) and commit is not None and commit[0] and commit[1] is not None
                     and commit[1][1:] == (96, 96) and commit[2] == commit[1][0]
                     and current is not None and current["configure"] == commit[1]
                     and receipt["outputs"] == {selected}
@@ -133,7 +158,8 @@ def check(lines):
                     and modes.get(selected) == (800, 600)
                     and scales.get(selected) == 1
                     and transforms.get(selected) == 0):
-                    positive_wire[attempt] = positive_wire.get(attempt, 0) + 1
+                    key = (attempt, receipt["render"])
+                    positive_wire[key] = positive_wire.get(key, 0) + 1
         if match := re.search(r"wl_surface#(\d+)\.destroy\(", line):
             removed = roots.pop(match[1], None)
             if removed is not None:
@@ -141,25 +167,28 @@ def check(lines):
             attach.pop(match[1], None)
             mapped.pop(match[1], None)
             input_empty.pop(match[1], None)
-        if match := re.search(r"SHELL-FIXTURE-WIRE attempt=(\d+) output=Some\(DisplayId\((\d+)\)\)", line):
-            attempt = int(match[1])
-            assert match[2] == selected and positive_wire.get(attempt, 0) > 0, "raw receipt lacks prior exact wire evidence"
-            assert attempt not in prior, "duplicate accepted actual native witness"
-            prior[attempt] = True
-        if match := re.search(r"SHELL-FIXTURE-CONTENT-ONLY attempt=(\d+) prepared=true current=false actions=false", line):
-            attempt = int(match[1])
-            assert attempt in prior and attempt not in content, "content-only not backed by actual native witness"
-            content.append(attempt)
-        if match := re.search(r"SHELL-FIXTURE-STALE old=(\d+) successor=(\d+) ignored=true successor_pending=true", line):
-            old, successor = map(int, match.groups())
-            assert stale is None and old in prior and successor in prior and old < successor
-            assert old in destroyed, "old actual native surface was not destroyed before stale consumption"
+        if match := re.search(r"SHELL-FIXTURE-WIRE attempt=(\d+) render=(\d+) output=Some\(DisplayId\((\d+)\)\)", line):
+            attempt, render = map(int, match.groups()[:2])
+            key = (attempt, render)
+            assert live_attempt(attempt), "wire marker lacks current isolated root"
+            assert match[3] == selected and registrations.get(attempt) == render and positive_wire.get(key, 0) > 0, "raw receipt lacks prior exact wire evidence for this new draw"
+            assert key not in prior, "duplicate accepted actual native witness"
+            prior[key] = True
+        if match := re.search(r"SHELL-FIXTURE-CONTENT-ONLY attempt=(\d+) render=(\d+) prepared=true current=false actions=false", line):
+            key = tuple(map(int, match.groups()))
+            assert live_attempt(key[0]) and key in prior and key not in content, "content-only not backed by current actual native witness"
+            content.append(key)
+        if match := re.search(r"SHELL-FIXTURE-STALE old=(\d+)/(\d+) successor=(\d+)/(\d+) ignored=true successor_pending=true", line):
+            old = tuple(map(int, match.groups()[:2]))
+            successor = tuple(map(int, match.groups()[2:]))
+            assert stale is None and old in prior and successor in prior and old[0] < successor[0]
+            assert old[0] in destroyed and live_attempt(successor[0]), "stale consumption lacks destroyed old/current successor native roots"
             stale = (old, successor)
         if "PASS SHELL-CONTENT-FEEDBACK synthetic-owner native-layer content-only no-actions" in line:
             passed = True
     assert passed and selected is not None and stale is not None
-    assert len(prior) == 3 and len(content) == 2 and 3 <= len(opens) <= 24
-    assert content[0] < stale[0] < stale[1] == content[1]
+    assert len(prior) == 3 and len(content) == 2 and len(opens) == 3
+    assert content[0][0] < stale[0][0] < stale[1][0] and stale[1] == content[1]
     assert set(prior) == {content[0], stale[0], stale[1]}
     print("PASS SHELL-WIRE exact actual preselected output + committed configure + noninteractive native LayerShell; positive and stale consumer fixture")
 
