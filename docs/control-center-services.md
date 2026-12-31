@@ -118,16 +118,49 @@ specify the targeted properties and signals.
   to select and bind a shared monitor/handler, expose ordered bounded
   network rows and exact current action ownership, and verify policy and
   explicit enterprise/secret interactions. No scan/activation is inferred.
-- **Audio:** Framework `clients/audio/README.md` documents the optional
-  `native-audio` PipeWire backend (libpipewire-0.3, libspa-0.2 and libclang
-  development SDK). `Session::new(remote)`, Backend::readiness_fd(),
-  dispatch(Duration::ZERO), retry_at() and authoritative default-node/sink
-  models are the real interfaces. Integrate the same native loop descriptor
-  into the existing host owner event loop, never read or close it directly;
-  remove stale watches before reconnect, rotate exact node IDs and update
-  from confirmed observations. There is no established audio D-Bus setter
-  to substitute for this backend. No second PulseAudio/PipeWire client,
-  device process or default-node inference.
+- **Audio:** the existing [Framework native audio backend](https://github.com/os-medusa/lawn-framework/blob/163eb81c3984c151a5fc17383f49eed56ea42f8c/clients/audio/native.rs#L49-L112)
+  owns a PipeWire MainLoopRc, ContextRc, CoreRc, registry and listeners;
+  there is no public injected-core constructor. The host must retain one
+  sole [Session](https://github.com/os-medusa/lawn-framework/blob/163eb81c3984c151a5fc17383f49eed56ea42f8c/clients/audio/native.rs#L863-L945)
+  on its creating thread, share its observations between OSD and Control
+  Center and never create a second connection. The optional native-audio
+  feature uses Rust pipewire/libspa crates 0.9.2 and requires native
+  libpipewire-0.3, libspa-0.2 and libclang development SDK. Framework's locked Toolkit SHA matches Shell's,
+  but its branch-main dependency and Shell's explicit rev selector differ:
+  verify a single Toolkit package identity before introducing the dependency.
+  The current shell has no native-audio fd bridge. Watch Backend::readiness_fd()
+  for readability, drive Session::dispatch(Duration::ZERO) on that same
+  foreground thread; arm a one-shot retry_at() only while disconnected.
+  [Session::dispatch](https://github.com/os-medusa/lawn-framework/blob/163eb81c3984c151a5fc17383f49eed56ea42f8c/clients/audio/native.rs#L863-L945)
+  may synchronously connect even with a zero iteration timeout: keep it outside
+  render callbacks and qualify host latency before claiming nonblocking integration.
+  Toolkit's [EventLoop::watch/unwatch](https://github.com/os-medusa/lawn-toolkit/blob/85f7dcd1fc710a57471da3f6140fc446ff237be4/src/base/event_loop.rs#L153-L202)
+  owns a duplicate fd; remove its watch before replacement/drop (including
+  descriptor reuse), never read or close the native fd. Drive Toolkit
+  [dispatch()](https://github.com/os-medusa/lawn-toolkit/blob/85f7dcd1fc710a57471da3f6140fc446ff237be4/src/base/event_loop.rs#L444-L456)
+  nonblocking from the same host loop. No blocking render dispatch, new
+  daemon, other process or second independent event loop.
+
+  **Confirmed state gap:** Framework's
+  [AudioObject and Registry](https://github.com/os-medusa/lawn-framework/blob/163eb81c3984c151a5fc17383f49eed56ea42f8c/clients/audio/mod.rs#L87-L198)
+  initialize volumes empty, muted false, and default metadata empty.
+  volume() turns empty channels into zero.
+  [Native Props callbacks](https://github.com/os-medusa/lawn-framework/blob/163eb81c3984c151a5fc17383f49eed56ea42f8c/clients/audio/native.rs#L66-L94)
+  update volume/mute independently and normalize nonfinite channel gains to
+  zero. Backend presence and snapshot()/model() values do not signal initial
+  registry/default completion or whether each Props field was observed;
+  a dispatch error may also leave a backend present. The model tracks rows
+  by [id and object.serial](https://github.com/os-medusa/lawn-framework/blob/163eb81c3984c151a5fc17383f49eed56ea42f8c/clients/audio/model.rs#L35-L76),
+  not a public confirmed field/connection-epoch receipt.
+  The existing Framework owner therefore needs explicit ready/default
+  knowledge (including confirmed absence), separate valid observed
+  volume/mute flags, exact default-node serial/incarnation and connection
+  epoch, revoked on removal/default change/reconnect/error. Only such
+  current bounded observations may feed CC/OSD.
+  Empty rows, zero gain or muted=false alone are not confirmed. Shell leaves
+  audio Unknown and volume/mute/default-output actions unsupported;
+  no guessed conversion, setter, PulseAudio alternative or compositor API.
+
 - Full service installation/policy, device acceptance and native event-loop
   integration remain unverified. The passive fixtures exercise only real
   in-process private zbus peers with synthetic data; they contact no
