@@ -621,6 +621,62 @@ fn centre_peek(card: Div, index: usize, hidden: usize, expanded: bool, cx: &App)
     }
     row.child(lead)
 }
+// Source center uses a short subdued group count inside the lead card.
+// Preserve the real Button semantics, not a fake clickable text element.
+fn group_more_button(
+    index: usize,
+    hidden: usize,
+    key: String,
+    snapshot: &CentreSnapshot<'_>,
+    dispatch: Dispatch,
+    window: &Window,
+    cx: &App,
+) -> controls::Button {
+    let caption = if hidden == 1 {
+        "1 more notification".to_owned()
+    } else {
+        format!("{hidden} more notifications")
+    };
+    let theme = Theme::current(cx);
+    let mut label = Label::new(&caption);
+    label.set_font_size(theme.small_font_size());
+    label.set_weight(500);
+    label.set_color(Some(theme.disabled_text.into()));
+    let hint = label.size_hint(window, cx);
+    let provider = lawn_toolkit::ui::color_provider::ColorProvider::current(cx);
+    use lawn_toolkit::ui::color_id::ColorId;
+    let hover = rgba(provider.get(ColorId::ButtonBackgroundHovered));
+    let pressed = rgba(provider.get(ColorId::ButtonBackgroundPressed));
+    let focus = rgba(provider.get(ColorId::ButtonFocusRing));
+    let frame = snapshot.frame;
+    let generation = snapshot.generation;
+    controls::Button::new(format!("history-expand-{index}"))
+        .accessibility_label(caption)
+        .self_start()
+        .min_w_0()
+        .max_w_full()
+        .w(px((hint.width + 8.) as f32))
+        .h(px((hint.height + 4.).max(20.) as f32))
+        .flex()
+        .items_center()
+        .justify_start()
+        .px(px(3.))
+        .rounded(px(theme.small_radius as f32))
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .bg(gpui::transparent_black())
+        .hover(move |s| s.bg(hover))
+        .active(move |s| s.bg(pressed))
+        .focus_visible(move |s| s.border_color(focus))
+        .child(label.element(window, cx))
+        .debug_selector(move || format!("history-expand-bounds-{index}"))
+        .on_click(move |_, _, cx| {
+            dispatch(
+                centre_intent(frame, generation, CentreOp::ToggleGroup(key.clone())),
+                cx,
+            )
+        })
+}
 pub fn centre_panel(
     snapshot: &CentreSnapshot<'_>,
     dispatch: Dispatch,
@@ -632,33 +688,60 @@ pub fn centre_panel(
     let generation = snapshot.generation;
     let expected = snapshot.dnd;
     let change = dispatch.clone();
-    let mut title = Label::new("Notifications");
+    let mut title = Label::new("Notification Center");
     title.set_weight(600);
+    let title_pill = div()
+        .flex()
+        .items_center()
+        .min_w_0()
+        .px(px(12.))
+        .py(px(6.))
+        .rounded_full()
+        .bg(rgba(theme.second_background))
+        .child(title.element(window, cx));
     let mut header = div()
         .flex()
         .items_center()
         .gap(px(6.))
-        .child(title.element(window, cx).flex_1());
+        .child(title_pill)
+        .child(div().flex_1());
     if !snapshot.history.is_empty() {
-        header = header.child(centre_button(
-            "centre-clear",
-            "Clear",
-            snapshot,
-            CentreOp::Clear,
-            dispatch.clone(),
-            window,
-            cx,
-        ));
+        header = header.child(
+            centre_button(
+                "centre-clear",
+                "Clear",
+                snapshot,
+                CentreOp::Clear,
+                dispatch.clone(),
+                window,
+                cx,
+            )
+            .rounded_full(),
+        );
     }
-    header = header.child(centre_button(
-        "centre-close",
-        "Close",
-        snapshot,
-        CentreOp::Close,
-        dispatch.clone(),
-        window,
-        cx,
-    ));
+    let close = dispatch.clone();
+    header = header.child(
+        compact_close_button("centre-close", window, cx)
+            .accessibility_label("Close notification center")
+            .on_click(move |_, _, cx| close(centre_intent(frame, generation, CentreOp::Close), cx)),
+    );
+    let dnd = div()
+        .self_start()
+        .flex()
+        .items_center()
+        .rounded_full()
+        .px(px(6.))
+        .bg(rgba(theme.second_background))
+        .child(
+            controls::switch("centre-dnd", "Do not disturb", expected, false, cx).on_change(
+                move |next, _, _, cx| {
+                    change(
+                        centre_intent(frame, generation, CentreOp::SetDnd { expected, next }),
+                        cx,
+                    )
+                },
+            ),
+        );
     let mut list = div()
         .id("notification-history-list")
         .flex()
@@ -671,6 +754,8 @@ pub fn centre_panel(
         list = list.child(
             div()
                 .h(px(72.))
+                .rounded(px(theme.huge_radius as f32))
+                .bg(rgba(theme.second_background))
                 .flex()
                 .justify_center()
                 .items_center()
@@ -687,7 +772,15 @@ pub fn centre_panel(
                         .flex()
                         .items_center()
                         .gap(px(6.))
-                        .child(Label::new(name).element(window, cx).flex_1())
+                        .child(
+                            div()
+                                .flex_1()
+                                .rounded_full()
+                                .px(px(12.))
+                                .py(px(6.))
+                                .bg(rgba(theme.second_background))
+                                .child(Label::new(name).element(window, cx)),
+                        )
                         .child(centre_button(
                             format!("group-collapse-{first}"),
                             "Collapse",
@@ -724,6 +817,7 @@ pub fn centre_panel(
                     && !note.app_name.is_empty()
                     && note.app_name != note.summary;
                 text.app.set_font_size(theme.small_font_size());
+                text.app.set_color(Some(theme.disabled_text.into()));
                 let icon = div()
                     .size(px(ICON_SIZE as f32))
                     .flex_none()
@@ -765,6 +859,17 @@ pub fn centre_panel(
                 }
                 if !text.body.text().is_empty() {
                     column = column.child(text.body.element(window, cx));
+                }
+                if hidden > 0 {
+                    column = column.child(group_more_button(
+                        index,
+                        hidden,
+                        key,
+                        snapshot,
+                        dispatch.clone(),
+                        window,
+                        cx,
+                    ));
                 }
                 // History never displays live actions or progress.
                 let mut card = div()
@@ -810,48 +915,20 @@ pub fn centre_panel(
                         cx,
                     ));
                 }
-                if hidden > 0 {
-                    let label = if hidden == 1 {
-                        "1 more notification".to_owned()
-                    } else {
-                        format!("{hidden} more notifications")
-                    };
-                    card = card.child(
-                        centre_button(
-                            format!("history-expand-{index}"),
-                            &label,
-                            snapshot,
-                            CentreOp::ToggleGroup(key),
-                            dispatch.clone(),
-                            window,
-                            cx,
-                        )
-                        .w_full(),
-                    );
-                }
                 list = list.child(centre_peek(card, index, hidden, expanded, cx));
             }
         }
     }
+    // No full opaque panel; each stock card and control pill is its own
+    // surface content over the transparent LayerShell background.
     div()
         .size_full()
         .flex()
         .flex_col()
-        .gap(px(12.))
+        .gap(px(8.))
         .p(px(12.))
-        .bg(rgba(theme.background))
-        .rounded(px(theme.huge_radius as f32))
         .child(header)
-        .child(
-            controls::switch("centre-dnd", "Do not disturb", expected, false, cx).on_change(
-                move |next, _, _, cx| {
-                    change(
-                        centre_intent(frame, generation, CentreOp::SetDnd { expected, next }),
-                        cx,
-                    )
-                },
-            ),
-        )
+        .child(dnd)
         .child(list)
 }
 #[cfg(test)]
@@ -1138,7 +1215,7 @@ mod native_tests {
         let nodes = json["nodes"].as_object().unwrap();
         let named = |name: &str| nodes.values().any(|n| n["aria"]["label"] == name);
         assert!(named("Clear"));
-        assert!(named("Close"));
+        assert!(named("Close notification center"));
         assert!(named("Do not disturb"));
         assert!(named("1 more notification"));
         assert!(nodes.values().any(|n| {
@@ -1501,6 +1578,31 @@ mod native_peek_tests {
             Modifiers::default(),
         );
         assert!(emitted.borrow().is_empty());
+        let more = visual.debug_bounds("history-expand-bounds-0").unwrap();
+        assert!(more.size.width + px(40.) < lead.size.width);
+        assert!(more.left() >= lead.left() + px(14. + 38. + 11.) - px(1.));
+        assert!(more.bottom() <= lead.bottom());
+        visual.simulate_click(
+            point(
+                more.left() + more.size.width / 2.,
+                more.top() + more.size.height / 2.,
+            ),
+            Modifiers::default(),
+        );
+        assert_eq!(
+            emitted.borrow().as_slice(),
+            &[centre_intent(
+                FramePin {
+                    admission: Admission {
+                        session_epoch: 1,
+                        output_epoch: 2
+                    },
+                    frame_epoch: 3
+                },
+                1,
+                CentreOp::ToggleGroup("fixture mail".into())
+            )]
+        );
         host.update(visual, |h, cx| {
             h.expanded.insert("fixture mail".into());
             cx.notify();
