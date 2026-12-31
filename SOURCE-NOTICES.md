@@ -216,3 +216,10 @@ ImageView and strict application theme-icon cache. Original MIT notice retained
 in `LICENSES/Medusa-MIT.txt`. Absolute paths are never accepted. Source tint
 awaits actual host appearance; raw pixmap colors preserved. No live SNI watcher,
 service registration, native input authority, or claim of GPU cache retirement.
+
+Launcher local SearchSession follows lawn-launcher
+`543924e46a8a50b5faa59fe6758534d07fefe81b`,
+`src/ui.rs::{new,apply_query,flush_query,select_category}`, including the
+150 ms input debounce and origin/category restoration. Original BSD
+attribution retained above. Local exact-frame drafts do not grant native
+input, launch, storage or timer ownership.

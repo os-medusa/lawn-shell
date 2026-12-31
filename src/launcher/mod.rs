@@ -27,3 +27,5 @@ pub mod locale;
 pub mod wheel;
 
 pub mod rename;
+
+pub mod search;

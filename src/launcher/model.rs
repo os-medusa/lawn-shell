@@ -15,6 +15,11 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Shared with the exact source-derived local search draft.
+pub(crate) fn normalize_query(query: &str) -> &str {
+    query.trim_matches(|c: char| c == ' ' || ('\t'..='\r').contains(&c))
+}
+
 pub const ALL: &str = "All";
 pub const FAVORITES: &str = "Favorites";
 pub const OTHER: &str = "Other";
@@ -377,9 +382,7 @@ impl Model {
     /// Search is global across all roots and folder members, independent of
     /// active category. Clearing it restores the still-selected category.
     pub fn set_query(&mut self, query: &str) {
-        self.query = query
-            .trim_matches(|c: char| c == ' ' || ('\t'..='\r').contains(&c))
-            .into();
+        self.query = normalize_query(query).into();
     }
 
     pub fn visible_rows(&self) -> Vec<Row> {
