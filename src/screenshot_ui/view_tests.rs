@@ -221,6 +221,100 @@ fn retired_preview_callbacks_cannot_consume_current_drag_or_replace_bounds(
     });
 }
 
+#[gpui::test]
+fn actual_partial_alt_drag_commits_last_centered_draft_only(cx: &mut TestAppContext) {
+    cx.update(lawn_toolkit::ui::init);
+    let emitted = Rc::new(RefCell::new(Vec::new()));
+    let capture = emitted.clone();
+    let mut ui = CaptureUi::default();
+    assert!(ui.observe_host(synthetic_host([false, false, true, false, false, false])));
+    assert!(ui.start_partial(false));
+    let (host, visual) = cx.add_window_view(move |_, _| fixture(ui, capture, true));
+    visual.update(|w, cx| w.draw(cx).clear(cx));
+    let preview = visual.debug_bounds("capture-selection-preview").unwrap();
+    let start = point(
+        preview.left() + preview.size.width * 0.4,
+        preview.top() + preview.size.height * 0.375,
+    );
+    let end = point(
+        preview.left() + preview.size.width * 0.5,
+        preview.top() + preview.size.height * 0.4375,
+    );
+    let alt = Modifiers {
+        alt: true,
+        ..Modifiers::default()
+    };
+    visual.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+    visual.simulate_mouse_move(end, Some(MouseButton::Left), alt);
+    visual.update(|w, cx| w.draw(cx).clear(cx));
+    let expected = Rect {
+        x: 300,
+        y: 250,
+        width: 200,
+        height: 100,
+    };
+    host.update(visual, |h, _| {
+        assert_eq!(h.preview.borrow().gesture.unwrap().draft, Some(expected));
+    });
+    assert!(emitted.borrow().is_empty());
+
+    // Releasing Alt before mouse-up must not change the already drawn draft.
+    visual.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+    let actions = emitted.borrow();
+    assert_eq!(actions.len(), 1);
+    let action = actions.first().unwrap().clone();
+    drop(actions);
+    assert_eq!(action.op, UiOp::FinishRegion(expected));
+    host.update(visual, |h, _| {
+        assert!(action.matches(&h.ui));
+        assert!(h.preview.borrow().gesture.is_none());
+    });
+}
+
+#[gpui::test]
+fn actual_toolbar_alt_drag_still_uses_ordinary_geometry(cx: &mut TestAppContext) {
+    cx.update(lawn_toolkit::ui::init);
+    let emitted = Rc::new(RefCell::new(Vec::new()));
+    let capture = emitted.clone();
+    let mut ui = CaptureUi::default();
+    assert!(ui.observe_host(synthetic_host([false, false, true, false, false, false])));
+    let (host, visual) = cx.add_window_view(move |_, _| fixture(ui, capture, true));
+    visual.update(|w, cx| w.draw(cx).clear(cx));
+    let preview = visual.debug_bounds("capture-selection-preview").unwrap();
+    let start = point(
+        preview.left() + preview.size.width * 0.1,
+        preview.top() + preview.size.height * 0.125,
+    );
+    let end = point(
+        preview.left() + preview.size.width * 0.2,
+        preview.top() + preview.size.height * 0.1875,
+    );
+    visual.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+    visual.simulate_mouse_move(
+        end,
+        Some(MouseButton::Left),
+        Modifiers {
+            alt: true,
+            ..Modifiers::default()
+        },
+    );
+    visual.update(|w, cx| w.draw(cx).clear(cx));
+    let expected = Rect {
+        x: 100,
+        y: 100,
+        width: 100,
+        height: 50,
+    };
+    host.update(visual, |h, _| {
+        assert_eq!(h.preview.borrow().gesture.unwrap().draft, Some(expected));
+    });
+    assert!(emitted.borrow().is_empty());
+    visual.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+    let actions = emitted.borrow();
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].op, UiOp::FinishRegion(expected));
+}
+
 #[test]
 fn source_safe_result_status_never_displays_saved_locator_or_name() {
     let mut saved = CaptureUi::default();
