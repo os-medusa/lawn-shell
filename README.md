@@ -30,7 +30,18 @@ The migration is based on the reviewed Lawn Compositor snapshot `3b2dad0c87e13a2
 
 ## Build and run
 
-The Rust workspace and locked build instructions will be added with the first implementation stages. Until then the repository contains no functional shell binary or service.
+The workspace pins Rust 1.100.1 and Lawn Toolkit 85f7dcd1. On Linux with the
+standard GPUI Fast Wayland build dependencies installed:
+
+```sh
+cargo build --locked
+cargo test --locked --no-default-features
+cargo test --locked
+cargo run --locked -- --version
+```
+
+The initial executable is a scaffold; the notification runtime is not enabled
+until its modules and initialization paths have been verified.
 
 The initial test environment will be isolated and headless. Do not start a second owner of `org.freedesktop.Notifications` in a real desktop session. Native UI will use Wayland LayerShell, not ordinary application windows.
 

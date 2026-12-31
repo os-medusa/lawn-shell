@@ -1,0 +1,38 @@
+[workspace]
+members = ["."]
+resolver = "3"
+
+[package]
+name = "lawn-shell"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+license = "GPL-3.0-only"
+publish = false
+description = "Single-process Wayland desktop shell for Medusa OS"
+repository = "https://github.com/os-medusa/lawn-shell"
+
+[features]
+default = ["gui", "dbus"]
+gui = ["dep:gpui", "dep:gpui_platform", "lawn-toolkit/gpui-fast"]
+dbus = ["dep:zbus", "dep:async-channel", "dep:futures-lite"]
+dbus-tests = ["dbus", "zbus/p2p", "zbus/bus-impl"]
+ui-tests = ["gui", "gpui/test-support", "lawn-toolkit/gpui-test-support"]
+
+[dependencies]
+lawn-toolkit = { git = "https://github.com/os-medusa/lawn-toolkit.git", rev = "85f7dcd1fc710a57471da3f6140fc446ff237be4", default-features = false }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+tempfile = "=3.27.0"
+anyhow = "=1.0.105"
+thiserror = "=2.0.24"
+libc = "=0.2.192"
+async-channel = { version = "=2.5.0", optional = true }
+futures-lite = { version = "=2.7.0", optional = true }
+zbus = { version = "=5.19.0", default-features = false, features = ["async-io", "blocking-api"], optional = true }
+gpui = { package = "gpui-fast", version = "=0.1.24", default-features = false, optional = true }
+gpui_platform = { package = "gpui-fast-platform", version = "=0.1.24", features = ["wayland"], default-features = false, optional = true }
+
+[[bin]]
+name = "lawn-shell"
+path = "src/main.rs"
