@@ -388,6 +388,7 @@ struct PreviewContext {
     revision: u64,
     output: u64,
     mode: Mode,
+    style: Style,
     bounds: Rect,
     enabled: bool,
 }
@@ -427,6 +428,7 @@ fn preview_context(ui: &CaptureUi) -> Option<PreviewContext> {
         revision: ui.view_revision(),
         output: ui.output()?,
         mode: ui.mode(),
+        style: ui.style(),
         bounds: ui.selected_bounds()?,
         enabled: ui.mode().source == Source::Region && ui.supported(ui.mode()) && !busy(ui),
     })
@@ -534,7 +536,11 @@ pub fn selection_preview(
     if !context.enabled {
         return div().child(preview);
     }
-    let original = ui.selection();
+    let original = if context.style == Style::Toolbar {
+        ui.selection()
+    } else {
+        None
+    };
     let stamp = ViewStamp::current(ui);
     let down = retained.clone();
     let moved = retained.clone();
@@ -577,7 +583,11 @@ pub fn selection_preview(
             else {
                 return;
             };
-            let draft = drag_rect(output, g.original, g.handle, g.anchor, p);
+            let draft = if context.style == Style::Partial {
+                partial_drag_rect(output, g.anchor, p, event.modifiers.alt)
+            } else {
+                drag_rect(output, g.original, g.handle, g.anchor, p)
+            };
             if let Some(current) = s.gesture.as_mut() {
                 current.draft = draft;
             }
@@ -589,13 +599,15 @@ pub fn selection_preview(
             let Some(g) = s.take_gesture(context) else {
                 return;
             };
-            let Some(p) = s
-                .bounds
-                .and_then(|b| logical_point(b, output, event.position))
-            else {
-                return;
+            let draft = if context.style == Style::Partial {
+                // The source commits the last moved partial draft, not a
+                // new geometry inferred from release modifiers or position.
+                g.draft.filter(|r| r.width >= 2 && r.height >= 2)
+            } else {
+                s.bounds
+                    .and_then(|b| logical_point(b, output, event.position))
+                    .and_then(|p| drag_rect(output, g.original, g.handle, g.anchor, p))
             };
-            let draft = drag_rect(output, g.original, g.handle, g.anchor, p);
             drop(s);
             w.refresh();
             if let Some(r) = draft {

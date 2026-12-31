@@ -258,6 +258,33 @@ pub fn between(bounds: Rect, a: Point, b: Point) -> Option<Rect> {
     };
     r.valid().then_some(r)
 }
+/// Source partial-selection drag: Alt draws from the centre, then clamps
+/// both corners to the output. Ordinary selection remains anchor-to-pointer.
+pub fn partial_drag_rect(bounds: Rect, anchor: Point, p: Point, alt: bool) -> Option<Rect> {
+    if !bounds.valid() {
+        return None;
+    }
+    if !alt {
+        return between(bounds, anchor, p);
+    }
+    let x = i64::from(anchor.x).clamp(i64::from(bounds.x), bounds.right());
+    let y = i64::from(anchor.y).clamp(i64::from(bounds.y), bounds.bottom());
+    let dx = (i64::from(p.x) - x).abs();
+    let dy = (i64::from(p.y) - y).abs();
+    let clamp_x = |x: i64| x.clamp(i64::from(bounds.x), bounds.right()) as i32;
+    let clamp_y = |y: i64| y.clamp(i64::from(bounds.y), bounds.bottom()) as i32;
+    between(
+        bounds,
+        Point {
+            x: clamp_x(x - dx),
+            y: clamp_y(y - dy),
+        },
+        Point {
+            x: clamp_x(x + dx),
+            y: clamp_y(y + dy),
+        },
+    )
+}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Handle {
     TopLeft,

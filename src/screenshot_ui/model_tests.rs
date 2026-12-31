@@ -104,6 +104,59 @@ fn source_geometry_half_center_handles_and_clamping() {
 }
 
 #[test]
+fn partial_alt_draft_is_centered_reversible_and_clamped() {
+    let bounds = rect(0, 0, 1000, 800);
+    let anchor = Point { x: 400, y: 300 };
+    let end = Point { x: 500, y: 350 };
+    assert_eq!(
+        partial_drag_rect(bounds, anchor, end, false),
+        Some(rect(400, 300, 100, 50))
+    );
+    assert_eq!(
+        partial_drag_rect(bounds, anchor, end, true),
+        Some(rect(300, 250, 200, 100))
+    );
+    assert_eq!(
+        partial_drag_rect(bounds, anchor, Point { x: 300, y: 250 }, true),
+        Some(rect(300, 250, 200, 100))
+    );
+    assert_eq!(
+        partial_drag_rect(
+            bounds,
+            Point { x: 10, y: 790 },
+            Point { x: 100, y: 700 },
+            true
+        ),
+        Some(rect(0, 700, 100, 100))
+    );
+    assert_eq!(
+        partial_drag_rect(
+            rect(-1000, -800, 1000, 800),
+            Point { x: -600, y: -500 },
+            Point { x: -500, y: -450 },
+            true
+        ),
+        Some(rect(-700, -550, 200, 100))
+    );
+    assert_eq!(
+        partial_drag_rect(bounds, anchor, Point { x: 500, y: 300 }, true),
+        None
+    );
+    assert_eq!(
+        partial_drag_rect(
+            bounds,
+            anchor,
+            Point {
+                x: i32::MIN,
+                y: i32::MAX,
+            },
+            true
+        ),
+        Some(bounds)
+    );
+}
+
+#[test]
 fn partial_region_auto_confirms_and_center_clips_to_exact_output() {
     let mut ui = CaptureUi::default();
     assert!(ui.observe_host(host(1, [true; 6])));
