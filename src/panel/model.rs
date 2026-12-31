@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const HEIGHT: u32 = 32;
 const MAX_MENU_ITEMS: usize = 512;
 const MAX_DEPTH: usize = 32;
-const MAX_TRAY: usize = 64;
+pub(super) const MAX_TRAY: usize = 64;
 const MAX_TEXT: usize = 512;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -62,7 +62,7 @@ pub struct Menu {
     pub complete: bool,
     pub rows: Vec<MenuItem>,
 }
-fn valid_text(v: &str) -> bool {
+pub(super) fn valid_text(v: &str) -> bool {
     !v.is_empty() && v.len()<=MAX_TEXT && !v.chars().any(|c| c.is_control() || matches!(c,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
 }
 impl Menu {

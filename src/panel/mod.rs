@@ -10,3 +10,5 @@ pub mod calendar;
 #[cfg(feature = "gui")]
 pub mod calendar_view;
 pub mod clock;
+
+pub mod tray;

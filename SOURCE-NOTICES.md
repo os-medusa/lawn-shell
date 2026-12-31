@@ -182,3 +182,10 @@ light assets; their geometry is retained, metadata stripped and static
 paint mapped to currentColor. Original Copyright 2026 Reion Wong and
 Cutefish BSD-3-Clause terms retained in LICENSES/Cutefish-BSD-3-Clause.txt. No live power action or sensor service
 is authorized by these local projections or views.
+
+Panel bounded StatusNotifierItem projection follows lawn-panel
+`0df756f44a76d6649207ac0d00cee4740ded09c2` `src/tray.rs`
+including Passive visibility, attention icon/pixmap fallback and network ARGB
+to straight RGBA selection. Copyright (c) 2026 Medusa OS contributors, MIT;
+retained `LICENSES/Medusa-MIT.txt`. No new watcher, owner, icon file lookup
+or native action authority.
