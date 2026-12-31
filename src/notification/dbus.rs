@@ -1,0 +1,513 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Source-derived portions: Copyright 2026 Reion Wong <reionwong@gmail.com>
+// See LICENSES/Cutefish-BSD-3-Clause.txt for the original BSD license.
+//! Internal notification wire adapter, source-derived from Lawn Compositor
+//! notification_server.rs and notifications.rs (3b2dad0c). The foreground
+//! shell owns all mutable application state; no UI objects cross D-Bus threads.
+use super::model::{Event, Notification};
+use async_channel::{Receiver, Sender, TrySendError};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+use zbus::{
+    Connection,
+    connection::Builder,
+    fdo::{Error, RequestNameFlags, RequestNameReply, Result},
+    message::Header,
+    zvariant::{OwnedValue, Str},
+};
+
+pub const SERVICE: &str = "org.freedesktop.Notifications";
+pub const PATH: &str = "/org/freedesktop/Notifications";
+pub const SETTINGS_SERVICE: &str = "org.cutefish.Notification";
+pub const SETTINGS_PATH: &str = "/Notification";
+/// Limit pending foreground operations, including settings traffic.
+pub const QUEUE_CAPACITY: usize = 64;
+pub const MAX_TEXT_BYTES: usize = 64 * 1024;
+pub const MAX_ACTION_STRINGS: usize = 128;
+pub const MAX_HINTS: usize = 128;
+pub type Hints = HashMap<String, OwnedValue>;
+pub type Reply<T> = Sender<Result<T>>;
+
+/// Only the actually provided optional features are advertised, not the
+/// upstream server's whole capability list.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Capabilities {
+    pub body: bool,
+    pub actions: bool,
+    pub persistence: bool,
+    pub body_markup: bool,
+    pub body_hyperlinks: bool,
+    pub icon_static: bool,
+}
+impl Capabilities {
+    fn names(self) -> Vec<String> {
+        [
+            (self.body, "body"),
+            (self.actions, "actions"),
+            (self.persistence, "persistence"),
+            (self.body_markup, "body-markup"),
+            (self.body_hyperlinks, "body-hyperlinks"),
+            (self.icon_static, "icon-static"),
+        ]
+        .into_iter()
+        .filter(|(enabled, _)| *enabled)
+        .map(|(_, name)| name.into())
+        .collect()
+    }
+}
+
+#[derive(Debug)]
+pub struct ApplicationInfo {
+    pub key: String,
+    pub name: String,
+    pub icon: String,
+    pub mode: i32,
+}
+impl ApplicationInfo {
+    fn into_wire(self) -> Hints {
+        HashMap::from([
+            ("key".into(), OwnedValue::from(Str::from(self.key))),
+            ("name".into(), OwnedValue::from(Str::from(self.name))),
+            ("icon".into(), OwnedValue::from(Str::from(self.icon))),
+            ("mode".into(), OwnedValue::from(self.mode)),
+        ])
+    }
+}
+
+/// Single queue, consumed only by the UI/event loop. Replies are exactly once
+/// and must be delivered after applying the foreground mutation (if any).
+/// Dropping any pending command closes its one-shot reply.
+pub enum Command {
+    Notify {
+        notification: Box<Notification>,
+        replaces_id: u32,
+        reply: Reply<u32>,
+    },
+    Close {
+        sender: String,
+        id: u32,
+        reply: Reply<()>,
+    },
+    GetDoNotDisturb {
+        reply: Reply<bool>,
+    },
+    SetDoNotDisturb {
+        enabled: bool,
+        reply: Reply<()>,
+    },
+    Applications {
+        reply: Reply<Vec<ApplicationInfo>>,
+    },
+    SetApplicationMode {
+        key: String,
+        mode: i32,
+        reply: Reply<()>,
+    },
+}
+
+struct WireRequest {
+    app_name: String,
+    replaces_id: u32,
+    app_icon: String,
+    summary: String,
+    body: String,
+    actions: Vec<String>,
+    hints: Hints,
+    expire_timeout: i32,
+}
+fn unavailable() -> Error {
+    Error::Failed("Notification service unavailable".into())
+}
+fn too_large() -> Error {
+    Error::LimitsExceeded("Notification exceeds message limits".into())
+}
+fn trusted_sender(header: &Header<'_>) -> Result<String> {
+    header
+        .sender()
+        .map(ToString::to_string)
+        .ok_or(Error::AccessDenied("Missing D-Bus sender".into()))
+}
+fn string_hint(hints: &Hints, key: &str) -> String {
+    hints
+        .get(key)
+        .and_then(|v| <&str>::try_from(v).ok())
+        .unwrap_or_default()
+        .into()
+}
+fn int_hint(hints: &Hints, key: &str, fallback: i32) -> i32 {
+    let Some(v) = hints.get(key) else {
+        return fallback;
+    };
+    macro_rules! checked { ($($t:ty),+) => {$(if let Ok(n) = <$t>::try_from(v) { return i32::from(n); })+} }
+    checked!(u8, i16, u16, i32, bool);
+    if let Ok(n) = u32::try_from(v) {
+        return i32::try_from(n).unwrap_or(fallback);
+    }
+    if let Ok(n) = i64::try_from(v) {
+        return i32::try_from(n).unwrap_or(fallback);
+    }
+    if let Ok(n) = u64::try_from(v) {
+        return i32::try_from(n).unwrap_or(fallback);
+    }
+    if let Ok(s) = <&str>::try_from(v) {
+        return s.parse().unwrap_or(fallback);
+    }
+    fallback
+}
+impl WireRequest {
+    fn parse(mut self, sender: String) -> Result<(Notification, u32)> {
+        // The service sender is obtained from D-Bus's authenticated message
+        // header only. No application-supplied hint can override it.
+        if !sender.starts_with(':') {
+            return Err(Error::AccessDenied("Missing unique sender".into()));
+        }
+        let desktop_entry = string_hint(&self.hints, "desktop-entry");
+        // Unverified client paths and image bytes are never read by this bridge.
+        // A future bounded image resolver may normalize them with exact provenance.
+        let app_icon = if self.app_icon.contains(['/', '\\']) || self.app_icon.starts_with("file:")
+        {
+            String::new()
+        } else {
+            self.app_icon
+        };
+        if self.hints.len() > MAX_HINTS
+            || self.actions.len() > MAX_ACTION_STRINGS
+            || [
+                &self.app_name,
+                &app_icon,
+                &self.summary,
+                &self.body,
+                &desktop_entry,
+            ]
+            .into_iter()
+            .map(String::len)
+            .chain(self.actions.iter().map(String::len))
+            .try_fold(0usize, usize::checked_add)
+            .is_none_or(|n| n > MAX_TEXT_BYTES)
+        {
+            return Err(too_large());
+        }
+        self.actions.truncate(self.actions.len() / 2 * 2);
+        Ok((
+            Notification {
+                service: sender,
+                app_name: self.app_name,
+                app_icon,
+                summary: self.summary,
+                body: self.body,
+                desktop_entry,
+                actions: self.actions,
+                timeout: self.expire_timeout,
+                urgency: match int_hint(&self.hints, "urgency", 1) {
+                    n @ 0..=2 => n,
+                    _ => 1,
+                },
+                value: int_hint(&self.hints, "value", -1),
+                ..Default::default()
+            },
+            self.replaces_id,
+        ))
+    }
+}
+
+#[derive(Clone)]
+struct WireServer {
+    sender: Sender<Command>,
+    ready: Arc<AtomicBool>,
+    capabilities: Capabilities,
+}
+impl WireServer {
+    fn require_ready(&self) -> Result<()> {
+        if self.ready.load(Ordering::Acquire) && !self.sender.is_closed() {
+            Ok(())
+        } else {
+            Err(unavailable())
+        }
+    }
+    fn enqueue(&self, command: Command) -> Result<()> {
+        self.require_ready()?;
+        self.sender.try_send(command).map_err(|e| match e {
+            TrySendError::Full(_) => Error::LimitsExceeded("Notification queue is full".into()),
+            TrySendError::Closed(_) => unavailable(),
+        })
+    }
+    async fn call<T>(&self, make: impl FnOnce(Reply<T>) -> Command) -> Result<T> {
+        let (reply, receive) = async_channel::bounded(1);
+        self.enqueue(make(reply))?;
+        receive.recv().await.map_err(|_| unavailable())?
+    }
+}
+#[zbus::interface(name = "org.freedesktop.Notifications")]
+impl WireServer {
+    #[zbus(name = "Notify", out_args("id"))]
+    #[allow(clippy::too_many_arguments)]
+    async fn notify(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        app_name: String,
+        replaces_id: u32,
+        app_icon: String,
+        summary: String,
+        body: String,
+        actions: Vec<String>,
+        hints: Hints,
+        expire_timeout: i32,
+    ) -> Result<u32> {
+        let (notification, replaces_id) = WireRequest {
+            app_name,
+            replaces_id,
+            app_icon,
+            summary,
+            body,
+            actions,
+            hints,
+            expire_timeout,
+        }
+        .parse(trusted_sender(&header)?)?;
+        self.call(|reply| Command::Notify {
+            notification: Box::new(notification),
+            replaces_id,
+            reply,
+        })
+        .await
+    }
+    #[zbus(name = "CloseNotification")]
+    async fn close_notification(&self, #[zbus(header)] header: Header<'_>, id: u32) -> Result<()> {
+        let sender = trusted_sender(&header)?;
+        self.call(|reply| Command::Close { sender, id, reply })
+            .await
+    }
+    #[zbus(name = "GetCapabilities", out_args("capabilities"))]
+    fn get_capabilities(&self) -> Result<Vec<String>> {
+        self.require_ready()?;
+        Ok(self.capabilities.names())
+    }
+    #[zbus(
+        name = "GetServerInformation",
+        out_args("name", "vendor", "version", "spec_version")
+    )]
+    fn get_server_information(&self) -> Result<(&str, &str, &str, &str)> {
+        self.require_ready()?;
+        Ok(("Lawn Shell", "Lawn", env!("CARGO_PKG_VERSION"), "1.2"))
+    }
+    #[zbus(signal, name = "ActionInvoked")]
+    async fn action_invoked(
+        emitter: &zbus::object_server::SignalEmitter<'_>,
+        id: u32,
+        action_key: &str,
+    ) -> zbus::Result<()>;
+    #[zbus(signal, name = "NotificationClosed")]
+    async fn notification_closed(
+        emitter: &zbus::object_server::SignalEmitter<'_>,
+        id: u32,
+        reason: u32,
+    ) -> zbus::Result<()>;
+}
+struct WireSettings(WireServer);
+#[zbus::interface(name = "org.cutefish.Notification")]
+impl WireSettings {
+    #[zbus(name = "setDoNotDisturb")]
+    async fn set_do_not_disturb(&self, enabled: bool) -> Result<()> {
+        self.0
+            .call(|reply| Command::SetDoNotDisturb { enabled, reply })
+            .await
+    }
+    #[zbus(name = "applications")]
+    async fn applications(&self) -> Result<Vec<Hints>> {
+        let apps: Vec<ApplicationInfo> =
+            self.0.call(|reply| Command::Applications { reply }).await?;
+        Ok(apps.into_iter().map(ApplicationInfo::into_wire).collect())
+    }
+    #[zbus(name = "setApplicationMode")]
+    async fn set_application_mode(&self, key: String, mode: i32) -> Result<()> {
+        if key.len() > MAX_TEXT_BYTES {
+            return Err(too_large());
+        }
+        self.0
+            .call(|reply| Command::SetApplicationMode { key, mode, reply })
+            .await
+    }
+    #[zbus(property(emits_changed_signal = "false"), name = "doNotDisturb")]
+    async fn do_not_disturb(&self) -> Result<bool> {
+        self.0
+            .call(|reply| Command::GetDoNotDisturb { reply })
+            .await
+    }
+    #[zbus(signal, name = "doNotDisturbChanged")]
+    async fn disturb_changed_signal(
+        emitter: &zbus::object_server::SignalEmitter<'_>,
+    ) -> zbus::Result<()>;
+    #[zbus(signal, name = "applicationsChanged")]
+    async fn applications_changed(
+        emitter: &zbus::object_server::SignalEmitter<'_>,
+    ) -> zbus::Result<()>;
+}
+struct Inbox {
+    receiver: Receiver<Command>,
+    ready: Arc<AtomicBool>,
+}
+impl Inbox {
+    fn activate(&self) {
+        self.ready.store(true, Ordering::Release);
+    }
+    fn deactivate(&self) {
+        self.ready.store(false, Ordering::Release);
+        self.receiver.close();
+        while self.receiver.try_recv().is_ok() {}
+    }
+}
+impl Drop for Inbox {
+    fn drop(&mut self) {
+        self.deactivate();
+    }
+}
+fn bridge(capabilities: Capabilities) -> (WireServer, Inbox) {
+    let (sender, receiver) = async_channel::bounded(QUEUE_CAPACITY);
+    let ready = Arc::new(AtomicBool::new(false));
+    (
+        WireServer {
+            sender,
+            ready: ready.clone(),
+            capabilities,
+        },
+        Inbox { receiver, ready },
+    )
+}
+
+/// Owns one fresh session-bus connection and *both* legacy names. Call before
+/// loading shared history/settings; activation is deliberately separate. On
+/// ownership conflict the whole connection closes without requesting replacement.
+pub struct NotificationBus {
+    connection: Connection,
+    inbox: Inbox,
+}
+impl NotificationBus {
+    pub async fn connect(capabilities: Capabilities) -> zbus::Result<Self> {
+        Self::connect_with_builder(Builder::session()?, capabilities).await
+    }
+    async fn connect_with_builder(
+        builder: Builder<'_>,
+        capabilities: Capabilities,
+    ) -> zbus::Result<Self> {
+        let (wire, inbox) = bridge(capabilities);
+        let connection = builder
+            .serve_at(PATH, wire.clone())?
+            .serve_at(SETTINGS_PATH, WireSettings(wire))?
+            .build()
+            .await?;
+        for name in [SERVICE, SETTINGS_SERVICE] {
+            // zbus's default flags permit replacement: always use this explicit
+            // singleton flag. Do not register with Builder::name().
+            match connection
+                .request_name_with_flags(name, RequestNameFlags::DoNotQueue.into())
+                .await
+            {
+                Ok(RequestNameReply::PrimaryOwner) => (),
+                Ok(_) => {
+                    let _ = connection.close().await;
+                    return Err(zbus::Error::NameTaken);
+                }
+                Err(error) => {
+                    let _ = connection.close().await;
+                    return Err(error);
+                }
+            }
+        }
+        Ok(Self { connection, inbox })
+    }
+    pub fn activate(&self) -> zbus::Result<()> {
+        if self.connection.is_closed() || self.inbox.receiver.is_closed() {
+            return Err(zbus::Error::Failure("Notification bus disconnected".into()));
+        }
+        self.inbox.activate();
+        Ok(())
+    }
+    pub fn is_connected(&self) -> bool {
+        !self.connection.is_closed() && !self.inbox.receiver.is_closed()
+    }
+    /// Call at most QUEUE_CAPACITY times per UI tick; bounded queue preserves
+    /// event-loop fairness. A closed connection invalidates pending commands.
+    pub fn try_command(&self) -> Option<Command> {
+        if !self.is_connected() {
+            self.inbox.deactivate();
+            return None;
+        }
+        if !self.inbox.ready.load(Ordering::Acquire) {
+            return None;
+        }
+        self.inbox.receiver.try_recv().ok()
+    }
+    /// Emit after applying the state transition, in the same ordered UI event
+    /// batch. Never signal historical rows or a guessed/replayed action.
+    pub async fn emit_event(&self, event: &Event) -> zbus::Result<()> {
+        if !self.inbox.ready.load(Ordering::Acquire) {
+            return Err(zbus::Error::Failure("Notification bus not active".into()));
+        }
+        if !self.is_connected() {
+            self.inbox.deactivate();
+            return Err(zbus::Error::Failure("Notification bus disconnected".into()));
+        }
+        let result = match event {
+            Event::Closed { id, reason } => {
+                self.connection
+                    .emit_signal(
+                        None::<&str>,
+                        PATH,
+                        SERVICE,
+                        "NotificationClosed",
+                        &(*id, *reason as u32),
+                    )
+                    .await
+            }
+            Event::ActionInvoked { id, key } => {
+                self.connection
+                    .emit_signal(None::<&str>, PATH, SERVICE, "ActionInvoked", &(*id, key))
+                    .await
+            }
+            _ => Ok(()),
+        };
+        if result.is_err() {
+            self.inbox.deactivate();
+        }
+        result
+    }
+    pub async fn emit_settings_changed(&self, event: SettingsSignal) -> zbus::Result<()> {
+        if !self.inbox.ready.load(Ordering::Acquire) {
+            return Err(zbus::Error::Failure("Notification bus not active".into()));
+        }
+        let member = match event {
+            SettingsSignal::DoNotDisturb => "doNotDisturbChanged",
+            SettingsSignal::Applications => "applicationsChanged",
+        };
+        if !self.is_connected() {
+            self.inbox.deactivate();
+            return Err(zbus::Error::Failure("Notification bus disconnected".into()));
+        }
+        let result = self
+            .connection
+            .emit_signal(None::<&str>, SETTINGS_PATH, SETTINGS_SERVICE, member, &())
+            .await;
+        if result.is_err() {
+            self.inbox.deactivate();
+        }
+        result
+    }
+    pub async fn shutdown(self) -> zbus::Result<()> {
+        self.inbox.deactivate();
+        self.connection.close().await
+    }
+}
+#[derive(Clone, Copy, Debug)]
+pub enum SettingsSignal {
+    DoNotDisturb,
+    Applications,
+}
+
+#[cfg(test)]
+#[path = "dbus_tests.rs"]
+mod tests;
