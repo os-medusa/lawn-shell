@@ -29,3 +29,6 @@ pub mod view;
 pub mod markup;
 
 pub mod friendly_time;
+
+#[cfg(feature = "gui")]
+pub mod surface_host;

@@ -199,6 +199,12 @@ impl Controller {
             output_epoch,
         })
     }
+    /// True only for the exact currently pending frame of the verified owner.
+    pub fn is_prepared(&self, owner: Owner, frame: &Frame) -> bool {
+        self.owner == Some(owner)
+            && self.admission() == Some(frame.pin.admission)
+            && self.pending[frame.role.index()].as_ref() == Some(frame)
+    }
     pub fn selected_output(&self) -> Option<Output> {
         self.admission()?;
         self.output.map(|(o, _)| o)
