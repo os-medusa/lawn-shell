@@ -247,6 +247,23 @@ impl NotificationState {
     pub fn banners_suppressed(&self) -> bool {
         self.suppressed
     }
+    /// Relative delay to the next timer that is actually armed. The shared
+    /// runtime can wait on this deadline rather than waking periodically when
+    /// all banners are hidden, hovered or persistent.
+    pub fn next_expiry_delay_ms(&self, monotonic_ms: u64) -> Option<u64> {
+        self.banners
+            .iter()
+            .filter_map(|banner| banner.running)
+            .map(|(start, interval)| {
+                if let Some(elapsed) = monotonic_ms.checked_sub(start) {
+                    interval.saturating_sub(elapsed)
+                } else {
+                    // Defensive only: the runtime uses a monotonic clock.
+                    start.saturating_sub(monotonic_ms).saturating_add(interval)
+                }
+            })
+            .min()
+    }
     pub fn banner_generation(&self, id: u32) -> Option<u64> {
         self.banners
             .iter()

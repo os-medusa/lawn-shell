@@ -397,3 +397,33 @@ fn center_promoted_to_banner_cannot_be_closed_by_stale_history_click() {
     assert!(s.history().is_empty());
     assert_eq!(ids(&s), [id]);
 }
+
+#[test]
+fn next_expiry_delay_tracks_only_current_visible_unhovered_timers() {
+    let mut s = NotificationState::default();
+    let mut fast = n(":1.1", "App", "fast");
+    fast.timeout = 1;
+    let (fast, _) = submit(&mut s, fast, 0, Policy::default(), 0);
+    let (slow, _) = submit(&mut s, n(":1.2", "App", "slow"), 0, Policy::default(), 0);
+    let mut persistent = n(":1.3", "App", "persistent");
+    persistent.timeout = 0;
+    let (persistent, _) = submit(&mut s, persistent, 0, Policy::default(), 0);
+    assert_eq!(s.next_expiry_delay_ms(100), None);
+    for id in [fast, slow, persistent] {
+        s.set_banner_visible(id, s.banner_generation(id).unwrap(), true, 100);
+    }
+    assert_eq!(s.next_expiry_delay_ms(100), Some(3000));
+    assert_eq!(s.next_expiry_delay_ms(99), Some(3001));
+    assert_eq!(s.next_expiry_delay_ms(3099), Some(1));
+    let generation = s.banner_generation(fast).unwrap();
+    s.set_banner_hovered(fast, generation, true, 3099);
+    assert_eq!(s.next_expiry_delay_ms(3099), Some(4001));
+    s.set_banner_hovered(fast, generation, false, 3200);
+    assert_eq!(s.next_expiry_delay_ms(3200), Some(3000));
+    assert_eq!(s.next_expiry_delay_ms(6200), Some(0));
+    assert!(closed(&s.tick(6200), fast, CloseReason::Expired));
+    assert_eq!(s.next_expiry_delay_ms(6200), Some(900));
+    assert!(closed(&s.tick(7100), slow, CloseReason::Expired));
+    assert_eq!(s.next_expiry_delay_ms(7100), None);
+    assert!(s.open(persistent).is_some());
+}
