@@ -15,3 +15,6 @@ pub mod position;
 
 #[cfg(feature = "dbus")]
 pub mod controller;
+
+#[cfg(feature = "dbus")]
+mod level_batch;

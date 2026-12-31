@@ -78,10 +78,10 @@ async fn peers() -> (Connection, Connection) {
 fn channel_exact_eight_methods_share_connection_and_object_removal_preserves_it() {
     block_on(async {
         let (server, client) = peers().await;
-        let bus = OsdBus::register_object(&server).await.unwrap();
+        let bus = OsdBus::register_for_private_peer(&server).await.unwrap();
         // Attempting a duplicate registration must not displace this exact
         // original interface; the following eight wire calls prove it.
-        assert!(OsdBus::register_object(&server).await.is_err());
+        assert!(OsdBus::register_for_private_peer(&server).await.is_err());
         let proxy = zbus::Proxy::new(&client, ":1.70", PATH, SERVICE)
             .await
             .unwrap();
@@ -139,7 +139,7 @@ fn channel_exact_eight_methods_share_connection_and_object_removal_preserves_it(
                 .await
                 .is_err()
         );
-        let replacement = OsdBus::register_object(&server).await.unwrap();
+        let replacement = OsdBus::register_for_private_peer(&server).await.unwrap();
         assert!(replacement.try_command().is_none());
         replacement.remove_object().await.unwrap();
         assert!(!server.is_closed());

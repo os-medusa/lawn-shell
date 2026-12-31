@@ -135,6 +135,13 @@ impl OsdBus {
             inbox,
         })
     }
+    /// Synthetic in-process Channel fixture only; deliberately publishes
+    /// just the object, not a daemon well-known name. Cross-module tests
+    /// can exercise the actual serial consumer, never production activation.
+    #[cfg(all(test, feature = "dbus-tests"))]
+    pub(crate) async fn register_for_private_peer(connection: &Connection) -> zbus::Result<Self> {
+        Self::register_object(connection).await
+    }
     pub async fn register(connection: &Connection) -> zbus::Result<Self> {
         let bus = Self::register_object(connection).await?;
         let result = connection
