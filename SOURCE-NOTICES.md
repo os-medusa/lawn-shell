@@ -170,3 +170,7 @@ retained as above; no actual clipboard or native image transfer is owned.
 Optional native-locale clipboard recorded-time formatting follows
 `clipboard_history.rs::title` from the same pinned compositor source and
 existing Toolkit DateTime/Locale services; no new clock or filesystem owner.
+
+Launcher folder overlay composition is adapted from lawn-launcher
+`543924e46a8a50b5faa59fe6758534d07fefe81b`, src/ui.rs folder UI, retaining
+the original source attribution and license described above.

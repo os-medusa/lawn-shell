@@ -6,7 +6,7 @@
 //! Current placeholder icons are stock embedded glyphs; verified installed
 //! icon/preview resolution and native drag/menu/activation are later bindings.
 use super::{
-    folder::BoxF,
+    folder::{self, BoxF, FolderGeometry},
     indicator::IndicatorGeometry,
     launch::ViewPin,
     metrics::{Margins, Metrics, Rect, pages_for},
@@ -35,6 +35,9 @@ pub enum Op {
     Search(String),
     Category(String),
     OpenFolder(String),
+    CloseFolder(String),
+    FolderPage { folder: String, page: usize },
+    FolderLaunch { folder: String, app: String },
     Launch(String),
     Page(usize),
 }
@@ -48,6 +51,13 @@ pub type Dispatch = Rc<dyn Fn(Intent, &mut App)>;
 /// One model snapshot. The owning host projects rows from the current trusted
 /// catalog; frame receipt and input admission stay independent of rendering.
 #[derive(Clone)]
+pub struct FolderSnapshot {
+    id: String,
+    page: usize,
+    selected: Option<String>,
+}
+
+#[derive(Clone)]
 pub struct Snapshot {
     pub pin: ViewPin,
     pub style: Style,
@@ -58,6 +68,7 @@ pub struct Snapshot {
     pub page: usize,
     pub selected: Option<String>,
     pub catalog_ready: bool,
+    folder: Option<FolderSnapshot>,
 }
 impl Snapshot {
     pub fn from_model(
@@ -82,7 +93,26 @@ impl Snapshot {
             page,
             selected,
             catalog_ready,
+            folder: None,
         }
+    }
+    /// The host supplies the exact open folder and selection in its current
+    /// projection. An unknown or disappeared folder stays modal but inert until
+    /// a fresh host snapshot closes it. Never silently grant root actions.
+    pub fn with_folder(mut self, id: String, page: usize, selected: Option<String>) -> Self {
+        self.folder = Some(FolderSnapshot { id, page, selected });
+        self
+    }
+    fn folder_projection(&self) -> Option<(&FolderSnapshot, &Row)> {
+        let f = self.folder.as_ref()?;
+        if !self.catalog_ready {
+            return None;
+        }
+        let row = self.rows.iter().find(|r| r.id == f.id && r.is_folder())?;
+        if row.children.is_empty() || row.children.iter().any(|r| r.is_folder()) {
+            return None;
+        }
+        Some((f, row))
     }
     fn page_rows(&self, m: &Metrics) -> &[Row] {
         let cap = m.page_count.max(1) as usize;
@@ -128,6 +158,9 @@ impl LauncherView {
             &search,
             window,
             |view, field, event: &InputEvent, window, cx| {
+                if view.snapshot.folder.is_some() {
+                    return;
+                }
                 let value = field.read(cx).value().to_string();
                 match event {
                     InputEvent::Change if value != view.snapshot.query && value.len() <= 4096 => {
@@ -198,9 +231,232 @@ impl LauncherView {
         }
     }
 }
+fn box_rect(b: BoxF) -> Rect {
+    Rect::new(
+        b.x.round() as i32,
+        b.y.round() as i32,
+        b.w.round() as i32,
+        b.h.round() as i32,
+    )
+}
+fn folder_geometry(m: &Metrics, count: usize, w: &Window, cx: &App) -> FolderGeometry {
+    let mut font = gpui::Font::default();
+    let family = &Theme::current(cx).font_family;
+    if !family.is_empty() {
+        font.family = family.clone().into();
+    }
+    let text = w.text_system();
+    let id = text.resolve_font(&font);
+    let size = px(folder::name_font(m) as f32);
+    let a = f64::from(f32::from(text.ascent(id, size)));
+    let d = f64::from(f32::from(text.descent(id, size))).abs();
+    FolderGeometry::new(m, count, (folder::name_height(m) - a - d) / 2. + a)
+}
+impl LauncherView {
+    fn render_folder(&self, m: &Metrics, window: &Window, cx: &App) -> Div {
+        let s = &self.snapshot;
+        let theme = Theme::current(cx);
+        let mut root = div()
+            .size_full()
+            .relative()
+            .overflow_hidden()
+            .bg(gpui::Rgba::from(theme.background));
+        // Source keeps the root grid visible, but its input is not current.
+        // This decorative copy has no controls, focus, click or drag handlers.
+        for (index, row) in s.page_rows(m).iter().enumerate() {
+            let glyph = if row.is_folder() { "folder" } else { "info" };
+            root = root.child(
+                place(div(), m.cell_rect(index))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(m.cell_spacing.max(0) as f32))
+                    .child(Icon::new(glyph, f64::from(m.icon_size.max(1))).element(cx))
+                    .child(label(&row.name, window, cx)),
+            );
+        }
+        let Some(request) = s.folder.as_ref() else {
+            return root;
+        };
+        let emit = self.dispatch.clone();
+        let pin = s.pin;
+        let folder_id = request.id.clone();
+        let backdrop = div()
+            .id("launcher-folder-dismiss")
+            .absolute()
+            .size_full()
+            .bg(gpui::Rgba::from(theme.text.with_alpha(0.15)))
+            .on_click(move |_, _, cx| {
+                emit(
+                    Intent {
+                        pin,
+                        operation: Op::CloseFolder(folder_id.clone()),
+                    },
+                    cx,
+                )
+            });
+        let mut overlay = div().absolute().size_full().occlude().child(backdrop);
+        let emit = self.dispatch.clone();
+        let folder_id = request.id.clone();
+        // A stock focused leaf button owns Enter; do not synthesize a second
+        // launch in the bubbling folder key handler. Host-native navigation
+        // still needs the current focused-frame/input receipt.
+        overlay = overlay.on_key_down(move |event, _, cx| {
+            if event.keystroke.key == "escape"
+                && !event.keystroke.modifiers.modified()
+                && !event.is_held
+            {
+                cx.stop_propagation();
+                emit(
+                    Intent {
+                        pin,
+                        operation: Op::CloseFolder(folder_id.clone()),
+                    },
+                    cx,
+                );
+            }
+        });
+        let Some((f, row)) = s.folder_projection() else {
+            return root.child(
+                overlay.child(
+                    div()
+                        .absolute()
+                        .top(px(24.))
+                        .w_full()
+                        .flex()
+                        .justify_center()
+                        .child(label("Folder unavailable", window, cx)),
+                ),
+            );
+        };
+        let g = folder_geometry(m, row.children.len(), window, cx);
+        let page = f.page.min(g.pages.saturating_sub(1));
+        let start = page.saturating_mul(g.capacity);
+        let end = start.saturating_add(g.capacity).min(row.children.len());
+        let children = &row.children[start..end];
+        let mut panel = place(div(), box_rect(g.panel))
+            .id("launcher-folder-panel")
+            .occlude()
+            .overflow_hidden()
+            .rounded(px((f64::from(m.icon_size) * 0.3).round() as f32))
+            .bg(gpui::Rgba::from(theme.second_background))
+            .debug_selector(|| "launcher-folder-panel".into());
+        for (i, child) in children.iter().enumerate() {
+            let slot = g.cell(m, i, 0.);
+            if slot.right() <= 0.
+                || slot.x >= f64::from(m.width)
+                || slot.bottom() <= 0.
+                || slot.y >= f64::from(m.height)
+            {
+                continue;
+            }
+            let rect = BoxF::new(slot.x - g.panel.x, slot.y - g.panel.y, slot.w, slot.h);
+            let emit = self.dispatch.clone();
+            let folder_id = f.id.clone();
+            let app = child.id.clone();
+            let id = app.clone();
+            let tile = controls::Button::new(format!("launcher-folder-tile-{app}"))
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(m.cell_spacing.max(0) as f32))
+                .accessibility_label(child.name.clone())
+                .aria_selected(f.selected.as_ref() == Some(&app))
+                .child(Icon::new("info", f64::from(m.icon_size.max(1))).element(cx))
+                .child(label(&child.name, window, cx))
+                .on_click(move |_, _, cx| {
+                    emit(
+                        Intent {
+                            pin,
+                            operation: Op::FolderLaunch {
+                                folder: folder_id.clone(),
+                                app: app.clone(),
+                            },
+                        },
+                        cx,
+                    )
+                });
+            panel = panel.child(
+                place(div(), box_rect(rect))
+                    .debug_selector(move || format!("launcher-folder-leaf-{id}"))
+                    .child(tile),
+            );
+        }
+        overlay = overlay.child(panel).child(
+            place(div(), box_rect(g.title))
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child({
+                    let mut title = Label::new(clip(&row.name, 512));
+                    title.set_font_size(f64::from(folder::name_font(m)));
+                    title.element(window, cx)
+                }),
+        );
+        if g.pages > 1 {
+            let indicator_geometry =
+                IndicatorGeometry::at(g.indicator, f64::from(m.indicator_dot_size.max(1)), g.pages);
+            for index in indicator_geometry.visible(0., f64::from(m.width)) {
+                let bounds = indicator_geometry.dot_rect(index);
+                if bounds.right() <= 0. || bounds.x >= f64::from(m.width) {
+                    continue;
+                }
+                let emit = self.dispatch.clone();
+                let folder_id = f.id.clone();
+                let hit = BoxF::new(
+                    bounds.x - indicator_geometry.spacing / 2.,
+                    g.indicator.y,
+                    indicator_geometry.dot + indicator_geometry.spacing,
+                    g.indicator.h,
+                );
+                overlay = overlay.child(
+                    place(div(), box_rect(hit)).child(
+                        controls::Button::new(format!("launcher-folder-page-{index}"))
+                            .size_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .aria_selected(index == page)
+                            .accessibility_label(format!("Folder page {}", index + 1))
+                            .child(
+                                div()
+                                    .size(px(indicator_geometry.dot as f32))
+                                    .rounded_full()
+                                    .bg(gpui::Rgba::from(if index == page {
+                                        theme.highlight
+                                    } else {
+                                        theme.disabled_text
+                                    })),
+                            )
+                            .on_click(move |_, _, cx| {
+                                emit(
+                                    Intent {
+                                        pin,
+                                        operation: Op::FolderPage {
+                                            folder: folder_id.clone(),
+                                            page: index,
+                                        },
+                                    },
+                                    cx,
+                                )
+                            }),
+                    ),
+                );
+            }
+        }
+        root.child(overlay)
+    }
+}
 impl Render for LauncherView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let m = self.metrics(window);
+        if self.snapshot.folder.is_some() {
+            return self.render_folder(&m, window, cx);
+        }
         let s = &self.snapshot;
         let theme = Theme::current(cx);
         let mut root = div()
@@ -450,5 +706,116 @@ mod tests {
                 .is_none()
         );
         assert_eq!(emitted.borrow().len(), 1);
+    }
+    #[gpui::test]
+    fn folder_modal_uses_exact_parent_leaf_and_disappears_on_catalog_loss(cx: &mut TestAppContext) {
+        cx.update(lawn_toolkit::ui::init);
+        let app = |id: &str, name: &str| InstalledApp {
+            id: id.into(),
+            name: name.into(),
+            generic_name: String::new(),
+            comment: String::new(),
+            icon: String::new(),
+            categories: vec!["Utility".into()],
+        };
+        let mut model = Model::new(Layout::default());
+        model.reconcile(vec![
+            app("one.desktop", "One"),
+            app("two.desktop", "Two"),
+            app("outside.desktop", "Outside"),
+        ]);
+        let folder = model
+            .create_folder("one.desktop", "Fixture folder")
+            .unwrap();
+        assert!(model.move_to_folder("two.desktop", &folder));
+        let pin = ViewPin {
+            context: ContextPin {
+                authority: 1,
+                session: 2,
+                output: 3,
+            },
+            context_revision: 4,
+            catalog: 5,
+            frame: 10,
+        };
+        let snapshot = Snapshot::from_model(
+            pin,
+            Style::Fullscreen(Margins::default()),
+            &model,
+            0,
+            None,
+            true,
+        )
+        .with_folder(folder.clone(), 0, Some("two.desktop".into()));
+        let emitted = Rc::new(RefCell::new(Vec::new()));
+        let capture = emitted.clone();
+        let (host, visual) = cx.add_window_view(move |w, cx| {
+            LauncherView::new(
+                snapshot,
+                Rc::new(move |event, _| capture.borrow_mut().push(event)),
+                w,
+                cx,
+            )
+        });
+        visual.simulate_accessibility_activation();
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(
+            visual
+                .debug_bounds("launcher-tile-bounds-outside.desktop")
+                .is_none()
+        );
+        let leaf = visual
+            .debug_bounds("launcher-folder-leaf-two.desktop")
+            .unwrap();
+        let panel = visual.debug_bounds("launcher-folder-panel").unwrap();
+        assert!(leaf.left() >= panel.left() && leaf.right() <= panel.right());
+        visual.simulate_click(
+            point(
+                leaf.left() + leaf.size.width / 2.,
+                leaf.top() + leaf.size.height / 2.,
+            ),
+            Modifiers::default(),
+        );
+        assert_eq!(
+            &*emitted.borrow(),
+            &[Intent {
+                pin,
+                operation: Op::FolderLaunch {
+                    folder: folder.clone(),
+                    app: "two.desktop".into()
+                }
+            }]
+        );
+        let next = ViewPin { frame: 11, ..pin };
+        let unknown = Snapshot::from_model(
+            next,
+            Style::Fullscreen(Margins::default()),
+            &model,
+            0,
+            None,
+            false,
+        )
+        .with_folder(folder.clone(), 0, Some("two.desktop".into()));
+        visual.update(|w, cx| host.update(cx, |v, cx| v.replace_snapshot(unknown, w, cx)));
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(visual.debug_bounds("launcher-folder-panel").is_none());
+        assert!(
+            visual
+                .debug_bounds("launcher-folder-leaf-two.desktop")
+                .is_none()
+        );
+        assert!(
+            visual
+                .debug_bounds("launcher-tile-bounds-outside.desktop")
+                .is_none()
+        );
+        visual.simulate_click(point(px(2.), px(2.)), Modifiers::default());
+        assert_eq!(
+            emitted.borrow().last(),
+            Some(&Intent {
+                pin: next,
+                operation: Op::CloseFolder(folder)
+            })
+        );
     }
 }
