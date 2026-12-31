@@ -142,3 +142,9 @@ Launcher local typed menu is adapted from lawn-launcher
 `543924e46a8a50b5faa59fe6758534d07fefe81b`, `src/ui.rs::menu_rows/menu_action`.
 Original Cutefish BSD-3-Clause notice and Lawn adaptations retained as above.
 No desktop link, native launch, Dock or filesystem authority is introduced.
+
+Launcher local drag transaction is adapted from lawn-launcher
+`543924e46a8a50b5faa59fe6758534d07fefe81b`,
+`src/ui.rs::{drag_target,update_drag,reorder_to,drag_timeout,drop_active}`.
+Original source attribution retained as above. No native pointer capture,
+surface, installed entry, file or activation authority is introduced.
