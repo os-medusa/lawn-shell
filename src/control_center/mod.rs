@@ -9,3 +9,11 @@ pub mod state;
 #[cfg(test)]
 #[path = "projection_tests.rs"]
 mod tests;
+
+pub mod adapters;
+pub mod interaction;
+pub mod slider;
+
+#[cfg(test)]
+#[path = "interaction_tests.rs"]
+mod interaction_tests;

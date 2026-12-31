@@ -26,7 +26,7 @@ fn wireless(key: &str, state: WirelessState, security: Security) -> WirelessNetw
         specific_path: format!("/org/example/AccessPoint/{key}"),
     }
 }
-fn observed() -> ServiceState {
+pub(super) fn observed() -> ServiceState {
     ServiceState {
         network: Some(NetworkState {
             devices: wired(),

@@ -1,0 +1,406 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Pure UI intent controller. The shared shell host must bind each observation
+//! to its current authoritative service owner and session, serialize the calls,
+//! and discard all outstanding requests on owner/session loss. No execution,
+//! timer, additional bus connection, or inferred service success here.
+use super::{
+    adapters::{
+        FrameworkRequest as F, PrivacyDevice, ServiceRequest as R, SettingsRequest,
+        plan_network_activation,
+    },
+    projection::{Detail, MediaAction, ModulesStyle, PanelState, RowAction, Tile, ViewState},
+    state::{ObservationError, ServiceState},
+};
+
+const SCAN_MS: u64 = 15_000;
+const BLUETOOTH_PENDING_MS: u64 = 5_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Page {
+    Main,
+    Detail(Detail),
+    Standalone(Detail),
+}
+impl Page {
+    fn detail(self) -> Option<Detail> {
+        match self {
+            Self::Main => None,
+            Self::Detail(d) | Self::Standalone(d) => Some(d),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FramePin {
+    revision: u64,
+    page: Page,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Frame {
+    pub pin: FramePin,
+    pub page: Page,
+    pub view: ViewState,
+    pub detail: Option<PanelState>,
+    /// A requested transition, never an observed checked state.
+    pub pending_bluetooth: Option<bool>,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub enum Intent {
+    Tile(Tile),
+    OpenDetail(Detail),
+    Toggle(bool),
+    Row(RowAction),
+    Media(MediaAction),
+    Brightness(i32),
+    Volume(f64),
+    Settings,
+    Escape,
+    Close,
+}
+#[derive(Default)]
+pub struct Dispatch {
+    pub requests: Vec<R>,
+}
+impl Dispatch {
+    fn one(request: R) -> Self {
+        Self {
+            requests: vec![request],
+        }
+    }
+    fn framework(request: F) -> Self {
+        Self::one(R::Framework(request))
+    }
+}
+
+pub struct ControlCenter {
+    observed: ServiceState,
+    revision: u64,
+    page: Option<Page>,
+    style: ModulesStyle,
+    scan_due: Option<u64>,
+    bluetooth_pending: Option<(bool, u64)>,
+    stopped: bool,
+}
+impl Default for ControlCenter {
+    fn default() -> Self {
+        Self {
+            observed: ServiceState::default(),
+            revision: 0,
+            page: None,
+            style: ModulesStyle::Grouped,
+            scan_due: None,
+            bluetooth_pending: None,
+            stopped: false,
+        }
+    }
+}
+impl ControlCenter {
+    fn bump(&mut self) -> Result<(), ObservationError> {
+        if self.stopped {
+            return Err(ObservationError::RevisionExhausted);
+        }
+        let Some(next) = self.revision.checked_add(1) else {
+            self.stopped = true;
+            self.clear();
+            return Err(ObservationError::RevisionExhausted);
+        };
+        self.revision = next;
+        Ok(())
+    }
+    fn clear(&mut self) {
+        self.observed = ServiceState::default();
+        self.close();
+    }
+    fn close(&mut self) {
+        self.page = None;
+        self.scan_due = None;
+        self.bluetooth_pending = None;
+    }
+    /// On service owner loss or session lock, discard old observations and
+    /// invalidate every retained frame even if the next snapshot is identical.
+    pub fn invalidate(&mut self) -> Result<(), ObservationError> {
+        self.clear();
+        self.bump()
+    }
+    pub fn observe(&mut self, state: ServiceState, now: u64) -> Result<Dispatch, ObservationError> {
+        if let Err(e) = state.validate() {
+            self.invalidate()?;
+            return Err(e);
+        }
+        self.bump()?;
+        let was_scanning = self.scan_eligible();
+        self.observed = state;
+        if let Some((target, deadline)) = self.bluetooth_pending
+            && (now >= deadline
+                || self
+                    .observed
+                    .bluetooth
+                    .as_ref()
+                    .is_none_or(|b| !b.available || b.enabled == target))
+        {
+            self.bluetooth_pending = None;
+        }
+        if self.scan_eligible() {
+            if !was_scanning {
+                return Ok(self.scan(now));
+            }
+        } else {
+            self.scan_due = None;
+        }
+        Ok(Dispatch::default())
+    }
+    pub fn open_main(&mut self, style: ModulesStyle) -> Result<(), ObservationError> {
+        self.bump()?;
+        self.close();
+        self.style = style;
+        self.page = Some(Page::Main);
+        Ok(())
+    }
+    pub fn open_standalone(
+        &mut self,
+        detail: Detail,
+        now: u64,
+    ) -> Result<Dispatch, ObservationError> {
+        self.bump()?;
+        self.close();
+        self.page = Some(Page::Standalone(detail));
+        Ok(self.scan_if_eligible(now))
+    }
+    fn scan_eligible(&self) -> bool {
+        self.page.and_then(Page::detail) == Some(Detail::Network)
+            && self
+                .observed
+                .network
+                .as_ref()
+                .is_some_and(|n| n.network.wireless_hw_enabled && n.network.wireless_enabled)
+    }
+    fn scan(&mut self, now: u64) -> Dispatch {
+        // A suspended timer never catches up with a burst of requests.
+        self.scan_due = now.checked_add(SCAN_MS);
+        Dispatch::framework(F::RequestScan)
+    }
+    fn scan_if_eligible(&mut self, now: u64) -> Dispatch {
+        if self.scan_eligible() {
+            self.scan(now)
+        } else {
+            self.scan_due = None;
+            Dispatch::default()
+        }
+    }
+    pub fn tick(&mut self, now: u64) -> Result<Dispatch, ObservationError> {
+        if self
+            .bluetooth_pending
+            .is_some_and(|(_, deadline)| now >= deadline)
+        {
+            self.bump()?;
+            self.bluetooth_pending = None;
+        }
+        if self.scan_due.is_some_and(|deadline| now >= deadline) && self.scan_eligible() {
+            return Ok(self.scan(now));
+        }
+        Ok(Dispatch::default())
+    }
+    pub fn frame(&self) -> Result<Option<Frame>, ObservationError> {
+        let Some(page) = self.page else {
+            return Ok(None);
+        };
+        Ok(Some(Frame {
+            pin: FramePin {
+                revision: self.revision,
+                page,
+            },
+            page,
+            view: ViewState::from_state(&self.observed, self.style)?,
+            detail: page
+                .detail()
+                .map(|d| PanelState::from_state(d, &self.observed))
+                .transpose()?,
+            pending_bluetooth: self.bluetooth_pending.map(|(target, _)| target),
+        }))
+    }
+    fn bluetooth(&mut self, value: bool, now: u64) -> Option<Dispatch> {
+        let b = self.observed.bluetooth.as_ref()?;
+        if !b.available || b.enabled == value || self.bluetooth_pending.is_some() {
+            return None;
+        }
+        self.bluetooth_pending = Some((value, now.checked_add(BLUETOOTH_PENDING_MS)?));
+        Some(Dispatch::framework(F::SetBluetoothEnabled(value)))
+    }
+    fn wireless(&self, value: bool) -> Option<Dispatch> {
+        let n = &self.observed.network.as_ref()?.network;
+        (n.wireless_hw_enabled && n.wireless_enabled != value)
+            .then(|| Dispatch::framework(F::EnableWireless(value)))
+    }
+    /// Only exact current visible frame actions; stale callbacks and disabled
+    /// or absent targets must not reach any existing service client.
+    pub fn dispatch(
+        &mut self,
+        pin: FramePin,
+        intent: Intent,
+        now: u64,
+    ) -> Result<Option<Dispatch>, ObservationError> {
+        if self.page != Some(pin.page) || self.revision != pin.revision || self.stopped {
+            return Ok(None);
+        }
+        let Some(frame) = self.frame()? else {
+            return Ok(None);
+        };
+        // Reserve the new revision before mutating/publishing a request;
+        // exhausting a revision cannot leave a stale frame actionable.
+        self.bump()?;
+        let result = match intent {
+            Intent::Close => {
+                self.close();
+                Some(Dispatch::default())
+            }
+            Intent::Escape => {
+                if matches!(pin.page, Page::Detail(_)) {
+                    self.page = Some(Page::Main);
+                    self.scan_due = None;
+                } else {
+                    self.close();
+                }
+                Some(Dispatch::default())
+            }
+            Intent::OpenDetail(d) if pin.page == Page::Main => {
+                let visible = match d {
+                    Detail::Network => frame.view.card(Tile::Wireless).is_some(),
+                    Detail::Ethernet => frame.view.card(Tile::Ethernet).is_some(),
+                    Detail::Bluetooth => frame.view.card(Tile::Bluetooth).is_some(),
+                    Detail::Volume => frame.view.sound.is_some(),
+                    Detail::Battery => false,
+                };
+                if visible {
+                    self.page = Some(Page::Detail(d));
+                    Some(self.scan_if_eligible(now))
+                } else {
+                    None
+                }
+            }
+            Intent::Tile(tile) if pin.page == Page::Main => {
+                match frame
+                    .view
+                    .card(tile)
+                    .filter(|c| c.enabled)
+                    .and_then(|c| c.checked)
+                {
+                    Some(value) => match tile {
+                        Tile::Wireless => self.wireless(!value),
+                        Tile::Bluetooth => self.bluetooth(!value, now),
+                        Tile::DarkMode => Some(Dispatch::one(R::SetDarkMode(!value))),
+                        Tile::DoNotDisturb => Some(Dispatch::one(R::SetDoNotDisturb(!value))),
+                        Tile::Camera => Some(Dispatch::one(R::SetPrivacy {
+                            device: PrivacyDevice::Camera,
+                            enabled: !value,
+                        })),
+                        Tile::Microphone => Some(Dispatch::one(R::SetPrivacy {
+                            device: PrivacyDevice::Microphone,
+                            enabled: !value,
+                        })),
+                        Tile::Ethernet => {
+                            self.page = Some(Page::Detail(Detail::Ethernet));
+                            Some(Dispatch::default())
+                        }
+                    },
+                    None => None,
+                }
+            }
+            Intent::Toggle(value) => {
+                if frame
+                    .detail
+                    .as_ref()
+                    .and_then(|d| d.switch)
+                    .is_some_and(|(enabled, checked)| enabled && checked != value)
+                {
+                    match pin.page.detail() {
+                        Some(Detail::Network) => self.wireless(value),
+                        Some(Detail::Bluetooth) => self.bluetooth(value, now),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            }
+            Intent::Row(action) => {
+                if frame.detail.as_ref().is_some_and(|d| {
+                    d.body_visible && d.rows.iter().any(|row| row.enabled && row.action == action)
+                }) {
+                    self.row(action)
+                } else {
+                    None
+                }
+            }
+            Intent::Media(action) if pin.page == Page::Main && frame.view.media.allows(action) => {
+                Some(Dispatch::framework(F::Media(action)))
+            }
+            Intent::Brightness(value)
+                if pin.page == Page::Main
+                    && frame.view.brightness.is_some()
+                    && (1..=100).contains(&value) =>
+            {
+                Some(Dispatch::framework(F::SetBrightness(value)))
+            }
+            Intent::Volume(value)
+                if (pin.page == Page::Main || pin.page.detail() == Some(Detail::Volume))
+                    && frame.view.sound.is_some()
+                    && value.is_finite()
+                    && (0.0..=1.0).contains(&value) =>
+            {
+                let value = (value * 100.0).round() / 100.0;
+                Some(Dispatch {
+                    requests: vec![
+                        R::Framework(F::SetVolume(value)),
+                        R::Framework(F::SetMuted(value == 0.0)),
+                    ],
+                })
+            }
+            Intent::Settings => pin.page.detail().map(|d| {
+                self.close();
+                Dispatch::one(R::Settings(SettingsRequest::page(d)))
+            }),
+            _ => None,
+        };
+        // Rejected actions cannot mutate any state and need not invalidate
+        // other still-visible callbacks. Accepted actions get a new frame.
+        if result.is_none() {
+            self.revision = pin.revision;
+        }
+        Ok(result)
+    }
+    fn row(&mut self, action: RowAction) -> Option<Dispatch> {
+        match action {
+            RowAction::StopHotspot => Some(Dispatch::framework(F::StopHotspot)),
+            RowAction::Network(key) => {
+                let network = self
+                    .observed
+                    .network
+                    .as_ref()?
+                    .networks
+                    .iter()
+                    .find(|n| n.key == key)?;
+                let plan = plan_network_activation(network)?;
+                if plan.close_panel {
+                    self.close();
+                }
+                Some(Dispatch::framework(plan.request))
+            }
+            RowAction::Bluetooth(path) => {
+                let d = self
+                    .observed
+                    .bluetooth
+                    .as_ref()?
+                    .devices
+                    .iter()
+                    .find(|d| d.path == path)?;
+                Some(Dispatch::framework(F::SetBluetoothDeviceConnected {
+                    path,
+                    connected: !d.connected,
+                }))
+            }
+            RowAction::AudioOutput(id) => Some(Dispatch::framework(F::SetDefaultOutput(id))),
+            RowAction::PowerProfile(profile) => {
+                Some(Dispatch::framework(F::SetPowerProfile(profile)))
+            }
+        }
+    }
+}
