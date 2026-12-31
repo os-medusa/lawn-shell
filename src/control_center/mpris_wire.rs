@@ -6,7 +6,7 @@
 //! art loader or source of arbitrary player-name/method authority.
 use super::{
     interaction::{ControlCenter, ReviewedMedia},
-    observations::{BookError, Domain, ObservationBook, OwnerPin, ReadTicket, Update},
+    observations::{BookError, Domain, ObservationBook, OwnerPin, ReadLease, ReadTicket, Update},
     projection::MediaAction,
     state::{MAX_TEXT_BYTES, MediaState},
     wire_client::{Submission, SubmitError},
@@ -36,13 +36,14 @@ pub enum ReadFailure {
     Malformed,
     Transport,
     Deadline,
+    Revoked,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum ReadStatus {
     Decoded(MediaState),
     Unknown(ReadFailure),
 }
-pub struct PlayerRead(ReadTicket);
+pub struct PlayerRead(ReadLease);
 pub struct PlayerReadResult {
     ticket: ReadTicket,
     status: ReadStatus,
@@ -247,46 +248,56 @@ impl<'a> CurrentPlayerBinding<'a> {
         if ticket.owner() != self.owner {
             return Err(SubmitError::BindingMismatch);
         }
-        if !book.mark_read_started(ticket) {
-            return Err(SubmitError::Stale);
-        }
-        Ok(PlayerRead(ticket))
+        let lease = book
+            .start_transport_read(ticket)
+            .ok_or(SubmitError::Stale)?;
+        Ok(PlayerRead(lease))
     }
     pub async fn read_player(
         &self,
-        book: &ObservationBook,
         read: PlayerRead,
         deadline: impl Future<Output = ()>,
     ) -> Result<PlayerReadResult, SubmitError> {
-        let ticket = read.0;
+        let lease = read.0;
+        let ticket = lease.ticket();
         if ticket.owner() != self.owner {
             return Err(SubmitError::BindingMismatch);
         }
-        if !book.read_started_current(ticket) {
-            return Err(SubmitError::Stale);
-        }
-        let status = if self.connection.is_closed() {
+        let status = if !lease.is_current() {
+            ReadStatus::Unknown(ReadFailure::Revoked)
+        } else if self.connection.is_closed() {
             ReadStatus::Unknown(ReadFailure::Transport)
         } else {
             futures_lite::future::or(
                 async {
-                    deadline.await;
-                    ReadStatus::Unknown(ReadFailure::Deadline)
+                    lease.revoked().await;
+                    ReadStatus::Unknown(ReadFailure::Revoked)
                 },
-                async {
-                    match self.read_maps().await {
-                        Ok((root, player)) => parse(root, player)
-                            .map(ReadStatus::Decoded)
-                            .unwrap_or(ReadStatus::Unknown(ReadFailure::Malformed)),
-                        Err(e) => ReadStatus::Unknown(e),
-                    }
-                },
+                futures_lite::future::or(
+                    async {
+                        deadline.await;
+                        ReadStatus::Unknown(ReadFailure::Deadline)
+                    },
+                    async {
+                        match self.read_maps(&lease).await {
+                            Ok((root, player)) => parse(root, player)
+                                .map(ReadStatus::Decoded)
+                                .unwrap_or(ReadStatus::Unknown(ReadFailure::Malformed)),
+                            Err(e) => ReadStatus::Unknown(e),
+                        }
+                    },
+                ),
             )
             .await
         };
+        let status = if lease.is_current() {
+            status
+        } else {
+            ReadStatus::Unknown(ReadFailure::Revoked)
+        };
         Ok(PlayerReadResult { ticket, status })
     }
-    async fn read_maps(&self) -> Result<(Properties, Properties), ReadFailure> {
+    async fn read_maps(&self, lease: &ReadLease) -> Result<(Properties, Properties), ReadFailure> {
         async fn query(
             binding: &CurrentPlayerBinding<'_>,
             interface: &str,
@@ -307,6 +318,9 @@ impl<'a> CurrentPlayerBinding<'a> {
         // Both belong to the same exact owner/read ticket. A replacement or
         // newer signal invalidates the eventual combined receipt.
         let root = query(self, ROOT).await?;
+        if !lease.is_current() {
+            return Err(ReadFailure::Revoked);
+        }
         let player = query(self, PLAYER).await?;
         Ok((root, player))
     }
@@ -629,7 +643,7 @@ mod tests {
                 let read = binding.prepare_read(&mut book, ticket).unwrap();
                 assert!(binding.prepare_read(&mut book, ticket).is_err());
                 let decoded = binding
-                    .read_player(&book, read, std::future::pending())
+                    .read_player(read, std::future::pending())
                     .await
                     .unwrap();
                 assert!(
@@ -694,7 +708,7 @@ mod tests {
                 assert_eq!(book.snapshot().unwrap().media, None);
                 let read = binding.prepare_read(&mut book, refresh).unwrap();
                 let expired = binding
-                    .read_player(&book, read, std::future::ready(()))
+                    .read_player(read, std::future::ready(()))
                     .await
                     .unwrap();
                 assert_eq!(

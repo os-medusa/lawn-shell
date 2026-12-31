@@ -452,7 +452,7 @@ mod tests {
                 let read = screen.prepare_screen_read(&mut book, t).unwrap();
                 assert!(
                     screen
-                        .read_screen(&book, read, std::future::pending())
+                        .read_screen(read, std::future::pending())
                         .await
                         .unwrap()
                         .finish(&mut book)
@@ -462,7 +462,7 @@ mod tests {
                 let read = keyboard.prepare_read(&mut book, t).unwrap();
                 assert!(
                     keyboard
-                        .read_keyboard(&book, read, std::future::pending())
+                        .read_keyboard(read, std::future::pending())
                         .await
                         .unwrap()
                         .finish(&mut book)

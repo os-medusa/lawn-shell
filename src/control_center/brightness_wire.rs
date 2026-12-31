@@ -7,7 +7,7 @@
 use super::{
     adapters::Bus,
     interaction::{ControlCenter, ReviewedBrightness},
-    observations::{BookError, Domain, ObservationBook, ReadTicket, Update},
+    observations::{BookError, Domain, ObservationBook, ReadLease, ReadTicket, Update},
     state::BrightnessState,
     wire_client::{OwnerBinding, Submission, SubmitError},
 };
@@ -26,6 +26,7 @@ pub enum ReadFailure {
     Malformed,
     Transport,
     Deadline,
+    Revoked,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReadStatus {
@@ -34,7 +35,7 @@ pub enum ReadStatus {
 }
 /// Nonclone transport preparation; a copied local read ticket cannot start
 /// another GetAll through this adapter.
-pub struct ScreenRead(ReadTicket);
+pub struct ScreenRead(ReadLease);
 pub struct ScreenReadResult {
     ticket: ReadTicket,
     status: ReadStatus,
@@ -124,52 +125,62 @@ impl OwnerBinding<'_> {
         if !self.screen_binding() || ticket.owner() != self.owner {
             return Err(SubmitError::BindingMismatch);
         }
-        if !book.mark_read_started(ticket) {
-            return Err(SubmitError::Stale);
-        }
-        Ok(ScreenRead(ticket))
+        let lease = book
+            .start_transport_read(ticket)
+            .ok_or(SubmitError::Stale)?;
+        Ok(ScreenRead(lease))
     }
     /// Consume the exact preparation, recheck before IO, and return an
     /// inert observation receipt; host finishes it only against LIVE book.
     pub async fn read_screen(
         &self,
-        book: &ObservationBook,
         read: ScreenRead,
         deadline: impl Future<Output = ()>,
     ) -> Result<ScreenReadResult, SubmitError> {
-        let ticket = read.0;
+        let lease = read.0;
+        let ticket = lease.ticket();
         if !self.screen_binding() || ticket.owner() != self.owner {
             return Err(SubmitError::BindingMismatch);
         }
-        if !book.read_started_current(ticket) {
-            return Err(SubmitError::Stale);
-        }
-        let status = if self.connection.is_closed() {
+        let status = if !lease.is_current() {
+            ReadStatus::Unknown(ReadFailure::Revoked)
+        } else if self.connection.is_closed() {
             ReadStatus::Unknown(ReadFailure::Transport)
         } else {
             futures_lite::future::or(
                 async {
-                    deadline.await;
-                    ReadStatus::Unknown(ReadFailure::Deadline)
+                    lease.revoked().await;
+                    ReadStatus::Unknown(ReadFailure::Revoked)
                 },
-                async {
-                    match self
-                        .connection
-                        .call_method(
-                            Some(self.destination.as_str()),
-                            PATH,
-                            Some(PROPERTIES),
-                            "GetAll",
-                            &(INTERFACE,),
-                        )
-                        .await
-                    {
-                        Ok(reply) => decode_reply(&reply),
-                        Err(_) => ReadStatus::Unknown(ReadFailure::Transport),
-                    }
-                },
+                futures_lite::future::or(
+                    async {
+                        deadline.await;
+                        ReadStatus::Unknown(ReadFailure::Deadline)
+                    },
+                    async {
+                        match self
+                            .connection
+                            .call_method(
+                                Some(self.destination.as_str()),
+                                PATH,
+                                Some(PROPERTIES),
+                                "GetAll",
+                                &(INTERFACE,),
+                            )
+                            .await
+                        {
+                            Ok(reply) => decode_reply(&reply),
+                            Err(_) => ReadStatus::Unknown(ReadFailure::Transport),
+                        }
+                    },
+                ),
             )
             .await
+        };
+        let status = if lease.is_current() {
+            status
+        } else {
+            ReadStatus::Unknown(ReadFailure::Revoked)
         };
         Ok(ScreenReadResult { ticket, status })
     }
@@ -418,9 +429,9 @@ mod tests {
     fn one_transport_read_receipt_and_new_signal_revokes_exact_result() {
         let (mut b, _, owner) = observed();
         let ticket = b.begin_read(owner).unwrap().unwrap();
-        assert!(b.mark_read_started(ticket));
-        assert!(!b.mark_read_started(ticket));
-        assert!(b.read_started_current(ticket));
+        let lease = b.start_transport_read(ticket).unwrap();
+        assert!(b.start_transport_read(ticket).is_none());
+        assert!(lease.is_current());
         let stale = ScreenReadResult {
             ticket,
             status: ReadStatus::Decoded(BrightnessState {
@@ -430,11 +441,11 @@ mod tests {
         };
         b.signal(owner, Update::Unavailable(Domain::Brightness))
             .unwrap();
-        assert!(!b.read_started_current(ticket));
+        assert!(!lease.is_current());
         assert!(!stale.finish(&mut b).unwrap());
         assert_eq!(b.snapshot().unwrap().brightness, None);
         let fresh = b.begin_read(owner).unwrap().unwrap();
-        assert!(b.mark_read_started(fresh));
+        let _lease = b.start_transport_read(fresh).unwrap();
         let decoded = ScreenReadResult {
             ticket: fresh,
             status: ReadStatus::Decoded(BrightnessState {
@@ -451,7 +462,7 @@ mod tests {
             })
         );
         let cancelled = b.begin_read(owner).unwrap().unwrap();
-        assert!(b.mark_read_started(cancelled));
+        let _lease = b.start_transport_read(cancelled).unwrap();
         assert!(b.cancel_read(cancelled).unwrap());
         assert_eq!(b.snapshot().unwrap().brightness, None);
         assert!(!b.cancel_read(cancelled).unwrap());
@@ -542,7 +553,7 @@ mod tests {
                 let prepared = binding.prepare_screen_read(&mut book, ticket).unwrap();
                 assert!(binding.prepare_screen_read(&mut book, ticket).is_err());
                 let decoded = binding
-                    .read_screen(&book, prepared, std::future::pending())
+                    .read_screen(prepared, std::future::pending())
                     .await
                     .unwrap();
                 assert_eq!(
@@ -587,13 +598,122 @@ mod tests {
                 let count = reads.load(Ordering::Relaxed);
                 let prep = binding.prepare_screen_read(&mut book, fresh).unwrap();
                 let expired = binding
-                    .read_screen(&book, prep, std::future::ready(()))
+                    .read_screen(prep, std::future::ready(()))
                     .await
                     .unwrap();
                 assert_eq!(expired.status(), ReadStatus::Unknown(ReadFailure::Deadline));
                 assert!(expired.finish(&mut book).unwrap());
                 assert_eq!(reads.load(Ordering::Relaxed), count);
                 assert!(rx.try_recv().is_err());
+            });
+        }
+
+        struct BlockingScreen {
+            entered: async_channel::Sender<()>,
+            release: async_channel::Receiver<()>,
+        }
+        #[zbus::interface(name = "org.cutefish.Services.Brightness")]
+        impl BlockingScreen {
+            #[zbus(property, name = "brightness")]
+            async fn brightness(&self) -> i32 {
+                self.entered.try_send(()).unwrap();
+                let _ = self.release.recv().await;
+                71
+            }
+            #[zbus(property, name = "brightnessEnabled")]
+            fn brightness_enabled(&self) -> bool {
+                true
+            }
+        }
+
+        #[test]
+        #[ignore = "Run isolated: private P2P Channel fixtures may intermittently stall"]
+        fn owner_loss_before_io_and_session_revocation_while_getall_pending() {
+            futures_lite::future::block_on(async {
+                let (a, b) = Channel::pair();
+                let guid = Guid::generate();
+                let (entered_tx, entered) = async_channel::bounded(1);
+                let (release, release_rx) = async_channel::bounded(1);
+                let server = Builder::authenticated_socket(a, guid.clone())
+                    .unwrap()
+                    .p2p()
+                    .unique_name(":1.70")
+                    .unwrap()
+                    .serve_at(
+                        PATH,
+                        BlockingScreen {
+                            entered: entered_tx,
+                            release: release_rx,
+                        },
+                    )
+                    .unwrap()
+                    .build()
+                    .await
+                    .unwrap();
+                let client = Builder::authenticated_socket(b, guid)
+                    .unwrap()
+                    .p2p()
+                    .unique_name(":1.71")
+                    .unwrap()
+                    .build()
+                    .await
+                    .unwrap();
+                assert!(!server.is_closed());
+                let (mut book, session, owner) = observed();
+                let binding = OwnerBinding::from_verified_owner(
+                    &client,
+                    &book,
+                    owner,
+                    Bus::Session,
+                    SERVICE,
+                    ":1.70",
+                )
+                .unwrap();
+                let ticket = book.begin_read(owner).unwrap().unwrap();
+                let prep = binding.prepare_screen_read(&mut book, ticket).unwrap();
+                assert!(book.lose_owner(owner));
+                let result = binding
+                    .read_screen(prep, std::future::pending())
+                    .await
+                    .unwrap();
+                assert_eq!(result.status(), ReadStatus::Unknown(ReadFailure::Revoked));
+                assert!(!result.finish(&mut book).unwrap());
+                assert!(entered.try_recv().is_err());
+                let owner = book
+                    .bind_owner(session, Domain::Brightness)
+                    .unwrap()
+                    .unwrap();
+                let binding = OwnerBinding::from_verified_owner(
+                    &client,
+                    &book,
+                    owner,
+                    Bus::Session,
+                    SERVICE,
+                    ":1.70",
+                )
+                .unwrap();
+                let ticket = book.begin_read(owner).unwrap().unwrap();
+                let prep = binding.prepare_screen_read(&mut book, ticket).unwrap();
+                // The synthetic remote GetAll property is already executing;
+                // local lock must revoke the lease before that method replies.
+                let (result, ()) = futures_lite::future::zip(
+                    binding.read_screen(prep, std::future::pending()),
+                    async {
+                        entered.recv().await.unwrap();
+                        assert!(book.revoke_session(session));
+                    },
+                )
+                .await;
+                let result = result.unwrap();
+                assert_eq!(result.status(), ReadStatus::Unknown(ReadFailure::Revoked));
+                assert!(book.snapshot().is_none());
+                // Let the already-transmitted remote method finish normally.
+                // No claim that local future cancellation stopped execution.
+                release.send(()).await.unwrap();
+                let fresh_session = book.begin_session().unwrap();
+                assert_ne!(fresh_session, session);
+                assert!(!result.finish(&mut book).unwrap());
+                assert_eq!(book.snapshot().unwrap().brightness, None);
             });
         }
     }

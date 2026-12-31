@@ -7,7 +7,7 @@
 //! No own connections, name claims, system device IO or firmware presentation.
 use super::{
     adapters::Bus,
-    observations::{BookError, Domain, ObservationBook, OwnerPin, ReadTicket, Update},
+    observations::{BookError, Domain, ObservationBook, OwnerPin, ReadLease, ReadTicket, Update},
     state::KeyboardBrightnessState,
     wire_client::SubmitError,
 };
@@ -28,13 +28,14 @@ pub enum ReadFailure {
     Malformed,
     Transport,
     Deadline,
+    Revoked,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReadStatus {
     Decoded(KeyboardBrightnessState),
     Unknown(ReadFailure),
 }
-pub struct KeyboardRead(ReadTicket);
+pub struct KeyboardRead(ReadLease);
 pub struct KeyboardReadResult {
     ticket: ReadTicket,
     status: ReadStatus,
@@ -130,44 +131,54 @@ impl<'a> KeyboardBinding<'a> {
         if ticket.owner() != self.owner {
             return Err(SubmitError::BindingMismatch);
         }
-        if !book.mark_read_started(ticket) {
-            return Err(SubmitError::Stale);
-        }
-        Ok(KeyboardRead(ticket))
+        let lease = book
+            .start_transport_read(ticket)
+            .ok_or(SubmitError::Stale)?;
+        Ok(KeyboardRead(lease))
     }
     pub async fn read_keyboard(
         &self,
-        book: &ObservationBook,
         read: KeyboardRead,
         deadline: impl Future<Output = ()>,
     ) -> Result<KeyboardReadResult, SubmitError> {
-        let ticket = read.0;
+        let lease = read.0;
+        let ticket = lease.ticket();
         if ticket.owner() != self.owner {
             return Err(SubmitError::BindingMismatch);
         }
-        if !book.read_started_current(ticket) {
-            return Err(SubmitError::Stale);
-        }
-        let status = if self.connection.is_closed() {
+        let status = if !lease.is_current() {
+            ReadStatus::Unknown(ReadFailure::Revoked)
+        } else if self.connection.is_closed() {
             ReadStatus::Unknown(ReadFailure::Transport)
         } else {
             futures_lite::future::or(
                 async {
-                    deadline.await;
-                    ReadStatus::Unknown(ReadFailure::Deadline)
+                    lease.revoked().await;
+                    ReadStatus::Unknown(ReadFailure::Revoked)
                 },
-                async {
-                    match self.read_levels().await {
-                        Ok(level) => ReadStatus::Decoded(level),
-                        Err(e) => ReadStatus::Unknown(e),
-                    }
-                },
+                futures_lite::future::or(
+                    async {
+                        deadline.await;
+                        ReadStatus::Unknown(ReadFailure::Deadline)
+                    },
+                    async {
+                        match self.read_levels(&lease).await {
+                            Ok(level) => ReadStatus::Decoded(level),
+                            Err(e) => ReadStatus::Unknown(e),
+                        }
+                    },
+                ),
             )
             .await
         };
+        let status = if lease.is_current() {
+            status
+        } else {
+            ReadStatus::Unknown(ReadFailure::Revoked)
+        };
         Ok(KeyboardReadResult { ticket, status })
     }
-    async fn read_levels(&self) -> Result<KeyboardBrightnessState, ReadFailure> {
+    async fn read_levels(&self, lease: &ReadLease) -> Result<KeyboardBrightnessState, ReadFailure> {
         async fn call(binding: &KeyboardBinding<'_>, method: &str) -> Result<i32, ReadFailure> {
             let reply = binding
                 .connection
@@ -190,6 +201,9 @@ impl<'a> KeyboardBinding<'a> {
         }
         if maximum < 0 {
             return Err(ReadFailure::Malformed);
+        }
+        if !lease.is_current() {
+            return Err(ReadFailure::Revoked);
         }
         let value = call(self, "GetBrightness").await?;
         let level = KeyboardBrightnessState { value, maximum };
@@ -316,7 +330,7 @@ mod tests {
         )
         .unwrap();
         let t = b.begin_read(o).unwrap().unwrap();
-        assert!(b.mark_read_started(t));
+        let _lease = b.start_transport_read(t).unwrap();
         let stale = KeyboardReadResult {
             ticket: t,
             status: ReadStatus::Decoded(KeyboardBrightnessState {
@@ -332,7 +346,7 @@ mod tests {
         assert_eq!(b.snapshot().unwrap().keyboard, None);
         assert_eq!(b.snapshot().unwrap().brightness.unwrap().percent, 70);
         let fresh = b.begin_read(replacement).unwrap().unwrap();
-        assert!(b.mark_read_started(fresh));
+        let _lease = b.start_transport_read(fresh).unwrap();
         let result = KeyboardReadResult {
             ticket: fresh,
             status: ReadStatus::Decoded(KeyboardBrightnessState {
@@ -435,7 +449,7 @@ mod tests {
                 let prepared = binding.prepare_read(&mut book, ticket).unwrap();
                 assert!(binding.prepare_read(&mut book, ticket).is_err());
                 let decoded = binding
-                    .read_keyboard(&book, prepared, std::future::pending())
+                    .read_keyboard(prepared, std::future::pending())
                     .await
                     .unwrap();
                 assert_eq!(
@@ -499,7 +513,7 @@ mod tests {
                 );
                 let prepared = binding.prepare_read(&mut book, fresh).unwrap();
                 let expired = binding
-                    .read_keyboard(&book, prepared, std::future::ready(()))
+                    .read_keyboard(prepared, std::future::ready(()))
                     .await
                     .unwrap();
                 assert_eq!(expired.status(), ReadStatus::Unknown(ReadFailure::Deadline));
@@ -509,7 +523,7 @@ mod tests {
                 let ticket = book.begin_read(owner).unwrap().unwrap();
                 let prepared = binding.prepare_read(&mut book, ticket).unwrap();
                 let unavailable = binding
-                    .read_keyboard(&book, prepared, std::future::pending())
+                    .read_keyboard(prepared, std::future::pending())
                     .await
                     .unwrap();
                 assert_eq!(

@@ -208,15 +208,46 @@ impl std::fmt::Display for BookError {
     }
 }
 impl std::error::Error for BookError {}
-#[derive(Clone, Copy, Default)]
+/// One non-clone transport read lease. It does not borrow the live book:
+/// the owner/session/signal reducer can revoke it while IO is awaited.
+/// Closing the bounded notification channel wakes the waiting future;
+/// it never pretends to undo an already transmitted remote method.
+#[cfg(feature = "dbus")]
+pub(super) struct ReadLease {
+    ticket: ReadTicket,
+    revoked: async_channel::Receiver<()>,
+}
+#[cfg(feature = "dbus")]
+impl ReadLease {
+    pub(super) fn ticket(&self) -> ReadTicket {
+        self.ticket
+    }
+    pub(super) fn is_current(&self) -> bool {
+        !self.revoked.is_closed()
+    }
+    pub(super) async fn revoked(&self) {
+        let _ = self.revoked.recv().await;
+    }
+}
+#[derive(Default)]
 struct Slot {
     generation: u64,
     owner: Option<OwnerPin>,
     revision: u64,
     pending: Option<ReadTicket>,
     #[cfg(feature = "dbus")]
-    read_started: bool,
+    read_cancel: Option<async_channel::Sender<()>>,
 }
+impl Slot {
+    fn retire_read(&mut self) {
+        self.pending = None;
+        #[cfg(feature = "dbus")]
+        if let Some(cancel) = self.read_cancel.take() {
+            cancel.close();
+        }
+    }
+}
+
 // A recreated local book must not accept tokens from an earlier book in
 // the same process. No service data or authentication is stored globally.
 static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
@@ -237,7 +268,7 @@ impl Default for ObservationBook {
             instance,
             session_generation: 0,
             session: None,
-            slots: [Slot::default(); Domain::ALL.len()],
+            slots: std::array::from_fn(|_| Slot::default()),
             state: ServiceState::default(),
             stopped: instance.is_none(),
         }
@@ -265,7 +296,10 @@ impl ObservationBook {
     }
     fn reset(&mut self) {
         self.session = None;
-        self.slots = [Slot::default(); Domain::ALL.len()];
+        for slot in &mut self.slots {
+            slot.retire_read();
+        }
+        self.slots = std::array::from_fn(|_| Slot::default());
         self.state = ServiceState::default();
     }
     /// Lock/session loss revokes every private display/action observation in
@@ -325,7 +359,7 @@ impl ObservationBook {
         }
         let slot = &mut self.slots[domain.index()];
         slot.owner = None;
-        slot.pending = None;
+        slot.retire_read();
         clear(domain, &mut self.state);
         let Some(generation) = slot.generation.checked_add(1) else {
             return Err(BookError::Exhausted);
@@ -346,13 +380,13 @@ impl ObservationBook {
         }
         let slot = &mut self.slots[owner.domain.index()];
         slot.owner = None;
-        slot.pending = None;
+        slot.retire_read();
         clear(owner.domain, &mut self.state);
         true
     }
     fn advance(&mut self, owner: OwnerPin) -> Result<u64, BookError> {
         let slot = &mut self.slots[owner.domain.index()];
-        slot.pending = None;
+        slot.retire_read();
         let Some(revision) = slot.revision.checked_add(1) else {
             self.lose_owner(owner);
             return Err(BookError::Exhausted);
@@ -371,34 +405,24 @@ impl ObservationBook {
             revision: self.advance(owner)?,
         };
         self.slots[owner.domain.index()].pending = Some(ticket);
-        #[cfg(feature = "dbus")]
-        {
-            self.slots[owner.domain.index()].read_started = false;
-        }
         Ok(Some(ticket))
     }
     /// One transport start for each current local read ticket. The shared
-    /// host still applies its later result with finish_read; callers cannot
-    /// use a copied ticket to issue multiple reads through this seam.
+    /// reducer retains only a cancellation sender, not the read future.
+    /// The transport receives a nonclone lease; it need not borrow the live
+    /// book and cannot be started for a copied ticket a second time.
     #[cfg(feature = "dbus")]
-    pub(super) fn mark_read_started(&mut self, ticket: ReadTicket) -> bool {
+    pub(super) fn start_transport_read(&mut self, ticket: ReadTicket) -> Option<ReadLease> {
         if !self.current(ticket.owner) {
-            return false;
+            return None;
         }
         let slot = &mut self.slots[ticket.owner.domain.index()];
-        if slot.pending != Some(ticket) || slot.read_started {
-            return false;
+        if slot.pending != Some(ticket) || slot.read_cancel.is_some() {
+            return None;
         }
-        slot.read_started = true;
-        true
-    }
-    #[cfg(feature = "dbus")]
-    pub(super) fn read_started_current(&self, ticket: ReadTicket) -> bool {
-        if !self.current(ticket.owner) {
-            return false;
-        }
-        let slot = &self.slots[ticket.owner.domain.index()];
-        slot.pending == Some(ticket) && slot.read_started
+        let (cancel, revoked) = async_channel::bounded(1);
+        slot.read_cancel = Some(cancel);
+        Some(ReadLease { ticket, revoked })
     }
     /// Retire a cancelled/timed-out exact pending read as unknown. An
     /// older ticket cannot erase the replacement owner's or newer signal's
@@ -414,7 +438,7 @@ impl ObservationBook {
             return Ok(false);
         }
         // Consume before validation, even if an exact reply is malformed.
-        self.slots[ticket.owner.domain.index()].pending = None;
+        self.slots[ticket.owner.domain.index()].retire_read();
         self.apply(ticket.owner.domain, update, true)?;
         Ok(true)
     }
@@ -546,6 +570,43 @@ mod tests {
         let fresh = b.begin_read(replacement).unwrap().unwrap();
         assert!(b.finish_read(fresh, Update::Appearance(false)).unwrap());
         assert_eq!(b.snapshot().unwrap().dark_mode, Some(false));
+    }
+    #[cfg(feature = "dbus")]
+    #[test]
+    fn transport_read_lease_is_one_shot_and_revoked_on_every_exact_retirement() {
+        let (mut b, s) = book();
+        let a = owner(&mut b, s, Domain::Appearance);
+        let first = b.begin_read(a).unwrap().unwrap();
+        let one = b.start_transport_read(first).unwrap();
+        assert!(b.start_transport_read(first).is_none());
+        let second = b.begin_read(a).unwrap().unwrap();
+        let two = b.start_transport_read(second).unwrap();
+        assert!(!one.is_current());
+        assert!(two.is_current());
+        assert!(!b.cancel_read(first).unwrap());
+        assert!(two.is_current());
+        b.signal(a, Update::Appearance(true)).unwrap();
+        assert!(!two.is_current());
+        assert_eq!(b.snapshot().unwrap().dark_mode, Some(true));
+        let third = b.begin_read(a).unwrap().unwrap();
+        let three = b.start_transport_read(third).unwrap();
+        assert!(b.cancel_read(third).unwrap());
+        assert!(!three.is_current());
+        let fourth = b.begin_read(a).unwrap().unwrap();
+        let four = b.start_transport_read(fourth).unwrap();
+        let replacement = owner(&mut b, s, Domain::Appearance);
+        assert!(!four.is_current());
+        assert!(!b.lose_owner(a));
+        let fifth = b.begin_read(replacement).unwrap().unwrap();
+        let five = b.start_transport_read(fifth).unwrap();
+        assert!(b.finish_read(fifth, Update::Appearance(false)).unwrap());
+        assert!(!five.is_current());
+        let sixth = b.begin_read(replacement).unwrap().unwrap();
+        let six = b.start_transport_read(sixth).unwrap();
+        assert!(b.revoke_session(s));
+        assert!(!six.is_current());
+        assert!(!b.finish_read(sixth, Update::Appearance(true)).unwrap());
+        futures_lite::future::block_on(six.revoked());
     }
     #[test]
     fn superseded_read_and_malformed_exact_result_are_never_replayed() {
