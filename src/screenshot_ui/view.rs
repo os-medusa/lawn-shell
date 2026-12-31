@@ -607,8 +607,8 @@ pub fn status_text(ui: &CaptureUi, now_ms: u64) -> String {
             format!("Capture in {} seconds", ui.remaining(now_ms).unwrap_or(0))
         }
         Phase::Awaiting(_) => "Waiting for compositor result".into(),
-        Phase::Finished(Outcome::Saved(label)) => format!("Saved: {label}"),
-        Phase::Finished(Outcome::Copied) => "Copied to clipboard".into(),
+        Phase::Finished(Outcome::Saved(_)) => "Screenshot saved".into(),
+        Phase::Finished(Outcome::Copied) => "Copied to the clipboard".into(),
         Phase::Finished(Outcome::Taken) => "Capture completed".into(),
         Phase::Finished(Outcome::RecordingStarted(_)) => "Recording started".into(),
         Phase::Finished(Outcome::Failed(reason)) => format!("Capture failed: {reason}"),

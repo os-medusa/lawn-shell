@@ -331,3 +331,166 @@ fn same_host_pick_aba_and_new_view_never_rebind_old_native_reply() {
     assert!(ui.picked().is_none());
     assert!(!ui.can_capture());
 }
+
+fn civil_fixture() -> CivilTimestamp {
+    CivilTimestamp {
+        year: 2026,
+        month: 12,
+        day: 26,
+        hour: 10,
+        minute: 11,
+        second: 12,
+    }
+}
+#[test]
+fn basename_suggestion_only_exact_awaiting_file_request_with_host_civil_time() {
+    let mut ui = CaptureUi::default();
+    assert!(ui.observe_host(host(1, [true; 6])));
+    assert!(ui.select_mode(MODES[0]));
+    assert!(ui.set_timer(Timer::Five));
+    assert!(ui.activate(10).is_none());
+    let (request_stamp, id) = match ui.phase() {
+        Phase::Countdown { request, .. } => (request.stamp, request.id),
+        _ => panic!(),
+    };
+    assert_eq!(
+        ui.suggested_basename(request_stamp, id, civil_fixture(), 1),
+        None
+    );
+    let Some(Effect::Submit(req)) = ui.tick(5010) else {
+        panic!()
+    };
+    assert_eq!(req.id, id);
+    assert_eq!(
+        ui.suggested_basename(request_stamp, id, civil_fixture(), 1)
+            .as_deref(),
+        Some("Screenshot 2026-12-26 at 10.11.12.png")
+    );
+    assert_eq!(
+        ui.suggested_basename(request_stamp, id, civil_fixture(), 2)
+            .as_deref(),
+        Some("Screenshot 2026-12-26 at 10.11.12 (2).png")
+    );
+    assert_eq!(
+        ui.suggested_basename(request_stamp, id + 1, civil_fixture(), 1),
+        None
+    );
+    assert_eq!(
+        ui.suggested_basename(stamp(2), id, civil_fixture(), 1),
+        None
+    );
+    assert_eq!(
+        ui.suggested_basename(
+            request_stamp,
+            id,
+            CivilTimestamp {
+                day: 32,
+                ..civil_fixture()
+            },
+            1
+        ),
+        None
+    );
+    assert_eq!(
+        ui.suggested_basename(request_stamp, id, civil_fixture(), 0),
+        None
+    );
+    assert!(ui.complete(
+        request_stamp,
+        id,
+        Outcome::Saved("Screenshot 2026-12-26 at 10.11.12.png".into())
+    ));
+    assert_eq!(
+        ui.suggested_basename(request_stamp, id, civil_fixture(), 1),
+        None
+    );
+    assert!(ui.observe_host(host(2, [true; 6])));
+    assert!(ui.select_mode(MODES[3]));
+    assert!(ui.set_timer(Timer::None));
+    let Some(Effect::Submit(video)) = ui.activate(6000) else {
+        panic!()
+    };
+    assert_eq!(
+        ui.suggested_basename(video.stamp, video.id, civil_fixture(), 3)
+            .as_deref(),
+        Some("Screen Recording 2026-12-26 at 10.11.12 (3).mp4")
+    );
+    assert_eq!(
+        ui.suggested_basename(request_stamp, id, civil_fixture(), 1),
+        None
+    );
+    ui.revoke();
+    assert_eq!(
+        ui.suggested_basename(video.stamp, video.id, civil_fixture(), 1),
+        None
+    );
+}
+#[test]
+fn clipboard_and_stale_requests_cannot_suggest_a_file() {
+    let mut ui = CaptureUi::default();
+    assert!(ui.observe_host(host(1, [true; 6])));
+    assert!(ui.select_mode(MODES[0]));
+    assert!(ui.set_destination(Kind::Image, Destination::Clipboard));
+    let Some(Effect::Submit(req)) = ui.activate(0) else {
+        panic!()
+    };
+    assert_eq!(
+        ui.suggested_basename(req.stamp, req.id, civil_fixture(), 1),
+        None
+    );
+    assert!(!ui.complete(req.stamp, req.id, Outcome::Saved("fixture.png".into())));
+    assert!(matches!(ui.phase(), Phase::Finished(Outcome::Failed(_))));
+    assert!(ui.observe_host(host(2, [true; 6])));
+    assert!(ui.select_mode(MODES[0]));
+    assert!(ui.set_destination(Kind::Image, Destination::Default));
+    let Some(Effect::Submit(next)) = ui.activate(1) else {
+        panic!()
+    };
+    assert_eq!(
+        ui.suggested_basename(req.stamp, req.id, civil_fixture(), 1),
+        None
+    );
+    assert!(ui.cancel().is_some());
+    assert_eq!(
+        ui.suggested_basename(next.stamp, next.id, civil_fixture(), 1),
+        None
+    );
+}
+#[test]
+fn invalid_saved_label_never_becomes_success_or_retained_path() {
+    for label in [
+        "/private/fixture.png",
+        "../fixture.png",
+        "file:///private.png",
+        "C:\\fixture.png",
+        "..",
+        "bad\nlabel",
+        "x\u{202e}gnp.exe",
+        "",
+    ] {
+        let mut ui = CaptureUi::default();
+        assert!(ui.observe_host(host(1, [true; 6])));
+        assert!(ui.select_mode(MODES[0]));
+        let Some(Effect::Submit(req)) = ui.activate(0) else {
+            panic!()
+        };
+        assert!(!ui.complete(req.stamp, req.id, Outcome::Saved(label.into())));
+        assert_eq!(
+            ui.phase(),
+            &Phase::Finished(Outcome::Failed("Invalid capture result".into()))
+        );
+        assert!(!ui.complete(req.stamp, req.id, Outcome::Saved("fixture.png".into())));
+    }
+    let mut ui = CaptureUi::default();
+    assert!(ui.observe_host(host(1, [true; 6])));
+    assert!(ui.select_mode(MODES[0]));
+    let Some(Effect::Submit(req)) = ui.activate(0) else {
+        panic!()
+    };
+    assert!(ui.complete(
+        req.stamp,
+        req.id,
+        Outcome::Saved("Screenshot 2026-12-26 at 10.11.12 (2).png".into())
+    ));
+    assert!(matches!(ui.phase(), Phase::Finished(Outcome::Saved(_))));
+}

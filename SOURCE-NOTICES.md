@@ -64,6 +64,10 @@ and original Cutefish corresponding C++ sources. License notice: Copyright
 2026 Reion Wong; use of this source code is governed by the BSD-style
 license in `LICENSES/Cutefish-BSD-3-Clause.txt`. Combined Lawn Shell code
 GPL-3.0-only.
+Basename spelling/collision ordinal and generic safe result wording also follow
+`src/shell/screenshot/{recording_owner,native_runtime,capture_notifier}.rs` at that
+same revision; the local GPL-3.0-only naming helper does not copy file allocation,
+I/O, capture, notification delivery or activation authority.
 
 ## Dock
 

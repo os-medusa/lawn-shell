@@ -4,6 +4,7 @@
 // Original source notice: Copyright 2026 Reion Wong; see LICENSES/Cutefish-BSD-3-Clause.txt.
 //! Bounded local screenshot toolbar/selection model. Capture, authorization,
 //! native picking, file destinations and clipboard remain compositor-owned.
+use super::naming::{self, CivilTimestamp};
 pub const MAX_OUTPUTS: usize = 16;
 pub const MAX_EXTENT: u32 = 32768;
 #[allow(
@@ -1043,6 +1044,31 @@ impl CaptureUi {
             _ => None,
         }
     }
+    /// An inert suggested basename for the exact current submitted file
+    /// request. The authorized future delivery owner supplies civil time
+    /// at the source capture/recording phase and candidate ordinal. This
+    /// method never reserves a name, reads a clock or grants access.
+    pub fn suggested_basename(
+        &self,
+        stamp: HostStamp,
+        id: u64,
+        at: CivilTimestamp,
+        ordinal: u64,
+    ) -> Option<String> {
+        let Phase::Awaiting(request) = &self.phase else {
+            return None;
+        };
+        if request.id != id
+            || request.stamp != stamp
+            || !self
+                .host()
+                .is_some_and(|host| host.stamp == stamp && host.capabilities.supports(request.mode))
+            || request.destination == Destination::Clipboard
+        {
+            return None;
+        }
+        naming::basename(request.mode.kind, at, ordinal)
+    }
     /// Exact current trusted result only; never interpret an arbitrary path as success.
     #[allow(
         dead_code,
@@ -1062,8 +1088,7 @@ impl CaptureUi {
             Outcome::Saved(label) => {
                 request.mode.kind == Kind::Image
                     && request.destination != Destination::Clipboard
-                    && !label.is_empty()
-                    && label.len() <= MAX_LABEL_BYTES
+                    && naming::valid_result_basename(label, MAX_LABEL_BYTES)
             }
             Outcome::Copied => {
                 request.mode.kind == Kind::Image && request.destination == Destination::Clipboard

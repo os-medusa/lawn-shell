@@ -160,3 +160,43 @@ fn schematic_drag_emits_one_exact_finished_region_not_capture(cx: &mut TestAppCo
         // Fixture does not call activate or submit to any native owner.
     });
 }
+
+#[test]
+fn source_safe_result_status_never_displays_saved_locator_or_name() {
+    let mut saved = CaptureUi::default();
+    assert!(saved.observe_host(synthetic_host([true; 6])));
+    assert!(saved.select_mode(MODES[0]));
+    let Some(Effect::Submit(req)) = saved.activate(0) else {
+        panic!()
+    };
+    assert!(saved.complete(
+        req.stamp,
+        req.id,
+        Outcome::Saved("fixture-private-name.png".into())
+    ));
+    assert_eq!(status_text(&saved, 0), "Screenshot saved");
+    let mut copied = CaptureUi::default();
+    assert!(copied.observe_host(synthetic_host([true; 6])));
+    assert!(copied.select_mode(MODES[0]));
+    assert!(copied.set_destination(Kind::Image, Destination::Clipboard));
+    let Some(Effect::Submit(req)) = copied.activate(0) else {
+        panic!()
+    };
+    assert!(copied.complete(req.stamp, req.id, Outcome::Copied));
+    assert_eq!(status_text(&copied, 0), "Copied to the clipboard");
+    let mut invalid = CaptureUi::default();
+    assert!(invalid.observe_host(synthetic_host([true; 6])));
+    assert!(invalid.select_mode(MODES[0]));
+    let Some(Effect::Submit(req)) = invalid.activate(0) else {
+        panic!()
+    };
+    assert!(!invalid.complete(
+        req.stamp,
+        req.id,
+        Outcome::Saved("/private/path.png".into())
+    ));
+    assert_eq!(
+        status_text(&invalid, 0),
+        "Capture failed: Invalid capture result"
+    );
+}
