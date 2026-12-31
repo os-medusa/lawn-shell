@@ -12,6 +12,14 @@ use super::{
     state::{ObservationError, ServiceState},
 };
 
+#[cfg(feature = "dbus")]
+use super::{
+    adapters::BoolCall,
+    observations::{Domain, ObservationBook, OwnerPin, OwnerRevision},
+};
+use std::sync::atomic::{AtomicU64, Ordering};
+static NEXT_CONTROLLER: AtomicU64 = AtomicU64::new(1);
+
 const SCAN_MS: u64 = 15_000;
 const BLUETOOTH_PENDING_MS: u64 = 5_000;
 
@@ -32,6 +40,7 @@ impl Page {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FramePin {
+    instance: u64,
     revision: u64,
     page: Page,
 }
@@ -72,11 +81,45 @@ impl Dispatch {
     }
 }
 
+/// Local one-shot result of a current visible bool tile. No transport or
+/// authorization is contained here; the wire adapter consumes it only after
+/// checking the exact current controller and shared observation owner stamp.
+#[cfg(feature = "dbus")]
+pub struct ReviewedBool {
+    call: BoolCall,
+    after: FramePin,
+    owner: OwnerRevision,
+}
+#[cfg(feature = "dbus")]
+impl ReviewedBool {
+    pub(crate) fn consume(
+        self,
+        controller: &ControlCenter,
+        book: &ObservationBook,
+        binding: OwnerPin,
+    ) -> Option<BoolCall> {
+        (binding == self.owner.owner()
+            && book.revision_current(self.owner)
+            && controller.book_session == book.session_pin()
+            && controller.bool_revision(binding.domain()) == Some(self.owner)
+            && book.snapshot() == Some(&controller.observed)
+            && controller.instance == Some(self.after.instance)
+            && controller.revision == self.after.revision
+            && controller.page == Some(self.after.page)
+            && !controller.stopped)
+            .then_some(self.call)
+    }
+}
 pub struct ControlCenter {
+    instance: Option<u64>,
     observed: ServiceState,
     book_session: Option<super::observations::SessionPin>,
     network_owner: Option<super::observations::OwnerPin>,
     bluetooth_owner: Option<super::observations::OwnerPin>,
+    #[cfg(feature = "dbus")]
+    appearance_revision: Option<OwnerRevision>,
+    #[cfg(feature = "dbus")]
+    privacy_revision: Option<OwnerRevision>,
     revision: u64,
     page: Option<Page>,
     style: ModulesStyle,
@@ -86,17 +129,25 @@ pub struct ControlCenter {
 }
 impl Default for ControlCenter {
     fn default() -> Self {
+        let instance = NEXT_CONTROLLER
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .ok();
         Self {
+            instance,
             observed: ServiceState::default(),
             book_session: None,
             network_owner: None,
             bluetooth_owner: None,
+            #[cfg(feature = "dbus")]
+            appearance_revision: None,
+            #[cfg(feature = "dbus")]
+            privacy_revision: None,
             revision: 0,
             page: None,
             style: ModulesStyle::Grouped,
             scan_due: None,
             bluetooth_pending: None,
-            stopped: false,
+            stopped: instance.is_none(),
         }
     }
 }
@@ -118,6 +169,11 @@ impl ControlCenter {
         self.book_session = None;
         self.network_owner = None;
         self.bluetooth_owner = None;
+        #[cfg(feature = "dbus")]
+        {
+            self.appearance_revision = None;
+            self.privacy_revision = None;
+        }
         self.close();
     }
     fn close(&mut self) {
@@ -168,6 +224,15 @@ impl ControlCenter {
         }
         self.network_owner = network;
         self.bluetooth_owner = bluetooth;
+        #[cfg(feature = "dbus")]
+        {
+            self.appearance_revision = book
+                .owner_pin(Domain::Appearance)
+                .and_then(|owner| book.owner_revision(owner));
+            self.privacy_revision = book
+                .owner_pin(Domain::Privacy)
+                .and_then(|owner| book.owner_revision(owner));
+        }
         self.observe_state(state.clone(), now)
     }
     /// Raw local snapshots remain usable by detached model fixtures, but
@@ -270,6 +335,7 @@ impl ControlCenter {
         };
         Ok(Some(Frame {
             pin: FramePin {
+                instance: self.instance.ok_or(ObservationError::RevisionExhausted)?,
                 revision: self.revision,
                 page,
             },
@@ -303,7 +369,11 @@ impl ControlCenter {
         intent: Intent,
         now: u64,
     ) -> Result<Option<Dispatch>, ObservationError> {
-        if self.page != Some(pin.page) || self.revision != pin.revision || self.stopped {
+        if self.page != Some(pin.page)
+            || self.revision != pin.revision
+            || self.instance != Some(pin.instance)
+            || self.stopped
+        {
             return Ok(None);
         }
         let Some(frame) = self.frame()? else {
@@ -430,6 +500,67 @@ impl ControlCenter {
             self.revision = pin.revision;
         }
         Ok(result)
+    }
+    #[cfg(feature = "dbus")]
+    fn bool_revision(&self, domain: Domain) -> Option<OwnerRevision> {
+        match domain {
+            Domain::Appearance => self.appearance_revision,
+            Domain::Privacy => self.privacy_revision,
+            _ => None,
+        }
+    }
+    /// Appearance and privacy source methods are the only bool D-Bus calls
+    /// supported by the separate typed wire seam. Exact observed owner,
+    /// current native UI pin (host responsibility), and one explicit local
+    /// tile activation are required. Raw ServiceRequest is never a wire token.
+    #[cfg(feature = "dbus")]
+    pub fn review_bool(
+        &mut self,
+        book: &ObservationBook,
+        owner: OwnerPin,
+        pin: FramePin,
+        tile: Tile,
+        now: u64,
+    ) -> Result<Option<ReviewedBool>, ObservationError> {
+        let domain = match tile {
+            Tile::DarkMode => Domain::Appearance,
+            Tile::Camera | Tile::Microphone => Domain::Privacy,
+            _ => return Ok(None),
+        };
+        if owner.domain() != domain
+            || self.book_session != book.session_pin()
+            || book.snapshot() != Some(&self.observed)
+        {
+            return Ok(None);
+        }
+        let Some(stamp) = book.owner_revision(owner) else {
+            return Ok(None);
+        };
+        // A byte-for-byte identical new service owner or newer signal/read
+        // revision cannot make an earlier painted frame an action against
+        // the replacement owner. Require the exact synchronized revision.
+        if self.bool_revision(domain) != Some(stamp) {
+            return Ok(None);
+        }
+        let Some(dispatch) = self.dispatch(pin, Intent::Tile(tile), now)? else {
+            return Ok(None);
+        };
+        let [request] = dispatch.requests.as_slice() else {
+            return Ok(None);
+        };
+        let Some(call) = request.bool_call() else {
+            return Ok(None);
+        };
+        let after = FramePin {
+            instance: self.instance.ok_or(ObservationError::RevisionExhausted)?,
+            revision: self.revision,
+            page: self.page.ok_or(ObservationError::InvalidIdentity)?,
+        };
+        Ok(Some(ReviewedBool {
+            call,
+            after,
+            owner: stamp,
+        }))
     }
     fn row(&mut self, action: RowAction) -> Option<Dispatch> {
         match action {

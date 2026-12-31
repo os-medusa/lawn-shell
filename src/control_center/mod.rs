@@ -29,3 +29,5 @@ pub mod power_view;
 mod privacy_view;
 
 pub mod observations;
+#[cfg(feature = "dbus")]
+pub mod wire_client;

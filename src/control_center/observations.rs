@@ -60,6 +60,18 @@ impl OwnerPin {
         self.domain
     }
 }
+#[cfg(feature = "dbus")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OwnerRevision {
+    owner: OwnerPin,
+    revision: u64,
+}
+#[cfg(feature = "dbus")]
+impl OwnerRevision {
+    pub(crate) fn owner(self) -> OwnerPin {
+        self.owner
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReadTicket {
     owner: OwnerPin,
@@ -266,6 +278,25 @@ impl ObservationBook {
     }
     fn current(&self, owner: OwnerPin) -> bool {
         self.session == Some(owner.session) && self.slots[owner.domain.index()].owner == Some(owner)
+    }
+    #[cfg(feature = "dbus")]
+    pub(crate) fn owner_is_current(&self, owner: OwnerPin) -> bool {
+        self.current(owner)
+    }
+    #[cfg(feature = "dbus")]
+    pub(crate) fn owner_revision(&self, owner: OwnerPin) -> Option<OwnerRevision> {
+        let slot = &self.slots[owner.domain.index()];
+        // A new pending read carries a new revision but the old observed
+        // value. It cannot authorize a fresh action until the exact read or
+        // newer signal settles and the UI synchronizes its new frame.
+        (self.current(owner) && slot.pending.is_none()).then_some(OwnerRevision {
+            owner,
+            revision: slot.revision,
+        })
+    }
+    #[cfg(feature = "dbus")]
+    pub(crate) fn revision_current(&self, stamp: OwnerRevision) -> bool {
+        self.owner_revision(stamp.owner) == Some(stamp)
     }
     /// Called only after the shared host has verified the corresponding
     /// actual service/client owner. Clears stale observations before the
