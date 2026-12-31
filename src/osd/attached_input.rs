@@ -73,6 +73,18 @@ impl AttachedInput {
     pub fn invalidate(&mut self) {
         *self = Self::default();
     }
+    /// Failed local rendering/binding may retire the attempted or no-longer
+    /// current binding, never a different binding still proven current by
+    /// the trusted caller. Absence of current authority remains fail closed.
+    pub(super) fn reject_binding(&mut self, current: Option<OsdPin>, attempted: OsdPin) {
+        if self
+            .binding
+            .is_some_and(|binding| current == Some(binding.pin) && binding.pin != attempted)
+        {
+            return;
+        }
+        self.invalidate();
+    }
     /// Rebind the current rendered exact pin. Host must revoke prior local
     /// input before changing geometry; binding never echoes a captured pin
     /// as new authority and never transfers held state to a different frame.
@@ -91,7 +103,7 @@ impl AttachedInput {
             || !(0.0..=1.0).contains(&fraction)
             || (slider && !hover_enabled)
         {
-            self.invalidate();
+            self.reject_binding(current, pin);
             return false;
         }
         let binding = Binding {

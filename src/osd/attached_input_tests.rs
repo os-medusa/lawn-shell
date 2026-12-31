@@ -106,3 +106,48 @@ fn exact_stale_drag_cleanup_does_not_clear_new_binding() {
         AttachedOp::Pressed(false)
     );
 }
+
+#[test]
+fn stale_bind_and_render_rejection_preserve_current_replacement_press() {
+    let (old, new) = (pin(1), pin(2));
+    let mut input = AttachedInput::default();
+    assert!(input.bind(Some(old), old, true, true, geometry(true), 0.5));
+    assert!(input.bind(Some(new), new, true, true, geometry(true), 0.5));
+    assert_eq!(input.press(Some(new), new, 0.).len(), 2);
+    assert!(input.knob_visible(new));
+    // A delayed old render is rejected without clearing the exact current
+    // binding, even if its geometry or value is also malformed.
+    assert!(!input.bind(Some(new), old, true, true, geometry(true), f64::NAN));
+    input.reject_binding(Some(new), old);
+    assert!(input.knob_visible(new));
+    assert!(input.release(Some(new), old).is_none());
+    assert_eq!(
+        input.release(Some(new), new).unwrap().op,
+        AttachedOp::Pressed(false)
+    );
+    assert!(!input.knob_visible(new));
+    assert!(input.release(Some(new), new).is_none());
+}
+
+#[test]
+fn malformed_current_missing_current_and_retired_bindings_still_clear() {
+    let (old, new) = (pin(1), pin(2));
+    let mut input = AttachedInput::default();
+    assert!(input.bind(Some(new), new, true, true, geometry(true), 0.5));
+    assert_eq!(input.press(Some(new), new, 0.).len(), 2);
+    assert!(!input.bind(Some(new), new, true, true, geometry(true), f64::NAN));
+    assert!(!input.knob_visible(new));
+    assert!(input.release(Some(new), new).is_none());
+
+    assert!(input.bind(Some(new), new, true, true, geometry(true), 0.5));
+    assert_eq!(input.press(Some(new), new, 0.).len(), 2);
+    input.reject_binding(None, old);
+    assert!(!input.knob_visible(new));
+    assert!(input.release(None, new).is_none());
+
+    assert!(input.bind(Some(old), old, true, true, geometry(true), 0.5));
+    assert_eq!(input.press(Some(old), old, 0.).len(), 2);
+    assert!(!input.bind(Some(new), old, true, true, geometry(true), 0.5));
+    assert!(!input.knob_visible(old));
+    assert!(input.release(Some(new), old).is_none());
+}

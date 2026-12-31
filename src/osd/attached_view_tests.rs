@@ -248,3 +248,68 @@ fn synchronous_move_dispatch_revokes_old_local_capture(cx: &mut TestAppContext) 
     visual.simulate_mouse_up(q, MouseButton::Left, Modifiers::default());
     assert_eq!(emitted.borrow().len(), before);
 }
+
+#[gpui::test]
+fn stale_attached_render_does_not_clear_current_replacement_drag(cx: &mut TestAppContext) {
+    cx.update(lawn_toolkit::ui::init);
+    let old = snapshot(Control::VolumeUp, true);
+    // Synthetic distinct local frame identity, not a native role receipt.
+    let mut fresh = old.clone();
+    fresh.pin.generation += 1;
+    let pin = fresh.pin;
+    let admitted = Rc::new(Cell::new(Some(pin)));
+    let input = Rc::new(RefCell::new(AttachedInput::default()));
+    let emitted = Rc::new(RefCell::new(Vec::new()));
+    let a = admitted.clone();
+    let e = emitted.clone();
+    let i = input.clone();
+    let (_, visual) = cx.add_window_view(move |_, _| Fixture {
+        snapshot: fresh,
+        admitted: a,
+        input: i,
+        emitted: e,
+        revoke_on_move: false,
+    });
+    visual.update(|w, cx| w.draw(cx).clear(cx));
+    let track = visual.debug_bounds("osd-attached-slider").unwrap();
+    let p = point(
+        track.left() + track.size.width * 0.25,
+        track.top() + px(11.),
+    );
+    visual.simulate_mouse_move(p, None, Modifiers::default());
+    visual.simulate_mouse_down(p, MouseButton::Left, Modifiers::default());
+    assert!(input.borrow().knob_visible(pin));
+    visual.update(|w, cx| {
+        let a = admitted.clone();
+        let current: Current = Rc::new(move || a.get());
+        let dispatch: Dispatch = Rc::new(|_, _| {});
+        assert!(
+            attached_content(
+                current.clone(),
+                &old,
+                input.clone(),
+                dispatch.clone(),
+                w,
+                cx
+            )
+            .is_none()
+        );
+        // A second stale failure path (including a malformed layout) must
+        // likewise leave the independently proven current binding alone.
+        let mut stale_layout = old.clone();
+        stale_layout.kind = Kind::KeyboardLayout;
+        stale_layout.size = (0, 0);
+        assert!(attached_content(current, &stale_layout, input.clone(), dispatch, w, cx).is_none());
+    });
+    assert!(input.borrow().knob_visible(pin));
+    visual.simulate_mouse_up(p, MouseButton::Left, Modifiers::default());
+    let observed = emitted.borrow();
+    assert!(observed.iter().all(|intent| intent.pin == pin));
+    assert_eq!(
+        observed
+            .iter()
+            .filter(|intent| intent.op == AttachedOp::Pressed(false))
+            .count(),
+        1
+    );
+}
