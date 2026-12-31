@@ -11,8 +11,8 @@ lawn-compositor (separate system process)
           │ documented client protocols
           ▼
 lawn-shell (one process, shared Toolkit/Wayland/UI runtime)
-  notifications → OSD → Control Center
-  launcher, clipboard history, screenshot UI, Dock, Panel (later modules)
+  notifications, OSD, Control Center, launcher,
+  clipboard history, screenshot UI, Dock, Panel
 ```
 
 The compositor does not depend on this shell. The shell uses client-side Wayland and Lawn Toolkit, not the compositor source tree. Restarting the shell must not stop the compositor or user applications.
@@ -22,9 +22,12 @@ The compositor does not depend on this shell. The shell uses client-side Wayland
 | Module | Status |
 |---|---|
 | Notifications (banner, center, DND, history, freedesktop API) | Model, D-Bus, history, DND, grouped center and thumbnails implemented and fixture-tested; live session integration pending |
-| OSD | Planned after notification acceptance |
-| Control Center | Planned after OSD |
-| Launcher, clipboard history, screenshot UI, Dock, Panel | Planned; existing external components are unchanged |
+| OSD | Internal migration in progress |
+| Control Center | Internal migration in progress |
+| Launcher | Internal migration in progress |
+| Clipboard history | Internal migration in progress |
+| Screenshot UI | Internal migration in progress |
+| Dock and Panel | Internal migration in progress; existing external components unchanged |
 
 The migration is based on the reviewed Lawn Compositor snapshot `3b2dad0c87e13a240acd3f4da1e8bd651538a321`; original Cutefish behavior is a reference for missing functionality. Source attribution and licenses will be retained with the individual transferred modules.
 
@@ -120,10 +123,14 @@ contract requirements](docs/notification-integration.md) for the missing
 facts, ownership handoff, shared resource lifecycle, integration gates and
 questions to align with Lawn Auth after the compositor merges.
 
-## Migration order after notifications
+## Module migration and acceptance
 
-Implementation of the next modules starts only after notification integration
-has been verified on the supported session and Toolkit contracts.
+The internal modules are developed independently and can be implemented and
+fixture-tested before live notification integration is accepted. Missing
+external contracts are recorded, not replaced with guessed authority. Normal
+startup, native presentation and real system actions remain gated on verified
+session, output, service-ownership and module-specific contracts. An isolated
+model or rendered fixture is not evidence of a deployed desktop integration.
 
 - **OSD:** extract the state, timeout and icon/level presentation from
   `src/shell/osd/` and retain `org.cutefish.Osd` compatibility. The
@@ -133,7 +140,7 @@ has been verified on the supported session and Toolkit contracts.
   `src/shell/controlcenter/` against existing system service APIs. Validate
   each real service's authorization and confirmed state; do not duplicate
   privileged network, audio, power or display services.
-- **Clipboard history (plan only):** preserve the source's
+- **Clipboard history:** preserve the source's
   `ClipboardStore`/history projection and picker semantics, its 200-entry
   default and 16 MiB payload cap, including the password-manager hint
   exclusion. Move history storage and UI only; selection access and paste
@@ -142,14 +149,13 @@ has been verified on the supported session and Toolkit contracts.
   picker entry must remain current at delivery. No background cross-session
   clipboard reads, file dereferencing from URI lists, or synthetic input
   outside the compositor's existing policy.
-- **Screenshot UI (plan only):** transfer selection and toolbar state,
+- **Screenshot UI:** transfer selection and toolbar state,
   destination choice and result notifications from `src/shell/screenshot/`.
   Keep capture and output mapping in the compositor and retain the current
   authorization and session-epoch checks. The pinned native runtime only
   supports full-screen capture; partial-screen/recording UI remains
   unavailable until supported capture contracts exist. Do not add a second
   DRM/capture renderer or advertise unsupported modes.
-- **Launcher, Dock, Panel:** later independent internal module migrations;
+- **Launcher, Dock, Panel:** independent internal module migrations;
   preserve the compositor's external surface/task contracts and keep the
-  existing repositories unchanged until their respective migrations are
-  explicitly authorized and verified.
+  existing component repositories unchanged by this migration.

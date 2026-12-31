@@ -114,5 +114,5 @@ state. No new privileged API, authentication scheme or wire names are assumed.
 
 The final gate is outstanding. The executable must not claim production
 notification ownership or show live notification content until it passes.
-OSD and Control Center follow notification acceptance; clipboard and screenshot
-UI remain planned only.
+Implementation of other Shell modules may proceed independently; their live
+activation remains subject to their own verified integration contracts.
