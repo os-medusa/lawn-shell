@@ -226,7 +226,7 @@ pub fn strip_with_icons(
         root = root.child(control(
             format!("dock-app-{index}"),
             row.label.clone(),
-            projection.available.then(|| row.click()).flatten(),
+            projection.row_operation(&row.id),
             !row.windows.is_empty(),
             Some((
                 "info",
@@ -245,7 +245,7 @@ pub fn strip_with_icons(
             } else {
                 task.title.clone()
             },
-            Some(Operation::Restore(task.id)),
+            projection.minimized_operation(task.id),
             false,
             Some((
                 "window-restore",
@@ -488,5 +488,155 @@ mod native_tests {
                 operation: Operation::Launch("explicit.desktop".into())
             }]
         );
+    }
+    #[gpui::test]
+    fn actual_pending_unavailable_and_filtered_task_rows_never_emit_launch(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::dock::model::RosterStatus;
+        cx.update(lawn_toolkit::ui::init);
+        let mut model = DockModel::default();
+        let scope = Scope {
+            connection: 1,
+            session: 1,
+            epoch: 1,
+        };
+        assert!(model.begin(scope));
+        assert!(model.catalogue(
+            scope,
+            1,
+            vec![Application {
+                id: "mail.desktop".into(),
+                name: "Mail".into()
+            }],
+            vec!["mail.desktop".into()]
+        ));
+        model.separate_minimized(true);
+        let mail = Task {
+            id: TaskId { scope, binding: 7 },
+            app: "mail.desktop".into(),
+            title: "Mail".into(),
+            active: false,
+            minimized: true,
+            hidden: false,
+            other_workspace: false,
+            closeable: true,
+        };
+        let other = Task {
+            id: TaskId { scope, binding: 8 },
+            app: "other.desktop".into(),
+            title: "Other".into(),
+            active: false,
+            minimized: false,
+            hidden: false,
+            other_workspace: false,
+            closeable: true,
+        };
+        let first = model.refresh(scope).unwrap();
+        assert!(model.complete_refresh(first, 1, vec![mail.clone(), other]));
+        let initial = model.project().unwrap();
+        let emitted = Rc::new(RefCell::new(Vec::new()));
+        let sink = emitted.clone();
+        let (view, visual) = cx.add_window_view(move |_, _| Fixture {
+            projection: initial,
+            dispatch: Rc::new(move |i, _| sink.borrow_mut().push(i)),
+        });
+        visual.simulate_accessibility_activation();
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(visual.debug_bounds("dock-app-1").is_some());
+        assert!(visual.debug_bounds("dock-min-0").is_some());
+        let tile = visual.debug_bounds("dock-app-0").unwrap();
+        visual.simulate_click(
+            point(tile.left() + tile.size.width / 2., tile.top() + px(20.)),
+            Modifiers::default(),
+        );
+        let live_intent = emitted.borrow()[0].clone();
+        assert_eq!(live_intent.operation, Operation::Restore(mail.id));
+        assert!(model.current_proposal(&live_intent));
+        let refresh = model.refresh(scope).unwrap();
+        let pending = model.project().unwrap();
+        assert_eq!(pending.roster, RosterStatus::Pending);
+        visual.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.projection = pending;
+                cx.notify();
+            })
+        });
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(visual.debug_bounds("dock-app-1").is_none());
+        assert!(visual.debug_bounds("dock-min-0").is_none());
+        let tile = visual.debug_bounds("dock-app-0").unwrap();
+        visual.simulate_click(
+            point(tile.left() + tile.size.width / 2., tile.top() + px(20.)),
+            Modifiers::default(),
+        );
+        assert_eq!(
+            emitted.borrow().as_slice(),
+            std::slice::from_ref(&live_intent)
+        );
+        assert!(!model.current_proposal(&live_intent));
+        assert!(model.fail_refresh(refresh));
+        let unavailable = model.project().unwrap();
+        assert_eq!(unavailable.roster, RosterStatus::Unavailable);
+        visual.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.projection = unavailable;
+                cx.notify();
+            })
+        });
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        let tile = visual.debug_bounds("dock-app-0").unwrap();
+        visual.simulate_click(
+            point(tile.left() + tile.size.width / 2., tile.top() + px(20.)),
+            Modifiers::default(),
+        );
+        assert_eq!(emitted.borrow().len(), 1);
+        let filter = model.refresh(scope).unwrap();
+        let mut hidden = mail;
+        hidden.hidden = true;
+        assert!(model.complete_refresh(filter, 2, vec![hidden]));
+        let filtered = model.project().unwrap();
+        assert_eq!(filtered.roster, RosterStatus::Confirmed);
+        assert!(filtered.rows[0].windows.is_empty());
+        visual.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.projection = filtered;
+                cx.notify();
+            })
+        });
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        let tile = visual.debug_bounds("dock-app-0").unwrap();
+        visual.simulate_click(
+            point(tile.left() + tile.size.width / 2., tile.top() + px(20.)),
+            Modifiers::default(),
+        );
+        assert_eq!(emitted.borrow().len(), 1);
+        let latest = model.refresh(scope).unwrap();
+        assert!(model.complete_refresh(latest, 3, vec![]));
+        let empty = model.project().unwrap();
+        let stamp = empty.stamp;
+        visual.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.projection = empty;
+                cx.notify();
+            })
+        });
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        let tile = visual.debug_bounds("dock-app-0").unwrap();
+        visual.simulate_click(
+            point(tile.left() + tile.size.width / 2., tile.top() + px(20.)),
+            Modifiers::default(),
+        );
+        assert_eq!(
+            emitted.borrow().as_slice(),
+            &[
+                live_intent,
+                Intent {
+                    stamp,
+                    operation: Operation::Launch("mail.desktop".into())
+                }
+            ]
+        );
+        assert!(model.current_proposal(&emitted.borrow()[1]));
     }
 }

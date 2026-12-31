@@ -1,12 +1,49 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Adapted from lawn-dock 34de19fb (src/lib.rs, compositor_tasks.rs) and the
 //! pinned compositor DockModel/MinimizedWindows. No protocol authentication.
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 const MAX_TASKS: usize = 512;
 const MAX_PINS: usize = 128;
 const MAX_APPS: usize = 4096;
 const MAX_TEXT: usize = 512;
+static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
+/// Local process incarnation, never a compositor identity or native grant.
+struct Owner(u64);
+impl Default for Owner {
+    fn default() -> Self {
+        Self(
+            NEXT_OWNER
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                .unwrap_or(0),
+        )
+    }
+}
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum ObservationRoute {
+    #[default]
+    Unchosen,
+    Legacy,
+    OneShot,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RosterStatus {
+    Unavailable,
+    Pending,
+    Confirmed,
+}
+/// A local one-shot observation ticket, never a wire request schema or
+/// grant. The actual host associates it with the authenticated server
+/// response and current scope.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RefreshTicket {
+    owner: u64,
+    scope: Scope,
+    serial: u64,
+}
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct Scope {
     pub connection: u64,
@@ -41,6 +78,7 @@ pub struct Application {
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Stamp {
+    owner: u64,
     pub scope: Scope,
     pub revision: u64,
     pub projection: u64,
@@ -51,6 +89,9 @@ pub struct Row {
     pub label: String,
     pub pinned: bool,
     pub installed: bool,
+    /// A verified task for this canonical application exists in the full
+    /// roster even if current visibility/workspace policy hides it.
+    occupied: bool,
     pub windows: Vec<Task>,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -60,7 +101,30 @@ pub struct Projection {
     pub catalogue_revision: u64,
     pub rows: Vec<Row>,
     pub minimized: Vec<Task>,
+    /// Explicit unknown/pending vs a confirmed complete roster (including
+    /// confirmed empty). The old available flag remains a compatibility
+    /// projection of this status.
+    pub roster: RosterStatus,
     pub available: bool,
+}
+impl Projection {
+    /// Local visible row proposal only, not action authority. Never offer
+    /// Launch or task actions on a pending/unavailable roster.
+    pub fn row_operation(&self, id: &str) -> Option<Operation> {
+        if self.roster != RosterStatus::Confirmed || !self.available {
+            return None;
+        }
+        self.rows.iter().find(|row| row.id == id)?.click()
+    }
+    pub fn minimized_operation(&self, id: TaskId) -> Option<Operation> {
+        if self.roster != RosterStatus::Confirmed || !self.available {
+            return None;
+        }
+        self.minimized
+            .iter()
+            .find(|task| task.id == id && task.minimized)
+            .map(|task| Operation::Restore(task.id))
+    }
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Operation {
@@ -87,6 +151,10 @@ fn app_id(value: &str) -> bool {
 }
 #[derive(Default)]
 pub struct DockModel {
+    owner: Owner,
+    observation_route: ObservationRoute,
+    refresh_serial: u64,
+    pending: Option<RefreshTicket>,
     scope: Option<Scope>,
     revision: u64,
     projection: u64,
@@ -105,6 +173,7 @@ impl DockModel {
         } else {
             self.unlocked = false;
             self.tasks = None;
+            self.pending = None;
             false
         }
     }
@@ -112,10 +181,16 @@ impl DockModel {
     /// invalidates every old task, projection and intent; equal or older
     /// scopes cannot reopen a revoked session. No source of authority here.
     pub fn begin(&mut self, scope: Scope) -> bool {
-        if !scope.valid() || self.scope.is_some_and(|old| scope <= old) || !self.bump() {
+        if self.owner.0 == 0
+            || !scope.valid()
+            || self.scope.is_some_and(|old| scope <= old)
+            || !self.bump()
+        {
             return false;
         }
         self.scope = Some(scope);
+        self.observation_route = ObservationRoute::Unchosen;
+        self.pending = None;
         self.revision = 0;
         self.catalogue_revision = 0;
         self.catalogue.clear();
@@ -130,15 +205,93 @@ impl DockModel {
         }
         self.unlocked = false;
         self.tasks = None;
+        self.pending = None;
         self.bump();
         true
     }
-    /// Complete compositor observation, not incremental window-manager state.
-    /// Malformed newer data revokes the current projection until resnapshot.
+    /// Legacy detached complete observation route. A scope chooses either
+    /// this route or exact one-shot refresh on its first operation: they
+    /// cannot be mixed. No native authority is inferred.
     pub fn observe(&mut self, scope: Scope, revision: u64, tasks: Vec<Task>) -> bool {
-        if self.scope != Some(scope) || !self.unlocked || revision <= self.revision {
+        if self.scope != Some(scope)
+            || !self.unlocked
+            || revision <= self.revision
+            || self.observation_route == ObservationRoute::OneShot
+        {
             return false;
         }
+        self.observation_route = ObservationRoute::Legacy;
+        self.apply_snapshot(scope, revision, tasks)
+    }
+    /// Invalidate the current roster synchronously when a relevant change
+    /// is observed, before requesting a new coherent snapshot. Supersede
+    /// any older ticket. The host may coalesce notifications and dispatch
+    /// only the latest ticket; there is no polling or automatic retry.
+    pub fn refresh(&mut self, scope: Scope) -> Option<RefreshTicket> {
+        if self.scope != Some(scope)
+            || !self.unlocked
+            || self.observation_route == ObservationRoute::Legacy
+        {
+            return None;
+        }
+        let Some(serial) = self.refresh_serial.checked_add(1) else {
+            self.tasks = None;
+            self.pending = None;
+            self.unlocked = false;
+            self.bump();
+            return None;
+        };
+        if !self.bump() {
+            return None;
+        }
+        self.observation_route = ObservationRoute::OneShot;
+        self.refresh_serial = serial;
+        self.tasks = None;
+        let ticket = RefreshTicket {
+            owner: self.owner.0,
+            scope,
+            serial,
+        };
+        self.pending = Some(ticket);
+        Some(ticket)
+    }
+    fn owns_pending(&self, ticket: RefreshTicket) -> bool {
+        self.unlocked
+            && self.scope == Some(ticket.scope)
+            && self.observation_route == ObservationRoute::OneShot
+            && self.pending == Some(ticket)
+    }
+    /// Exact current completed observation only. Stale ticket (even with a
+    /// higher claimed revision) is inert. A non-increasing revision on the
+    /// current request is terminal unavailable, never confirmed empty.
+    pub fn complete_refresh(
+        &mut self,
+        ticket: RefreshTicket,
+        revision: u64,
+        tasks: Vec<Task>,
+    ) -> bool {
+        if !self.owns_pending(ticket) {
+            return false;
+        }
+        self.pending = None;
+        if revision <= self.revision {
+            self.tasks = None;
+            self.bump();
+            return false;
+        }
+        self.apply_snapshot(ticket.scope, revision, tasks)
+    }
+    /// Exact pending failure/incomplete/connection result. Does not retry,
+    /// re-enable actions, or destroy the authenticated scope.
+    pub fn fail_refresh(&mut self, ticket: RefreshTicket) -> bool {
+        if !self.owns_pending(ticket) {
+            return false;
+        }
+        self.pending = None;
+        self.tasks = None;
+        self.bump()
+    }
+    fn apply_snapshot(&mut self, scope: Scope, revision: u64, tasks: Vec<Task>) -> bool {
         self.revision = revision;
         let mut ids = BTreeSet::new();
         let valid = tasks.len() <= MAX_TASKS
@@ -146,6 +299,9 @@ impl DockModel {
                 t.id.scope == scope
                     && t.id.binding != 0
                     && ids.insert(t.id)
+                    // Unresolved/unattested association is incomplete. The
+                    // host must not silently drop it and certify an empty
+                    // canonical roster.
                     && app_id(&t.app)
                     && (t.title.is_empty() || textual(&t.title))
                     && !(t.active && t.minimized)
@@ -196,6 +352,7 @@ impl DockModel {
             return None;
         }
         let stamp = Stamp {
+            owner: self.owner.0,
             scope: self.scope?,
             revision: self.revision,
             projection: self.projection,
@@ -209,11 +366,19 @@ impl DockModel {
                 .unwrap_or_else(|| id.clone()),
             pinned,
             installed: self.catalogue.contains_key(id),
+            occupied: false,
             windows: Vec::new(),
         };
         let mut rows: Vec<_> = self.pins.iter().map(|id| row(id, true)).collect();
         let mut minimized = Vec::new();
         if let Some(tasks) = &self.tasks {
+            // Do not mistake a filtered-out task for a closed application.
+            // Preserve existing visible rows and action policy; an app with
+            // only hidden/foreign-workspace tasks cannot propose Launch.
+            let occupied: BTreeSet<_> = tasks.iter().map(|t| t.app.as_str()).collect();
+            for row in &mut rows {
+                row.occupied = occupied.contains(row.id.as_str());
+            }
             for task in tasks.iter().filter(|t| !t.hidden && !t.other_workspace) {
                 let i = rows
                     .iter()
@@ -222,6 +387,7 @@ impl DockModel {
                         rows.push(row(&task.app, false));
                         rows.len() - 1
                     });
+                rows[i].occupied = true;
                 rows[i].windows.push(task.clone());
                 if self.separate_minimized && task.minimized {
                     minimized.push(task.clone());
@@ -233,6 +399,13 @@ impl DockModel {
             catalogue_revision: self.catalogue_revision,
             rows,
             minimized,
+            roster: if self.tasks.is_some() {
+                RosterStatus::Confirmed
+            } else if self.pending.is_some() {
+                RosterStatus::Pending
+            } else {
+                RosterStatus::Unavailable
+            },
             available: self.tasks.is_some(),
         })
     }
@@ -251,14 +424,8 @@ impl DockModel {
         let task = |id| p.rows.iter().flat_map(|r| &r.windows).find(|t| t.id == id);
         match &intent.operation {
             Operation::ToggleLauncher | Operation::OpenTrash => true,
-            Operation::Launch(id) => {
-                p.available
-                    && p.rows
-                        .iter()
-                        .any(|r| r.id == *id && r.installed && r.windows.is_empty())
-            }
-            Operation::WindowMenu(id) => {
-                p.available && p.rows.iter().any(|r| r.id == *id && r.windows.len() > 1)
+            Operation::Launch(id) | Operation::WindowMenu(id) => {
+                p.row_operation(id).as_ref() == Some(&intent.operation)
             }
             Operation::Activate(id) => task(*id).is_some_and(|t| !t.active && !t.minimized),
             Operation::Minimize(id) => task(*id).is_some_and(|t| t.active && !t.minimized),
@@ -268,9 +435,9 @@ impl DockModel {
     }
 }
 impl Row {
-    pub fn click(&self) -> Option<Operation> {
+    fn click(&self) -> Option<Operation> {
         match self.windows.as_slice() {
-            [] if self.installed => Some(Operation::Launch(self.id.clone())),
+            [] if self.installed && !self.occupied => Some(Operation::Launch(self.id.clone())),
             [] => None,
             [task] if task.minimized => Some(Operation::Restore(task.id)),
             [task] if task.active => Some(Operation::Minimize(task.id)),
@@ -458,5 +625,189 @@ mod tests {
         assert!(!m.catalogue(s(1), 4, applications.clone(), pins.clone()));
         assert!(m.catalogue(s(2), 1, applications, pins));
         assert!(m.project().unwrap().rows[0].installed);
+    }
+    #[test]
+    fn one_shot_live_pin_pending_then_confirmed_empty_never_proposes_duplicate_launch() {
+        let mut m = model();
+        let pinned = "alpha.desktop";
+        let old = m.project().unwrap();
+        assert_eq!(old.roster, RosterStatus::Unavailable);
+        assert_eq!(old.row_operation(pinned), None);
+        let first = m.refresh(s(1)).unwrap();
+        let pending = m.project().unwrap();
+        assert_eq!(
+            (pending.roster, pending.available),
+            (RosterStatus::Pending, false)
+        );
+        assert_eq!(pending.row_operation(pinned), None);
+        let mut live = task(1, pinned);
+        live.minimized = true;
+        m.separate_minimized(true);
+        assert!(m.complete_refresh(first, 1, vec![live.clone()]));
+        let ready = m.project().unwrap();
+        assert_eq!(ready.roster, RosterStatus::Confirmed);
+        assert_eq!(
+            ready.row_operation(pinned),
+            Some(Operation::Restore(live.id))
+        );
+        assert_eq!(
+            ready.minimized_operation(live.id),
+            Some(Operation::Restore(live.id))
+        );
+        let old_restore = Intent {
+            stamp: ready.stamp,
+            operation: Operation::Restore(live.id),
+        };
+        assert!(m.current_proposal(&old_restore));
+        let refresh = m.refresh(s(1)).unwrap();
+        let pending = m.project().unwrap();
+        assert_eq!(
+            (pending.roster, pending.available),
+            (RosterStatus::Pending, false)
+        );
+        assert!(pending.rows[0].windows.is_empty());
+        assert!(pending.minimized.is_empty());
+        assert_eq!(pending.row_operation(pinned), None);
+        assert_eq!(pending.minimized_operation(live.id), None);
+        assert!(!m.current_proposal(&old_restore));
+        assert!(!m.current_proposal(&Intent {
+            stamp: pending.stamp,
+            operation: Operation::Launch(pinned.into())
+        }));
+        // Existing unrelated buttons remain independent of the roster.
+        assert!(m.current_proposal(&Intent {
+            stamp: pending.stamp,
+            operation: Operation::ToggleLauncher
+        }));
+        assert!(m.current_proposal(&Intent {
+            stamp: pending.stamp,
+            operation: Operation::OpenTrash
+        }));
+        assert!(m.complete_refresh(refresh, 2, vec![]));
+        let empty = m.project().unwrap();
+        assert_eq!(
+            (empty.roster, empty.available),
+            (RosterStatus::Confirmed, true)
+        );
+        assert_eq!(
+            empty.row_operation(pinned),
+            Some(Operation::Launch(pinned.into()))
+        );
+        assert!(m.current_proposal(&Intent {
+            stamp: empty.stamp,
+            operation: Operation::Launch(pinned.into())
+        }));
+        assert!(!m.current_proposal(&old_restore));
+    }
+    #[test]
+    fn superseded_stale_high_revision_and_terminal_incomplete_do_not_revive_roster() {
+        let mut m = model();
+        let f = m.refresh(s(1)).unwrap();
+        let replacement = m.refresh(s(1)).unwrap();
+        assert!(!m.complete_refresh(f, 100, vec![]));
+        assert!(!m.fail_refresh(f));
+        assert_eq!(m.project().unwrap().roster, RosterStatus::Pending);
+        assert!(m.complete_refresh(replacement, 1, vec![task(1, "alpha.desktop")]));
+        let ticket = m.refresh(s(1)).unwrap();
+        assert!(!m.complete_refresh(ticket, 1, vec![])); // no strictly newer complete observation
+        let unavailable = m.project().unwrap();
+        assert_eq!(unavailable.roster, RosterStatus::Unavailable);
+        assert_eq!(unavailable.row_operation("alpha.desktop"), None);
+        assert!(!m.complete_refresh(ticket, 2, vec![])); // consumed exact terminal failure
+        let next = m.refresh(s(1)).unwrap();
+        assert!(m.fail_refresh(next)); // incomplete/unavailable outcome
+        assert!(!m.fail_refresh(next));
+        assert!(!m.complete_refresh(next, 3, vec![]));
+        assert_eq!(m.project().unwrap().roster, RosterStatus::Unavailable);
+        let malformed = m.refresh(s(1)).unwrap();
+        let t = task(1, "alpha.desktop");
+        assert!(!m.complete_refresh(malformed, 2, vec![t.clone(), t]));
+        assert_eq!(m.project().unwrap().roster, RosterStatus::Unavailable);
+        let final_ticket = m.refresh(s(1)).unwrap();
+        assert!(m.complete_refresh(final_ticket, 3, vec![]));
+        assert_eq!(m.project().unwrap().roster, RosterStatus::Confirmed);
+    }
+    #[test]
+    fn old_owner_equal_scope_ticket_and_intent_cannot_replace_new_owner() {
+        let mut old = model();
+        let r = old.refresh(s(1)).unwrap();
+        assert!(old.complete_refresh(r, 1, vec![]));
+        let old_intent = Intent {
+            stamp: old.project().unwrap().stamp,
+            operation: Operation::Launch("alpha.desktop".into()),
+        };
+        let late = old.refresh(s(1)).unwrap();
+        let mut replacement = model();
+        let first = replacement.refresh(s(1)).unwrap();
+        assert!(!replacement.complete_refresh(late, 99, vec![]));
+        assert!(!replacement.fail_refresh(late));
+        assert!(replacement.complete_refresh(first, 1, vec![]));
+        let p = replacement.project().unwrap();
+        assert_eq!(old_intent.stamp.scope, p.stamp.scope);
+        assert_eq!(old_intent.stamp.revision, p.stamp.revision);
+        assert_eq!(old_intent.stamp.projection, p.stamp.projection);
+        assert!(!replacement.current_proposal(&old_intent)); // only owner incarnation differs
+        assert!(replacement.current_proposal(&Intent {
+            stamp: p.stamp,
+            operation: old_intent.operation
+        }));
+        let t = replacement.refresh(s(1)).unwrap();
+        assert!(replacement.withdraw(s(1)));
+        assert!(!replacement.complete_refresh(t, 2, vec![]));
+        assert!(replacement.begin(s(2)));
+        let new = replacement.refresh(s(2)).unwrap();
+        assert!(!replacement.complete_refresh(t, 3, vec![]));
+        assert_eq!(replacement.project().unwrap().roster, RosterStatus::Pending);
+        assert!(replacement.complete_refresh(new, 1, vec![]));
+    }
+    #[test]
+    fn observation_routes_cannot_mix_within_one_authenticated_scope() {
+        let mut legacy = model();
+        assert!(legacy.observe(s(1), 1, vec![]));
+        assert!(legacy.refresh(s(1)).is_none());
+        assert_eq!(legacy.project().unwrap().roster, RosterStatus::Confirmed);
+        let mut one_shot = model();
+        let ticket = one_shot.refresh(s(1)).unwrap();
+        assert!(!one_shot.observe(s(1), 99, vec![]));
+        assert_eq!(one_shot.project().unwrap().roster, RosterStatus::Pending);
+        assert!(one_shot.fail_refresh(ticket));
+        assert!(!one_shot.observe(s(1), 99, vec![]));
+        assert_eq!(
+            one_shot.project().unwrap().roster,
+            RosterStatus::Unavailable
+        );
+        let next = one_shot.refresh(s(1)).unwrap();
+        assert!(one_shot.complete_refresh(next, 1, vec![]));
+        assert!(!one_shot.observe(s(1), 2, vec![]));
+        assert!(one_shot.begin(s(2)));
+        assert!(one_shot.observe(s(2), 1, vec![])); // new authenticated scope chooses independently
+    }
+    #[test]
+    fn confirmed_hidden_or_other_workspace_task_is_not_a_closed_pinned_application() {
+        let mut m = model();
+        let first = m.refresh(s(1)).unwrap();
+        let mut hidden = task(1, "alpha.desktop");
+        hidden.hidden = true;
+        let mut elsewhere = task(2, "alpha.desktop");
+        elsewhere.other_workspace = true;
+        assert!(m.complete_refresh(first, 1, vec![hidden, elsewhere]));
+        let p = m.project().unwrap();
+        assert_eq!(p.roster, RosterStatus::Confirmed);
+        assert!(p.rows[0].windows.is_empty()); // no unintended visibility/action expansion
+        assert_eq!(p.row_operation("alpha.desktop"), None);
+        assert!(!m.current_proposal(&Intent {
+            stamp: p.stamp,
+            operation: Operation::Launch("alpha.desktop".into())
+        }));
+        let unresolved = m.refresh(s(1)).unwrap();
+        assert!(!m.complete_refresh(unresolved, 2, vec![task(3, "")]));
+        assert_eq!(m.project().unwrap().roster, RosterStatus::Unavailable);
+        assert_eq!(m.project().unwrap().row_operation("alpha.desktop"), None);
+        let empty = m.refresh(s(1)).unwrap();
+        assert!(m.complete_refresh(empty, 3, vec![]));
+        assert_eq!(
+            m.project().unwrap().row_operation("alpha.desktop"),
+            Some(Operation::Launch("alpha.desktop".into()))
+        );
     }
 }
