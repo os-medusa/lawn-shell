@@ -92,14 +92,19 @@ No X11/XWayland, DRM/KMS, window manager, or compositor renderer is implemented 
   Both D-Bus names are reserved before the storage lease or settings/history
   are opened. The cooperative lease prevents a replacement Lawn Shell from
   writing during an old shell's unfinished storage job, including after a
-  bus disconnect. It does not lock unrelated legacy compositor writers. The pinned
-  legacy history constructor independently starts a read and cache prune,
-  before D-Bus service registration. A real cutover requires independent
-  proof that the deployed legacy notification writer has stopped and all its
-  storage work has drained, without stopping the compositor or user
-  applications. Successful name acquisition alone is not that proof. The
-  history revision checks reject ordinary external changes before a write
-  or image cleanup; they are not an atomic lock against a competing writer.
+  bus disconnect. It does not lock noncooperating legacy writers. The reviewed
+  compositor main [`384f249`](https://github.com/os-medusa/lawn-compositor/commit/384f24991a75d17f6428cd6e7796ddfe544499a7)
+  does not instantiate a legacy notification/history owner in its canonical
+  native startup; notification migration and single-writer coordination
+  belong to Lawn Shell and the session supervisor. This source audit is not
+  evidence about a running deployment. Older or alternate profiles may still
+  have a writer whose constructor independently starts a history load and
+  cache prune before registering its bus names. Independently verify absence
+  or stop and drain any actual legacy writer before opening production data,
+  without terminating the compositor or user applications. Successful name
+  acquisition alone is insufficient. History revision checks reject ordinary
+  external changes before a write or image cleanup; they are not an atomic
+  lock against a competing writer.
 - The application settings projection only resolves existing policy keys
   against installed desktop entries. It does not authenticate the sender
   from app-name or desktop-entry hints; symlink-exported entries and new
@@ -134,15 +139,17 @@ questions to align with Lawn Auth after the compositor merges.
 
 ### Compositor integration contracts
 
-The outstanding contracts are tracked in Lawn Compositor; the shell does not
-implement compositor functionality or replace missing native authority.
+External compositor contracts remain tracked in Lawn Compositor; the shell
+does not replace missing native authority. Issue #17 records a closed
+scope decision: notification storage/name migration belongs to Shell/session,
+not a new compositor service.
 
 | Contract | Issue |
 |---|---|
 | Authenticated session/lock lifecycle | [#14](https://github.com/os-medusa/lawn-compositor/issues/14) |
 | Output identity, scale and workarea | [#15](https://github.com/os-medusa/lawn-compositor/issues/15) |
 | Native role/configure/presentation/input and anchoring | [#16](https://github.com/os-medusa/lawn-compositor/issues/16) |
-| Notification writer handoff | [#17](https://github.com/os-medusa/lawn-compositor/issues/17) |
+| Notification migration / writer exclusion (Shell/session; closed compositor scope decision) | [#17](https://github.com/os-medusa/lawn-compositor/issues/17) |
 | OSD surface/interaction | [#18](https://github.com/os-medusa/lawn-compositor/issues/18) |
 | Clipboard access and delivery | [#19](https://github.com/os-medusa/lawn-compositor/issues/19) |
 | Capture operation/results | [#20](https://github.com/os-medusa/lawn-compositor/issues/20) |
@@ -171,12 +178,15 @@ model or rendered fixture is not evidence of a deployed desktop integration.
 - **Clipboard history:** the local codec, store and picker preserve the source's
   `ClipboardStore`/history projection and picker semantics, its 200-entry
   default and 16 MiB payload cap, including the password-manager hint
-  exclusion. Move history storage and UI only; selection access and paste
-  delivery remain mediated by an authorized session/Wayland contract. A
-  selection-change generation, active unlocked session and exact reviewed
-  picker entry must remain current at delivery. No background cross-session
-  clipboard reads, file dereferencing from URI lists, or synthetic input
-  outside the compositor's existing policy.
+  exclusion and conservative own-marker exclusion. Storage, picker and
+  single-writer migration remain Shell/session-owned; canonical native
+  compositor startup at the reviewed baseline does not instantiate the old
+  history owner. The existing restricted data-control protocol is subject
+  to actual compositor authority; a D-Bus owner, application ID, Dock/Panel
+  role or arbitrary session-launcher argument does not grant that access.
+  See [clipboard integration](docs/clipboard-integration.md) for the native
+  delivery and session requirements. No cross-session reads, path
+  dereferencing from URI lists, or synthetic input bypass.
 - **Screenshot UI:** local selection and toolbar state,
   destination choice and result fencing follow `src/shell/screenshot/`.
   Keep capture and output mapping in the compositor and retain the current

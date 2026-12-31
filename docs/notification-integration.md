@@ -9,11 +9,20 @@ Toolkit `85f7dcd1fc710a57471da3f6140fc446ff237be4`, GPUI Fast 0.1.24.
 
 ## 1. Notification service and storage ownership
 
-- Independently establish that the deployed legacy notification module and
-  all history/cache writers have stopped and drained their outstanding jobs,
-  without terminating the compositor or applications. D-Bus name absence
-  alone is insufficient: the pinned legacy constructor independently starts
-  a history load and cache prune before service registration.
+- The reviewed compositor main [`384f249`](https://github.com/os-medusa/lawn-compositor/commit/384f24991a75d17f6428cd6e7796ddfe544499a7)
+  does not instantiate the legacy notification owner in its canonical native
+  startup. The startup graph goes through [`RuntimeBuilder`](https://github.com/os-medusa/lawn-compositor/blob/384f24991a75d17f6428cd6e7796ddfe544499a7/src/core/runtime.rs#L35-L51),
+  [`SessionRuntime`](https://github.com/os-medusa/lawn-compositor/blob/384f24991a75d17f6428cd6e7796ddfe544499a7/src/core/session_runtime.rs#L277-L306)
+  and [`SessionServicesRuntime`](https://github.com/os-medusa/lawn-compositor/blob/384f24991a75d17f6428cd6e7796ddfe544499a7/src/core/session_services_runtime.rs#L230-L298).
+  [#17](https://github.com/os-medusa/lawn-compositor/issues/17) is a closed scope
+  decision, not a request for a compositor storage manager.
+- Source inspection cannot certify the running installed session. Independently
+  verify that no deployed legacy history/cache writer is active, or stop and
+  drain its outstanding jobs if present, without terminating the compositor
+  or applications. D-Bus name absence alone is insufficient:
+  [the retained legacy constructor](https://github.com/os-medusa/lawn-compositor/blob/384f24991a75d17f6428cd6e7796ddfe544499a7/src/shell/notification/notification_models.rs#L70-L109)
+  starts a history load and cache prune before service registration. Shell and
+  the session supervisor own this migration and startup/shutdown coordination.
 - Only after handoff may Shell acquire both `org.freedesktop.Notifications`
   and `org.cutefish.Notification`, without replacement or queueing. Roll
   back partial acquisition before opening production storage.
@@ -95,8 +104,8 @@ Toolkit `85f7dcd1fc710a57471da3f6140fc446ff237be4`, GPUI Fast 0.1.24.
 
 ## 5. Alignment with Lawn Auth (open)
 
-After the compositor merges, agree on one session/security contract with Lawn
-Auth: identity, authority incarnation, lock/unlock and active-session lifecycle,
+Before enabling live Shell, agree on one session/security contract with Lawn
+Auth and the session supervisor: identity, authority incarnation, lock/unlock and active-session lifecycle,
 revocation/acknowledgment ordering, output mapping, secure input handoff, and
 restart/disconnect semantics. Decide who produces and consumes each trusted
 fact. Neither Shell nor Auth should independently assert another authority's
@@ -110,7 +119,7 @@ state. No new privileged API, authentication scheme or wire names are assumed.
 | Isolated D-Bus | Both-name arbitration/rollback and restart, sender ownership, disconnect; private Channel fixtures pass, real private daemon fixture needs Unix-socket support. |
 | Synthetic storage | Legacy fields, durable rename and parent sync before cleanup, lease across epochs, bounded images, stale revisions and no legacy prune. |
 | GPUI fixtures / offscreen rendering | Actual measured stack, themed widgets and controls, inert markup/peeks, thumbnails and exact local asset lifecycle; not live presentation. |
-| Authorized desktop acceptance after merges | Legacy handoff, authenticated lock/output transitions, valid configure/present/input/teardown receipts, real hotplug and closure, no focus theft, shell restart preserving compositor and applications. |
+| Authorized desktop acceptance on a supported installed session | Legacy writer absence or handoff, authenticated lock/output transitions, valid configure/present/input/teardown receipts, real hotplug and closure, no focus theft, shell restart preserving compositor and applications. |
 
 The final gate is outstanding. The executable must not claim production
 notification ownership or show live notification content until it passes.
