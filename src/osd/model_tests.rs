@@ -358,7 +358,14 @@ fn layout_baseline_firmware_observation_and_epoch_loss_never_control_device() {
     assert!(!snapshot.accepts_input);
     assert!(!model.set_hovered(snapshot.pin, true, 3));
     assert!(model.tick(1502));
-    assert!(model.keyboard_brightness_changed_by_firmware(1, 1, 1503));
+    assert!(model.keyboard_brightness_changed_by_firmware(
+        admission(1),
+        LevelStamp {
+            epoch: 1,
+            revision: 1
+        },
+        1503
+    ));
     let snapshot = model.snapshot(1503).unwrap();
     assert_eq!(snapshot.kind, Kind::KeyboardBrightness);
     assert!(!snapshot.pending);
@@ -384,7 +391,14 @@ fn layout_baseline_firmware_observation_and_epoch_loss_never_control_device() {
     ));
     assert!(model.snapshot(1505).is_none());
     assert!(!model.forget_levels(1));
-    assert!(!model.keyboard_brightness_changed_by_firmware(1, 1, 1506));
+    assert!(!model.keyboard_brightness_changed_by_firmware(
+        admission(1),
+        LevelStamp {
+            epoch: 1,
+            revision: 1
+        },
+        1506
+    ));
 }
 
 #[test]
@@ -475,7 +489,14 @@ fn changed_keyboard_range_revokes_pending_old_slider_and_zero_admission_is_inert
             .unwrap_or_else(|_: ()| unreachable!()),
         RequestOutcome::Unavailable
     );
-    assert!(model.keyboard_brightness_changed_by_firmware(1, 1, 2));
+    assert!(model.keyboard_brightness_changed_by_firmware(
+        admission(1),
+        LevelStamp {
+            epoch: 1,
+            revision: 2
+        },
+        2
+    ));
     let current = model.snapshot(2).unwrap();
     approx(current.fraction.unwrap(), 1.0 / 3.0);
     assert_eq!(current.step_positions.len(), 4);
@@ -546,4 +567,176 @@ fn layout_owner_replacement_same_label_and_loss_revoke_exact_old_frame() {
     assert!(!model.follow_layout(1, stamp(2, 3), "de"));
     assert!(model.follow_layout(1, stamp(3, 1), "de"));
     assert!(model.snapshot(4).is_none());
+}
+
+#[test]
+fn firmware_same_observation_does_not_reopen_or_extend() {
+    let mut model = ready();
+    assert!(model.keyboard_brightness_changed_by_firmware(
+        admission(1),
+        LevelStamp {
+            epoch: 1,
+            revision: 1
+        },
+        0
+    ));
+    let first = model.snapshot(0).unwrap();
+    assert!(!model.keyboard_brightness_changed_by_firmware(
+        admission(1),
+        LevelStamp {
+            epoch: 1,
+            revision: 1
+        },
+        1000
+    ));
+    assert_eq!(model.snapshot(1000).unwrap().pin, first.pin);
+    assert!(model.tick(HIDE_DELAY_MS));
+    assert!(model.snapshot(HIDE_DELAY_MS).is_none());
+    assert!(!model.keyboard_brightness_changed_by_firmware(
+        admission(1),
+        LevelStamp {
+            epoch: 1,
+            revision: 1
+        },
+        HIDE_DELAY_MS + 1
+    ));
+    assert!(model.snapshot(HIDE_DELAY_MS + 1).is_none());
+}
+
+#[test]
+fn firmware_requires_current_revision_owner_and_output_admission() {
+    let mut model = ready();
+    let original = admission(1);
+    let stamp = |epoch, revision| LevelStamp { epoch, revision };
+    assert!(!model.keyboard_brightness_changed_by_firmware(original, stamp(1, 2), 0));
+    let mut changed = levels();
+    changed.keyboard = Some(KeyboardLevel {
+        value: 3,
+        maximum: 17,
+    });
+    assert!(model.observe_levels(1, stamp(1, 2), changed.clone()));
+    assert!(!model.keyboard_brightness_changed_by_firmware(original, stamp(1, 1), 1));
+    assert!(model.snapshot(1).is_none());
+    let changed_output = Admission {
+        session_epoch: 1,
+        output_epoch: 2,
+    };
+    model.set_admission(Some(changed_output));
+    // Confirmed hardware observation survives output-only move. The captured
+    // event does not; neither old nor re-labeled current output can reopen.
+    assert_eq!(model.confirmed_levels().keyboard, changed.keyboard);
+    assert!(!model.keyboard_brightness_changed_by_firmware(original, stamp(1, 2), 2));
+    assert!(!model.keyboard_brightness_changed_by_firmware(changed_output, stamp(1, 2), 2));
+    assert!(model.observe_levels(1, stamp(1, 3), changed.clone()));
+    assert!(!model.keyboard_brightness_changed_by_firmware(original, stamp(1, 3), 3));
+    assert!(model.keyboard_brightness_changed_by_firmware(changed_output, stamp(1, 3), 3));
+    let current = model.snapshot(3).unwrap();
+    approx(current.fraction.unwrap(), 3. / 17.);
+    assert!(!current.pending);
+    assert!(!model.keyboard_brightness_changed_by_firmware(changed_output, stamp(1, 3), 4));
+    assert_eq!(model.snapshot(4).unwrap().pin, current.pin);
+    assert!(model.forget_levels(1));
+    assert!(!model.keyboard_brightness_changed_by_firmware(changed_output, stamp(1, 3), 5));
+    assert!(model.observe_levels(1, stamp(2, 1), changed.clone()));
+    assert!(!model.keyboard_brightness_changed_by_firmware(changed_output, stamp(1, 4), 6));
+    assert!(model.keyboard_brightness_changed_by_firmware(changed_output, stamp(2, 1), 6));
+}
+#[test]
+fn firmware_fresh_confirmation_retires_only_keyboard_optimism() {
+    let mut model = ready();
+    let (_, volume) = accept(&mut model, Control::VolumeUp, 0);
+    assert!(!volume.is_empty());
+    let (_, keyboard) = accept(&mut model, Control::KeyboardBrightnessUp, 1);
+    assert!(!keyboard.is_empty());
+    let mut changed = levels();
+    changed.keyboard = Some(KeyboardLevel {
+        value: 2,
+        maximum: 17,
+    });
+    assert!(model.observe_levels(
+        1,
+        LevelStamp {
+            epoch: 1,
+            revision: 2
+        },
+        changed.clone()
+    ));
+    assert!(model.keyboard_brightness_changed_by_firmware(
+        admission(1),
+        LevelStamp {
+            epoch: 1,
+            revision: 2
+        },
+        2
+    ));
+    let snapshot = model.snapshot(2).unwrap();
+    assert!(!snapshot.pending);
+    approx(snapshot.fraction.unwrap(), 2. / 17.);
+    assert_eq!(model.confirmed_levels().keyboard, changed.keyboard);
+    let (_, effects) = accept(&mut model, Control::VolumeUp, 3);
+    let LevelChange::Volume(value) = effects[0] else {
+        panic!("expected volume")
+    };
+    approx(value, 0.28); // earlier volume target survives firmware event
+    model.set_admission(None);
+    assert!(model.snapshot(3).is_none());
+    assert!(!model.keyboard_brightness_changed_by_firmware(
+        admission(1),
+        LevelStamp {
+            epoch: 1,
+            revision: 2
+        },
+        4
+    ));
+}
+
+#[test]
+fn newer_accepted_keyboard_action_retires_older_firmware_candidate_only() {
+    let mut model = ready();
+    let a = admission(1);
+    let stamp = |revision| LevelStamp { epoch: 1, revision };
+    let (_, effects) = accept(&mut model, Control::KeyboardBrightnessUp, 0);
+    assert!(!effects.is_empty());
+    let latest = model.snapshot(0).unwrap();
+    assert!(latest.pending);
+    assert!(!model.keyboard_brightness_changed_by_firmware(a, stamp(1), 1));
+    assert_eq!(model.snapshot(1).unwrap(), latest);
+    let updated = levels();
+    assert!(model.observe_levels(1, stamp(2), updated));
+    assert!(model.keyboard_brightness_changed_by_firmware(a, stamp(2), 2));
+    assert!(!model.snapshot(2).unwrap().pending);
+    assert!(model.observe_levels(1, stamp(3), levels()));
+    assert_eq!(
+        model.request(Control::KeyboardBrightnessUp, 3, |_| Err("owner rejected")),
+        Err("owner rejected")
+    );
+    // Rejected commands and unrelated device requests do not retire candidate.
+    let _ = accept(&mut model, Control::VolumeUp, 4);
+    assert!(model.keyboard_brightness_changed_by_firmware(a, stamp(3), 5));
+}
+#[test]
+fn accepted_attached_keyboard_slider_retires_prior_observation_event() {
+    let mut model = ready();
+    let a = admission(1);
+    model.set_placement(Placement::BarItem {
+        separate: false,
+        module_height: 80,
+    });
+    let _ = accept(&mut model, Control::KeyboardBrightnessUp, 0);
+    let pin = model.snapshot(0).unwrap().pin;
+    let stamp = LevelStamp {
+        epoch: 1,
+        revision: 2,
+    };
+    assert!(model.observe_levels(1, stamp, levels()));
+    assert!(matches!(
+        model
+            .move_slider(pin, 0.25, 1, |_| Ok::<_, ()>(()))
+            .unwrap(),
+        RequestOutcome::Presented { .. }
+    ));
+    let latest = model.snapshot(1).unwrap();
+    assert!(latest.pending);
+    assert!(!model.keyboard_brightness_changed_by_firmware(a, stamp, 2));
+    assert_eq!(model.snapshot(2).unwrap(), latest);
 }

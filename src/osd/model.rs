@@ -243,6 +243,7 @@ pub struct OsdModel {
     highest_source_epoch: u64,
     source_revision: u64,
     source_active: bool,
+    firmware_candidate: Option<(Admission, LevelStamp)>,
     levels: Levels,
     pending: Pending,
     settle_since: Option<u64>,
@@ -262,6 +263,7 @@ impl Default for OsdModel {
             highest_source_epoch: 0,
             source_revision: 0,
             source_active: false,
+            firmware_candidate: None,
             levels: Levels::default(),
             pending: Pending::default(),
             settle_since: None,
@@ -327,6 +329,10 @@ impl OsdModel {
                 self.layout_label.clear();
             }
             self.admission = admission;
+            // Even output-only replacement may retain confirmed hardware
+            // state, but a previous output's firmware presentation is not
+            // a current event and must not reappear on the new output.
+            self.firmware_candidate = None;
             self.cut();
             self.clear_pending();
         }
@@ -361,6 +367,13 @@ impl OsdModel {
         self.source_active = true;
         let previous_keyboard_max = self.levels.keyboard.map(|level| level.maximum);
         self.levels = levels.validated();
+        // A trusted host may report one firmware event for this exact
+        // accepted observation at its current session/output. No event is
+        // inferred from a value difference or from an ordinary level report.
+        self.firmware_candidate = self
+            .admission
+            .filter(|_| self.levels.keyboard.is_some())
+            .map(|admission| (admission, stamp));
         // A changed reported keyboard device range cannot preserve an
         // optimistic target or slider geometry from its former range, even
         // if the trusted adapter has not yet rotated its device epoch.
@@ -405,6 +418,7 @@ impl OsdModel {
             return false;
         }
         self.source_active = false;
+        self.firmware_candidate = None;
         self.levels = Levels::default();
         self.clear_pending();
         self.cut();
@@ -607,6 +621,12 @@ impl OsdModel {
         if submitted {
             submit(&plan.effects)?;
         }
+        // An accepted newer local keyboard action retires the earlier
+        // observation's unconsumed firmware presentation. A rejected
+        // submission or other device's control has no such effect.
+        if plan.kind == Kind::KeyboardBrightness {
+            self.firmware_candidate = None;
+        }
         self.tick(now);
         if submitted {
             self.pending = plan.pending;
@@ -723,6 +743,9 @@ impl OsdModel {
             _ => return Ok(RequestOutcome::Unavailable),
         }
         submit(&effects)?;
+        if kind == Kind::KeyboardBrightness {
+            self.firmware_candidate = None;
+        }
         self.tick(now);
         self.pending = pending;
         self.settle_since = Some(now);
@@ -826,23 +849,33 @@ impl OsdModel {
             RequestOutcome::Presented { .. }
         )
     }
-    /// The trusted level owner reports firmware keyboard brightness changes
-    /// after updating the confirmed snapshot. Never makes a hardware request.
+    /// One exact firmware event from the trusted level owner, after a
+    /// fresh confirmed observation at the same session/output admission.
+    /// Old/repeated revision, output replacement, owner loss, invalid levels
+    /// and guessed firmware events cannot present. No hardware request.
     pub fn keyboard_brightness_changed_by_firmware(
         &mut self,
-        session_epoch: u64,
-        epoch: u64,
+        admission: Admission,
+        stamp: LevelStamp,
         now: u64,
     ) -> bool {
-        if self
-            .admission
-            .is_none_or(|a| a.session_epoch != session_epoch)
+        if self.admission != Some(admission)
             || self.next_generation.is_none()
             || !self.source_active
-            || epoch != self.highest_source_epoch
+            || self.firmware_candidate != Some((admission, stamp))
+            || stamp.epoch != self.highest_source_epoch
+            || stamp.revision != self.source_revision
             || self.levels.keyboard.is_none()
         {
             return false;
+        }
+        self.firmware_candidate = None;
+        // Firmware observation is authoritative for this device level;
+        // discard only its old optimistic target, not another device's
+        // pending transition or the confirmed backend observation.
+        self.pending.keyboard = None;
+        if self.pending.is_empty() {
+            self.settle_since = None;
         }
         self.tick(now);
         matches!(
