@@ -281,7 +281,9 @@ fn partial_space_preserves_existing_shift_lock_and_rejects_outside_target() {
         Some(rect(-1000, 50, 200, 100))
     );
     drag.set_space(true);
-    let outside = drag.update(Point { x: -1000, y: 150 }, false, false).unwrap();
+    let outside = drag
+        .update(Point { x: -1000, y: 150 }, false, false)
+        .unwrap();
     assert_eq!(outside, rect(-1200, 50, 200, 100));
     assert!(outside.intersect(bounds).is_none());
     let mut ui = CaptureUi::default();
@@ -312,7 +314,17 @@ fn partial_space_unrepresentable_translation_retires_the_drag() {
         .is_some()
     );
     drag.set_space(true);
-    assert_eq!(drag.update(Point { x: i32::MIN, y: 200 }, false, false), None);
+    assert_eq!(
+        drag.update(
+            Point {
+                x: i32::MIN,
+                y: 200
+            },
+            false,
+            false
+        ),
+        None
+    );
     assert!(!drag.space_held());
     drag.set_space(false);
     assert_eq!(drag.update(anchor, false, false), None);

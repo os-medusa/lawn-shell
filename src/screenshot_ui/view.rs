@@ -515,8 +515,8 @@ pub fn selection_preview(
             state.bounds = None;
             state.gesture = None;
             state.focus_out = None;
-            state.focus = (context.enabled && context.style == Style::Partial)
-                .then(|| cx.focus_handle());
+            state.focus =
+                (context.enabled && context.style == Style::Partial).then(|| cx.focus_handle());
         }
         state.focus.clone()
     };
@@ -618,7 +618,9 @@ pub fn selection_preview(
                     let lost_focus = focus.clone();
                     let subscription = w.on_focus_out(&focus, cx, move |_, w, _| {
                         if let Some(retained) = weak.upgrade()
-                            && retained.borrow_mut().retire_unfocused(context, &lost_focus, w)
+                            && retained
+                                .borrow_mut()
+                                .retire_unfocused(context, &lost_focus, w)
                         {
                             w.refresh();
                         }
@@ -639,8 +641,7 @@ pub fn selection_preview(
             let Some(mut g) = s.gesture.filter(|g| g.ctx == context) else {
                 return;
             };
-            if context.style == Style::Partial
-                && !s.focus.as_ref().is_some_and(|f| f.is_focused(w))
+            if context.style == Style::Partial && !s.focus.as_ref().is_some_and(|f| f.is_focused(w))
             {
                 let _ = s.take_gesture(context);
                 drop(s);
@@ -672,8 +673,7 @@ pub fn selection_preview(
             let Some(g) = s.take_gesture(context) else {
                 return;
             };
-            if context.style == Style::Partial
-                && !s.focus.as_ref().is_some_and(|f| f.is_focused(w))
+            if context.style == Style::Partial && !s.focus.as_ref().is_some_and(|f| f.is_focused(w))
             {
                 drop(s);
                 w.refresh();

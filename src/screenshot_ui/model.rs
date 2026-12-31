@@ -330,8 +330,8 @@ impl PartialDrag {
                     y: i32::try_from(i64::from(y) + dy).ok()?,
                 })
             };
-            let moved = translate(self.anchor.x, self.anchor.y)
-                .zip(translate(self.draft.x, self.draft.y));
+            let moved =
+                translate(self.anchor.x, self.anchor.y).zip(translate(self.draft.x, self.draft.y));
             if let Some((anchor, origin)) = moved
                 && i64::from(origin.x) + i64::from(self.draft.width) <= i64::from(i32::MAX)
                 && i64::from(origin.y) + i64::from(self.draft.height) <= i64::from(i32::MAX)

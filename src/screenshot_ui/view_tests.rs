@@ -433,11 +433,27 @@ fn active_partial_space_drag_translates_and_resumes_only_with_local_focus(cx: &m
     // A held/repeated key is not a new Space press.
     visual.simulate_event(key_down(true));
     host.update(visual, |h, _| {
-        assert!(!h.preview.borrow().gesture.unwrap().partial.unwrap().space_held());
+        assert!(
+            !h.preview
+                .borrow()
+                .gesture
+                .unwrap()
+                .partial
+                .unwrap()
+                .space_held()
+        );
     });
     visual.simulate_event(key_down(false));
     host.update(visual, |h, _| {
-        assert!(h.preview.borrow().gesture.unwrap().partial.unwrap().space_held());
+        assert!(
+            h.preview
+                .borrow()
+                .gesture
+                .unwrap()
+                .partial
+                .unwrap()
+                .space_held()
+        );
     });
     visual.simulate_mouse_move(
         position(530., 370.),
@@ -513,7 +529,15 @@ fn active_partial_space_drag_translates_and_resumes_only_with_local_focus(cx: &m
     visual.update(|w, cx| w.draw(cx).clear(cx));
     visual.simulate_event(key_down(false));
     host.update(visual, |h, _| {
-        assert!(h.preview.borrow().gesture.unwrap().partial.unwrap().space_held());
+        assert!(
+            h.preview
+                .borrow()
+                .gesture
+                .unwrap()
+                .partial
+                .unwrap()
+                .space_held()
+        );
     });
     visual.simulate_event(gpui::KeyUpEvent {
         keystroke: space.clone(),
