@@ -140,6 +140,65 @@ mod tests {
         assert!(!current.current());
     }
     #[test]
+    fn rejected_current_intent_preserves_live_write_but_accepted_navigation_retires_it() {
+        use super::super::{
+            interaction::{Intent, Page},
+            projection::{Detail, ModulesStyle, Tile},
+            tests::observed,
+        };
+        let mut book = ObservationBook::default();
+        let session = book.begin_session().unwrap();
+        let owner = book
+            .bind_owner(session, Domain::Appearance)
+            .unwrap()
+            .unwrap();
+        book.signal(owner, Update::Appearance(false)).unwrap();
+        let network = book.bind_owner(session, Domain::Network).unwrap().unwrap();
+        book.signal(network, Update::Network(observed().network.unwrap()))
+            .unwrap();
+        let mut c = ControlCenter::default();
+        c.sync_observations(&book, 0).unwrap();
+        c.open_main(ModulesStyle::Grouped).unwrap();
+        let previous = c.frame().unwrap().unwrap().pin;
+        let reviewed = c
+            .review_bool(&book, owner, previous, Tile::DarkMode, 1)
+            .unwrap()
+            .unwrap();
+        assert!(reviewed.consume(&c, &book, owner).is_some());
+        let lease = WriteLease::acquire(&mut c, &mut book, owner, WriteTarget::Appearance).unwrap();
+        let frame = c.frame().unwrap().unwrap();
+        assert_eq!(frame.page, Page::Main);
+        assert!(lease.current());
+        // Wrong page: Toggle requires a visible detail switch. The rejected
+        // intent leaves both the exact frame and its existing write intact.
+        assert!(
+            c.dispatch(frame.pin, Intent::Toggle(true), 2)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(c.frame().unwrap(), Some(frame.clone()));
+        assert!(lease.current());
+        // A stale pin is also inert, without changing the current lease.
+        assert!(c.dispatch(previous, Intent::Close, 3).unwrap().is_none());
+        assert!(lease.current());
+        // Synthetic local marker only; no transport or actual device call.
+        assert_eq!(lease.before_send(), Ok(()));
+        // Accepted navigation does not call close(), but must still retire
+        // the old presentation lease before publishing its new frame.
+        assert!(
+            c.dispatch(frame.pin, Intent::OpenDetail(Detail::Network), 4)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            c.frame().unwrap().unwrap().page,
+            Page::Detail(Detail::Network)
+        );
+        assert!(!lease.current());
+        assert_eq!(lease.revoked_error(), SubmitError::UnconfirmedRevoked);
+    }
+
+    #[test]
     fn privacy_other_field_or_unknown_read_cannot_refresh_possible_camera_write() {
         use super::super::{adapters::PrivacyDevice, observations::MarkerObservation};
         let mut book = ObservationBook::default();
