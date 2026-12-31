@@ -1,0 +1,268 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Compatibility fixtures based on lawn-compositor 3b2dad0c87e13a240acd3f4da1e8bd651538a321.
+use super::*;
+use lawn_toolkit::base::file::TemporaryDirectory;
+use std::os::unix::fs::{PermissionsExt, symlink};
+
+fn fixture() -> (TemporaryDirectory, StoragePaths) {
+    let directory = TemporaryDirectory::new().unwrap();
+    let paths = StoragePaths {
+        settings: directory.path().join("shell.conf"),
+        history: directory.path().join("notification-history.json"),
+        images: directory.path().join("notification-images"),
+    };
+    (directory, paths)
+}
+
+#[test]
+fn legacy_history_roundtrips_without_restoring_old_authority() {
+    let (_directory, paths) = fixture();
+    let input = r#"[{"service":":1.42","summary":"Hi","body":"Body","appName":"App","appIcon":"dialog-information","created":1760000000123,"desktopEntry":"org.example.App","image":"","id":42,"actions":["default","Open"]},{"service":"S","summary":"","body":"","appName":"","appIcon":"","created":1760000001000,"updated":1760000002000,"desktopEntry":"","image":"/tmp/x.png"}]"#;
+    fs::write(&paths.history, input).unwrap();
+    let (mut storage, rows) = Storage::open(paths.clone()).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].service, ":1.42"); // historical metadata only
+    assert_eq!(rows[0].created, Some(1760000000123));
+    assert_eq!(rows[0].updated, None);
+    assert_eq!(rows[0].id, 0);
+    assert!(rows[0].actions.is_empty());
+    assert_eq!(rows[0].timeout, -1);
+    assert_eq!(rows[1].updated, Some(1760000002000));
+    assert_eq!(rows[1].image, "/tmp/x.png");
+    storage.save_history(&rows).unwrap();
+    let written = Value::parse(&fs::read_to_string(&paths.history).unwrap()).unwrap();
+    assert_eq!(written.size(), 2);
+    assert_eq!(written[0].size(), 8);
+    assert!(!written[0].contains("id"));
+    assert!(!written[0].contains("actions"));
+    assert!(!written[0].contains("updated"));
+    assert_eq!(
+        fs::metadata(&paths.history).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(Storage::open(paths).unwrap().1, rows);
+}
+
+#[test]
+fn bounded_history_and_no_prune_on_open() {
+    let (_directory, paths) = fixture();
+    let rows: Vec<_> = (0..201)
+        .map(|i| Notification {
+            summary: i.to_string(),
+            ..Notification::default()
+        })
+        .collect();
+    fs::create_dir(&paths.images).unwrap();
+    let orphan = paths.images.join(format!("{}.png", Uuid::generate()));
+    fs::write(&orphan, b"unowned fixture").unwrap();
+    let (mut storage, empty) = Storage::open(paths.clone()).unwrap();
+    assert!(empty.is_empty());
+    assert!(!paths.history.exists());
+    assert!(!paths.settings.exists());
+    storage.save_history(&rows).unwrap();
+    assert_eq!(Storage::open(paths).unwrap().1.len(), 200);
+    assert!(orphan.exists());
+}
+
+#[test]
+fn malformed_history_is_preserved_and_prevents_open() {
+    let (_directory, paths) = fixture();
+    for bytes in [
+        b"not json".as_slice(),
+        b"{}",
+        b"[42]",
+        b"[{\"summary\": \"unclosed}]",
+    ] {
+        fs::write(&paths.history, bytes).unwrap();
+        assert!(Storage::open(paths.clone()).is_err());
+        assert_eq!(fs::read(&paths.history).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn existing_settings_roundtrip_and_preserve_unrelated_keys() {
+    let (_directory, paths) = fixture();
+    {
+        let mut settings = Settings::new(paths.settings.clone());
+        settings.set_bool("Notifications/DoNotDisturb", true);
+        let group = application_group("org.example/%🦀");
+        settings.set_value(&format!("{group}/Name"), "App");
+        settings.set_value(&format!("{group}/Icon"), "dialog-information");
+        settings.set_int(&format!("{group}/Mode"), 1);
+        settings.set_value("Preserve/Unrelated", "do not change");
+        settings.sync().unwrap();
+    }
+    let (mut storage, _) = Storage::open(paths.clone()).unwrap();
+    assert!(storage.settings().do_not_disturb);
+    assert_eq!(
+        storage.settings().application_mode("org.example/%🦀"),
+        ApplicationMode::CenterOnly
+    );
+    assert_eq!(
+        storage.settings().application_mode("unknown"),
+        ApplicationMode::Banners
+    );
+    assert!(
+        !storage
+            .set_application_mode("unknown", ApplicationMode::Off)
+            .unwrap()
+    );
+    assert!(
+        !storage
+            .note_application("hidden", "Hidden", "x", false)
+            .unwrap()
+    );
+    assert!(
+        storage
+            .note_application("known", "Known", "x", true)
+            .unwrap()
+    );
+    assert!(
+        storage
+            .set_application_mode("known", ApplicationMode::Off)
+            .unwrap()
+    );
+    assert!(storage.set_do_not_disturb(false).unwrap());
+    let (loaded, _) = Storage::open(paths.clone()).unwrap();
+    assert!(!loaded.settings().do_not_disturb);
+    assert_eq!(
+        loaded.settings().application_mode("org.example/%🦀"),
+        ApplicationMode::CenterOnly
+    );
+    assert_eq!(
+        loaded.settings().application_mode("known"),
+        ApplicationMode::Off
+    );
+    let settings = Settings::new(paths.settings);
+    assert_eq!(
+        settings.string_value("Preserve/Unrelated", ""),
+        "do not change"
+    );
+}
+
+#[test]
+fn path_symlink_cannot_replace_or_read_external_history() {
+    let (directory, paths) = fixture();
+    let external = directory.path().join("external");
+    fs::write(&external, "[]").unwrap();
+    symlink(&external, &paths.history).unwrap();
+    assert!(Storage::open(paths.clone()).is_err());
+    fs::remove_file(&paths.history).unwrap();
+    let (mut storage, _) = Storage::open(paths.clone()).unwrap();
+    symlink(&external, &paths.history).unwrap();
+    assert!(storage.save_history(&[Notification::default()]).is_err());
+    assert_eq!(fs::read_to_string(&external).unwrap(), "[]");
+}
+
+#[test]
+fn thumbnail_validation_and_geometry_matches_source() {
+    let (_directory, paths) = fixture();
+    assert!(ImageHint::from_data((1, 1, 3, true, 8, 4, vec![1, 2, 3])).is_none());
+    assert!(ImageHint::from_data((4097, 1, 12291, false, 8, 3, vec![])).is_none());
+    let pixels = vec![128; 300 * 200 * 4];
+    let hint = ImageHint::from_data((300, 200, 1200, true, 8, 4, pixels)).unwrap();
+    assert_eq!(hint.to_bitmap().pixel(0, 0), 0x80404040);
+    let (mut storage, _) = Storage::open(paths.clone()).unwrap();
+    let saved = storage.save_image(&hint).unwrap();
+    let metadata = fs::metadata(&paths.images).unwrap();
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+    assert_eq!(
+        fs::metadata(&saved).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let decoded = Bitmap::decode(&fs::read(saved).unwrap());
+    assert_eq!((decoded.width(), decoded.height()), (132, 132));
+}
+
+#[test]
+fn image_cleanup_never_deletes_external_symlinks_or_live_refs() {
+    let (directory, paths) = fixture();
+    let (mut storage, _) = Storage::open(paths.clone()).unwrap();
+    let hint = ImageHint::from_data((1, 1, 3, false, 8, 3, vec![30, 40, 50])).unwrap();
+    let live = storage.save_image(&hint).unwrap();
+    let obsolete = storage.save_image(&hint).unwrap();
+    let external = directory.path().join(format!("{}.png", Uuid::generate()));
+    fs::write(&external, "not a cache file").unwrap();
+    let link = paths.images.join(format!("{}.png", Uuid::generate()));
+    symlink(&external, &link).unwrap();
+    let nonuuid = paths.images.join("unowned.png");
+    fs::write(&nonuuid, "not ours").unwrap();
+    // A legacy live path may have a lexical alias; keep it too.
+    let aliased = paths
+        .images
+        .join("..")
+        .join("notification-images")
+        .join(live.file_name().unwrap());
+    let legacy_uuid = paths.images.join(format!("{}.png", Uuid::generate()));
+    fs::write(&legacy_uuid, "unproven cache ownership").unwrap();
+    let candidates = vec![
+        legacy_uuid.clone(),
+        live.clone(),
+        obsolete.clone(),
+        external.clone(),
+        link.clone(),
+        nonuuid.clone(),
+    ];
+    storage
+        .remove_unreferenced_images(&candidates, &[aliased])
+        .unwrap();
+    assert!(live.exists());
+    assert!(!obsolete.exists());
+    assert!(external.exists());
+    assert!(link.symlink_metadata().is_ok());
+    assert!(nonuuid.exists());
+    assert!(legacy_uuid.exists());
+}
+
+#[test]
+fn settings_write_failure_preserves_snapshot_and_external_target() {
+    let (directory, paths) = fixture();
+    let (mut storage, _) = Storage::open(paths.clone()).unwrap();
+    let external = directory.path().join("external-settings");
+    fs::write(&external, "untouched").unwrap();
+    symlink(&external, &paths.settings).unwrap();
+    assert!(storage.set_do_not_disturb(true).is_err());
+    assert!(!storage.settings().do_not_disturb);
+    assert_eq!(fs::read_to_string(&external).unwrap(), "untouched");
+}
+
+#[test]
+fn image_cache_symlink_cannot_write_or_cleanup_external_directory() {
+    let (directory, paths) = fixture();
+    let external = directory.path().join("other-cache");
+    fs::create_dir(&external).unwrap();
+    let outside = external.join(format!("{}.png", Uuid::generate()));
+    fs::write(&outside, "untouched").unwrap();
+    symlink(&external, &paths.images).unwrap();
+    let (mut storage, _) = Storage::open(paths.clone()).unwrap();
+    let hint = ImageHint::from_data((1, 1, 3, false, 8, 3, vec![5, 10, 20])).unwrap();
+    assert!(storage.save_image(&hint).is_err());
+    assert!(
+        storage
+            .remove_unreferenced_images(&[paths.images.join(outside.file_name().unwrap())], &[])
+            .is_err()
+    );
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "untouched");
+}
+
+#[test]
+fn committed_history_protects_generated_images_until_saved_without_reference() {
+    let (_directory, paths) = fixture();
+    let (mut storage, _) = Storage::open(paths).unwrap();
+    let hint = ImageHint::from_data((1, 1, 3, false, 8, 3, vec![5, 10, 20])).unwrap();
+    let saved = storage.save_image(&hint).unwrap();
+    let row = Notification {
+        image: saved.to_string_lossy().into_owned(),
+        ..Notification::default()
+    };
+    storage.save_history(&[row]).unwrap();
+    storage
+        .remove_unreferenced_images(std::slice::from_ref(&saved), &[])
+        .unwrap();
+    assert!(saved.exists());
+    storage.save_history(&[]).unwrap();
+    storage
+        .remove_unreferenced_images(std::slice::from_ref(&saved), &[])
+        .unwrap();
+    assert!(!saved.exists());
+}

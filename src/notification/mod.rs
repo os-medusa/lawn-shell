@@ -6,3 +6,5 @@ pub mod model;
 
 #[cfg(feature = "dbus")]
 pub mod dbus;
+
+pub mod storage;
