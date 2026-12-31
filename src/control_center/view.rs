@@ -42,6 +42,27 @@ fn title(s: &str, window: &Window, cx: &App) -> impl IntoElement {
     l.set_weight(600);
     l.element(window, cx)
 }
+/// The passive manager's read-only facts must be reachable by an actual
+/// accessibility tree as well as visible Toolkit text. No role actions.
+fn passive_network_label(
+    id: impl Into<gpui::ElementId>,
+    text: &str,
+    heading: bool,
+    window: &Window,
+    cx: &App,
+) -> gpui::AnyElement {
+    let text = clip(text, if heading { 256 } else { 512 });
+    let mut label = Label::new(text);
+    if heading {
+        label.set_weight(600);
+    }
+    label
+        .element(window, cx)
+        .id(id)
+        .role(gpui::Role::Label)
+        .aria_label(text.to_owned())
+        .into_any_element()
+}
 fn tile_label(t: Tile) -> &'static str {
     match t {
         Tile::Wireless => "Wi-Fi",
@@ -573,6 +594,23 @@ impl CenterView {
     fn detail(&self, frame: &Frame, panel: &PanelState, window: &Window, cx: &App) -> Div {
         let theme = Theme::current(cx);
         let pending = panel.detail == Detail::Bluetooth && frame.pending_bluetooth.is_some();
+        let passive_network = panel.detail == Detail::Network && !panel.settings_available;
+        let header_title = if passive_network {
+            passive_network_label("cc-passive-network-title", panel.title, true, window, cx)
+        } else {
+            title(panel.title, window, cx).into_any_element()
+        };
+        let header_status = if passive_network {
+            passive_network_label(
+                "cc-passive-network-status",
+                &panel.title_detail,
+                false,
+                window,
+                cx,
+            )
+        } else {
+            label(&panel.title_detail, window, cx).into_any_element()
+        };
         let mut header = div()
             .flex()
             .items_center()
@@ -602,8 +640,8 @@ impl CenterView {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .child(title(panel.title, window, cx))
-                    .child(label(&panel.title_detail, window, cx)),
+                    .child(header_title)
+                    .child(header_status),
             );
         if let Some((enabled, checked)) = panel.switch {
             let dispatch = self.dispatch.clone();
@@ -626,8 +664,18 @@ impl CenterView {
         if pending {
             root = root.child(label("Pending", window, cx));
         }
-        for text in &panel.labels {
-            root = root.child(label(text, window, cx));
+        for (index, text) in panel.labels.iter().enumerate() {
+            root = if passive_network {
+                root.child(passive_network_label(
+                    ("cc-passive-network-fact", index),
+                    text,
+                    false,
+                    window,
+                    cx,
+                ))
+            } else {
+                root.child(label(text, window, cx))
+            };
         }
         if let Some(s) = &self.volume {
             root = root.child(s.element(cx));
@@ -830,5 +878,151 @@ mod tests {
             .update(|w, cx| host.update(cx, |view, cx| view.replace(&controller, w, cx).unwrap()));
         visual.update(|w, cx| w.draw(cx).clear(cx));
         assert!(visual.debug_bounds("cc-placement-Card(DarkMode)").is_none());
+    }
+    #[gpui::test]
+    fn passive_network_overview_native_card_and_detail_never_enable_actions(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::control_center::state::{
+            ManagerConnectivity, ManagerState, NetworkOverview, PrimaryKind,
+        };
+        cx.update(lawn_toolkit::ui::init);
+        let mut controller = ControlCenter::default();
+        controller
+            .observe(
+                ServiceState {
+                    network_overview: Some(NetworkOverview {
+                        state: ManagerState::Global,
+                        last_connectivity: ManagerConnectivity::Limited,
+                        wireless_hardware_enabled: true,
+                        wireless_enabled: true,
+                        primary_kind: PrimaryKind::Ethernet,
+                    }),
+                    network_passive: true,
+                    ..Default::default()
+                },
+                0,
+            )
+            .unwrap();
+        controller.open_main(ModulesStyle::Grouped).unwrap();
+        let pin = controller.frame().unwrap().unwrap().pin;
+        let emitted = Rc::new(RefCell::new(Vec::new()));
+        let capture = emitted.clone();
+        let (host, visual) = cx.add_window_view(|w, cx| {
+            CenterView::new(
+                &controller,
+                Rc::new(move |pin, intent, _| capture.borrow_mut().push((pin, intent))),
+                w,
+                cx,
+            )
+            .unwrap()
+        });
+        visual.simulate_accessibility_activation();
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        let parse = |tree: &str| serde_json::from_str::<serde_json::Value>(tree).unwrap();
+        let named = |json: &serde_json::Value, name: &str| {
+            json["nodes"]
+                .as_object()
+                .unwrap()
+                .values()
+                .any(|n| n["aria"]["label"] == name)
+        };
+        let read_only_named = |json: &serde_json::Value, name: &str| {
+            json["nodes"].as_object().unwrap().values().any(|n| {
+                let aria = &n["aria"];
+                aria["label"] == name
+                    && aria["role"] == "Label"
+                    && aria["on_action"].as_array().is_none_or(Vec::is_empty)
+            })
+        };
+        let main = parse(&visual.update(|w, _| w.debug_a11y_tree_json().unwrap()));
+        assert!(named(&main, "Network: Global (reported)"));
+        assert!(!named(&main, "Wi-Fi: Global (reported)"));
+        assert!(visual.debug_bounds("cc-placement-Card(Ethernet)").is_none());
+        let card = visual.debug_bounds("cc-placement-Card(Wireless)").unwrap();
+        let center = point(
+            card.left() + card.size.width / 3.,
+            card.top() + card.size.height / 2.,
+        );
+        visual.simulate_click(center, Modifiers::default());
+        assert!(
+            emitted.borrow().is_empty(),
+            "passive network card must not toggle"
+        );
+        // The separate stock detail chevron is still accessible, read-only.
+        visual.simulate_click(
+            point(card.right() - px(12.), card.top() + card.size.height / 2.),
+            Modifiers::default(),
+        );
+        assert_eq!(
+            &*emitted.borrow(),
+            &[(pin, Intent::OpenDetail(Detail::Network))]
+        );
+        let result = controller
+            .dispatch(pin, Intent::OpenDetail(Detail::Network), 1)
+            .unwrap()
+            .unwrap();
+        assert!(
+            result.requests.is_empty(),
+            "passive open starts no network scan"
+        );
+        visual
+            .update(|w, cx| host.update(cx, |view, cx| view.replace(&controller, w, cx).unwrap()));
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        let detail = parse(&visual.update(|w, _| w.debug_a11y_tree_json().unwrap()));
+        assert!(
+            read_only_named(&detail, "Network"),
+            "actual detail tree {detail}"
+        );
+        assert!(read_only_named(&detail, "Last connectivity check: Limited"));
+        assert!(read_only_named(&detail, "Primary connection: Ethernet"));
+        assert!(!named(&detail, "Wi-Fi Settings"));
+        assert!(
+            !detail["nodes"]
+                .as_object()
+                .unwrap()
+                .values()
+                .any(|n| n["aria"]["role"] == "Switch")
+        );
+        controller
+            .observe(
+                ServiceState {
+                    network_passive: true,
+                    ..Default::default()
+                },
+                2,
+            )
+            .unwrap();
+        visual
+            .update(|w, cx| host.update(cx, |view, cx| view.replace(&controller, w, cx).unwrap()));
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        let unavailable = parse(&visual.update(|w, _| w.debug_a11y_tree_json().unwrap()));
+        assert!(read_only_named(&unavailable, "Network"));
+        assert!(read_only_named(&unavailable, "Unavailable"));
+        assert!(read_only_named(&unavailable, "Read-only manager overview"));
+        assert!(!named(&unavailable, "Last connectivity check: Limited"));
+        assert!(!named(&unavailable, "Wi-Fi Settings"));
+        assert!(
+            !unavailable["nodes"]
+                .as_object()
+                .unwrap()
+                .values()
+                .any(|n| n["aria"]["role"] == "Switch")
+        );
+        controller.open_main(ModulesStyle::Grouped).unwrap();
+        visual
+            .update(|w, cx| host.update(cx, |view, cx| view.replace(&controller, w, cx).unwrap()));
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        let main = parse(&visual.update(|w, _| w.debug_a11y_tree_json().unwrap()));
+        assert!(named(&main, "Network: Unavailable"));
+        let card = visual.debug_bounds("cc-placement-Card(Wireless)").unwrap();
+        visual.simulate_click(
+            point(
+                card.left() + card.size.width / 3.,
+                card.top() + card.size.height / 2.,
+            ),
+            Modifiers::default(),
+        );
+        assert_eq!(emitted.borrow().len(), 1);
     }
 }
