@@ -430,7 +430,7 @@ fn history_atomic_replacement_preserves_controlled_0755_parent_and_no_temporary_
 }
 
 #[test]
-fn review46_history_external_replacement_after_load_not_overwritten() {
+fn history_external_replacement_after_load_not_overwritten() {
     let (directory, paths) = fixture();
     fs::write(&paths.history, r#"[{"summary":"Before"}]"#).unwrap();
     let (mut storage, rows) = Storage::open(paths.clone()).unwrap();
@@ -448,7 +448,7 @@ fn review46_history_external_replacement_after_load_not_overwritten() {
 }
 
 #[test]
-fn review46_history_absent_then_external_create_not_overwritten() {
+fn history_absent_then_external_create_not_overwritten() {
     let (_directory, paths) = fixture();
     let (mut storage, rows) = Storage::open(paths.clone()).unwrap();
     assert!(rows.is_empty());
@@ -459,7 +459,7 @@ fn review46_history_absent_then_external_create_not_overwritten() {
 }
 
 #[test]
-fn review46_history_deleted_after_load_not_recreated() {
+fn history_deleted_after_load_not_recreated() {
     let (_directory, paths) = fixture();
     fs::write(&paths.history, br#"[{"summary":"Deleted externally"}]"#).unwrap();
     let (mut storage, rows) = Storage::open(paths.clone()).unwrap();
@@ -469,7 +469,7 @@ fn review46_history_deleted_after_load_not_recreated() {
 }
 
 #[test]
-fn review46_history_in_place_external_edit_after_commit_keeps_external_bytes_and_cache() {
+fn history_in_place_external_edit_after_commit_keeps_external_bytes_and_cache() {
     use std::{
         os::unix::fs::MetadataExt,
         time::{Duration, SystemTime},
@@ -508,7 +508,7 @@ fn review46_history_in_place_external_edit_after_commit_keeps_external_bytes_and
 }
 
 #[test]
-fn review46_history_external_new_reference_blocks_nonhistory_cleanup() {
+fn history_external_new_reference_blocks_nonhistory_cleanup() {
     let (_directory, paths) = fixture();
     let (mut storage, _) = Storage::open(paths.clone()).unwrap();
     let hint = ImageHint::from_data((1, 1, 3, false, 8, 3, vec![5, 10, 20])).unwrap();
@@ -526,4 +526,91 @@ fn review46_history_external_new_reference_blocks_nonhistory_cleanup() {
     assert!(storage.cleanup_generated_images(&[]).is_err());
     assert!(saved.exists());
     assert_eq!(fs::read_to_string(&paths.history).unwrap(), external);
+}
+
+#[test]
+fn settings_external_removed_app_not_recreated_by_stale_mode_edit() {
+    let (_directory, paths) = fixture();
+    let group = application_group("org.example.App");
+    let mut settings = Settings::new(paths.settings.clone());
+    settings.set_value(&format!("{group}/Name"), "Old app");
+    settings.set_int(&format!("{group}/Mode"), 1);
+    settings.set_value("Preserve/Unrelated", "unchanged");
+    settings.sync().unwrap();
+    let (mut storage, _) = Storage::open(paths.clone()).unwrap();
+    assert_eq!(
+        storage.settings().application_mode("org.example.App"),
+        ApplicationMode::CenterOnly
+    );
+    let mut external = Settings::new(paths.settings.clone());
+    external.remove(&group);
+    external.sync().unwrap();
+    let bytes = fs::read(&paths.settings).unwrap();
+    assert!(
+        storage
+            .set_application_mode("org.example.App", ApplicationMode::Off)
+            .is_err()
+    );
+    assert_eq!(fs::read(&paths.settings).unwrap(), bytes);
+    assert!(
+        !Storage::open(paths)
+            .unwrap()
+            .0
+            .settings()
+            .applications
+            .contains_key("org.example.App")
+    );
+}
+
+#[test]
+fn settings_existing_current_group_edit_preserves_external_unrelated_values() {
+    let (_directory, paths) = fixture();
+    let key = "org.example/%🦀";
+    let group = application_group(key);
+    let mut settings = Settings::new(paths.settings.clone());
+    settings.set_value(&format!("{group}/Name"), "Before");
+    settings.set_value(&format!("{group}/Icon"), "before-icon");
+    settings.set_int(&format!("{group}/Mode"), 1);
+    settings.set_value("Preserve/Unrelated", "seed");
+    settings.sync().unwrap();
+    let (mut storage, _) = Storage::open(paths.clone()).unwrap();
+    let mut external = Settings::new(paths.settings.clone());
+    external.set_value(&format!("{group}/Name"), "Updated externally");
+    external.set_value("Preserve/Unrelated", "changed externally");
+    external.set_value("Preserve/New", "new after open");
+    external.sync().unwrap();
+    assert!(
+        storage
+            .set_application_mode(key, ApplicationMode::Off)
+            .unwrap()
+    );
+    let (reopened, _) = Storage::open(paths.clone()).unwrap();
+    let app = &reopened.settings().applications[key];
+    assert_eq!(app.mode, ApplicationMode::Off);
+    assert_eq!(app.name, "Updated externally");
+    assert_eq!(app.icon, "before-icon");
+    assert_eq!(reopened.settings().applications.len(), 1);
+    let readback = Settings::new(paths.settings);
+    assert_eq!(
+        readback.string_value("Preserve/Unrelated", ""),
+        "changed externally"
+    );
+    assert_eq!(readback.string_value("Preserve/New", ""), "new after open");
+}
+
+#[test]
+fn settings_removed_file_not_recreated_by_stale_mode_edit() {
+    let (_directory, paths) = fixture();
+    let group = application_group("known");
+    let mut settings = Settings::new(paths.settings.clone());
+    settings.set_int(&format!("{group}/Mode"), 1);
+    settings.sync().unwrap();
+    let (mut storage, _) = Storage::open(paths.clone()).unwrap();
+    fs::remove_file(&paths.settings).unwrap();
+    assert!(
+        storage
+            .set_application_mode("known", ApplicationMode::Off)
+            .is_err()
+    );
+    assert!(!paths.settings.exists());
 }

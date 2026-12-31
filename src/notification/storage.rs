@@ -230,13 +230,13 @@ impl Storage {
         (icon, image)
     }
 
-    fn update_settings(&self, f: impl FnOnce(&mut Settings)) -> io::Result<()> {
+    fn update_settings(&self, f: impl FnOnce(&mut Settings) -> io::Result<()>) -> io::Result<()> {
         // Reload on each update, retaining other parseable shell.conf keys.
         if regular_file(&self.paths.settings)? {
             fs::read(&self.paths.settings)?;
         }
         let mut settings = Settings::new(&self.paths.settings);
-        f(&mut settings);
+        f(&mut settings)?;
         settings.sync()
     }
 
@@ -244,7 +244,10 @@ impl Storage {
         if self.settings.do_not_disturb == enabled {
             return Ok(false);
         }
-        self.update_settings(|s| s.set_bool(DND, enabled))?;
+        self.update_settings(|s| {
+            s.set_bool(DND, enabled);
+            Ok(())
+        })?;
         self.settings.do_not_disturb = enabled;
         Ok(true)
     }
@@ -256,8 +259,23 @@ impl Storage {
         if key.is_empty() || old.mode == mode {
             return Ok(false);
         }
-        let group = application_group(key);
-        self.update_settings(|s| s.set_int(&format!("{group}/Mode"), mode as i32))?;
+        let encoded = url::percent_encoded(key.as_bytes(), "");
+        let group = format!("{GROUP}/{encoded}");
+        self.update_settings(|s| {
+            // The loaded application map is a snapshot, not authority to
+            // recreate a group removed from shell.conf since startup. Check
+            // the exact canonical group in the fresh Toolkit parse before
+            // making any change. Toolkit::sync reloads again internally;
+            // this is not an atomic guard against a racing external writer.
+            if !s.child_groups(GROUP).iter().any(|child| child == &encoded) {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "notification application settings group no longer exists",
+                ));
+            }
+            s.set_int(&format!("{group}/Mode"), mode as i32);
+            Ok(())
+        })?;
         self.settings.applications.get_mut(key).unwrap().mode = mode;
         Ok(true)
     }
@@ -286,6 +304,7 @@ impl Storage {
         self.update_settings(|s| {
             s.set_value(&format!("{group}/Name"), name);
             s.set_value(&format!("{group}/Icon"), icon);
+            Ok(())
         })?;
         let entry = self
             .settings
