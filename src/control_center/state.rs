@@ -65,6 +65,44 @@ pub struct Network {
     pub wireless_icon: String,
     pub wired: bool,
 }
+/// The manager-only read projection deliberately cannot represent rows,
+/// device presence, a carrier, addresses, AP names, a hotspot or actions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ManagerState {
+    Unknown,
+    Disabled,
+    Disconnected,
+    Disconnecting,
+    Connecting,
+    Local,
+    Site,
+    Global,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ManagerConnectivity {
+    Unknown,
+    None,
+    Portal,
+    Limited,
+    Full,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrimaryKind {
+    Unreported,
+    Wifi,
+    Ethernet,
+    Other,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NetworkOverview {
+    pub state: ManagerState,
+    pub last_connectivity: ManagerConnectivity,
+    /// RF-kill switch, not evidence of a present Wi-Fi adapter.
+    pub wireless_hardware_enabled: bool,
+    pub wireless_enabled: bool,
+    /// Daemon's broad primary connection type; never a name/ID/address.
+    pub primary_kind: PrimaryKind,
+}
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NetworkState {
     pub devices: NetworkDevices,
@@ -168,6 +206,11 @@ pub struct PowerState {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ServiceState {
     pub network: Option<NetworkState>,
+    pub network_overview: Option<NetworkOverview>,
+    /// Route provenance only, not an observation. Once the shared owner
+    /// uses the passive manager path, missing values remain read-only
+    /// until a validated independently trusted full network state arrives.
+    pub network_passive: bool,
     pub bluetooth: Option<BluetoothState>,
     pub dark_mode: Option<bool>,
     pub do_not_disturb: Option<bool>,
@@ -245,10 +288,18 @@ impl Budget {
     }
 }
 impl ServiceState {
+    pub fn network_is_passive(&self) -> bool {
+        self.network_passive || self.network_overview.is_some()
+    }
     /// Bound before exposing any row to presentation or action selection. Never
     /// truncate an identity; duplicate targets are rejected as ambiguous.
     pub fn validate(&self) -> Result<(), ObservationError> {
         let mut b = Budget(0);
+        if self.network.is_some() && self.network_is_passive() {
+            // One domain, one trusted owner projection. Never combine
+            // partial manager facts with earlier actionable network rows.
+            return Err(ObservationError::DuplicateIdentity);
+        }
         if let Some(s) = &self.network {
             for text in [
                 &s.devices.ipv4,

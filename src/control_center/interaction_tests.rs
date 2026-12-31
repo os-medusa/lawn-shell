@@ -405,3 +405,316 @@ fn passive_bluetooth_remains_visible_without_power_or_device_action_and_clears_p
         .is_none()
     );
 }
+
+#[test]
+fn passive_manager_overview_retires_full_rows_scan_and_settings_actions() {
+    use super::observations::{Domain, ObservationBook, Update};
+    let mut book = ObservationBook::default();
+    let session = book.begin_session().unwrap();
+    let owner = book.bind_owner(session, Domain::Network).unwrap().unwrap();
+    let full = observed().network.unwrap();
+    book.signal(owner, Update::Network(full.clone())).unwrap();
+    let mut c = ControlCenter::default();
+    c.sync_observations(&book, 0).unwrap();
+    c.open_main(ModulesStyle::Grouped).unwrap();
+    let opened = action(&mut c, Intent::OpenDetail(Detail::Network), 1).unwrap();
+    assert!(opened.contains(&ServiceRequest::Framework(FrameworkRequest::RequestScan)));
+    let old = current(&c).pin;
+    let overview = NetworkOverview {
+        state: ManagerState::Global,
+        last_connectivity: ManagerConnectivity::Limited,
+        wireless_hardware_enabled: true,
+        wireless_enabled: true,
+        primary_kind: PrimaryKind::Ethernet,
+    };
+    let ticket = book.begin_read(owner).unwrap().unwrap();
+    assert!(
+        book.finish_read(ticket, Update::NetworkOverview(overview))
+            .unwrap()
+    );
+    assert!(book.snapshot().unwrap().network.is_none());
+    assert_eq!(book.snapshot().unwrap().network_overview, Some(overview));
+    assert!(c.sync_observations(&book, 2).unwrap().requests.is_empty());
+    assert!(c.tick(50_000).unwrap().requests.is_empty());
+    assert!(
+        c.dispatch(old, Intent::Row(RowAction::StopHotspot), 50_001)
+            .unwrap()
+            .is_none()
+    );
+    let detail = current(&c).detail.unwrap();
+    assert_eq!(detail.title, "Network");
+    assert!(detail.known && detail.switch.is_none() && detail.rows.is_empty());
+    assert!(!detail.settings_available);
+    assert!(
+        detail
+            .labels
+            .iter()
+            .any(|l| l == "Last connectivity check: Limited")
+    );
+    assert!(
+        detail
+            .labels
+            .iter()
+            .any(|l| l == "Primary connection: Ethernet")
+    );
+    assert!(action(&mut c, Intent::Toggle(false), 50_002).is_none());
+    assert!(action(&mut c, Intent::Row(RowAction::Network("1".into())), 50_003).is_none());
+    assert!(action(&mut c, Intent::Row(RowAction::StopHotspot), 50_004).is_none());
+    assert!(action(&mut c, Intent::Settings, 50_005).is_none());
+    c.open_main(ModulesStyle::Grouped).unwrap();
+    let frame = current(&c);
+    let card = frame.view.card(Tile::Wireless).unwrap();
+    assert!(card.manager_overview && !card.enabled && card.checked.is_none());
+    assert!(frame.view.card(Tile::Ethernet).is_none()); // type is not device status
+    assert!(action(&mut c, Intent::Tile(Tile::Wireless), 50_006).is_none());
+    assert!(
+        action(&mut c, Intent::OpenDetail(Detail::Network), 50_007)
+            .unwrap()
+            .is_empty()
+    );
+    // Raw snapshots can't combine partial info with old actionable rows.
+    let conflicting = ServiceState {
+        network: Some(full.clone()),
+        network_overview: Some(overview),
+        ..Default::default()
+    };
+    assert_eq!(
+        conflicting.validate(),
+        Err(ObservationError::DuplicateIdentity)
+    );
+    book.signal(owner, Update::Network(full)).unwrap();
+    assert!(book.snapshot().unwrap().network_overview.is_none());
+    assert!(book.snapshot().unwrap().network.is_some());
+    c.sync_observations(&book, 50_008).unwrap();
+    assert!(current(&c).detail.unwrap().settings_available);
+}
+
+#[test]
+fn passive_network_unknown_owner_and_session_loss_do_not_restore_settings() {
+    use super::observations::{Domain, ObservationBook, Update};
+    let full = observed().network.unwrap();
+    let mut book = ObservationBook::default();
+    let session = book.begin_session().unwrap();
+    let owner = book.bind_owner(session, Domain::Network).unwrap().unwrap();
+    book.signal(owner, Update::Network(full.clone())).unwrap();
+    let mut c = ControlCenter::default();
+    c.sync_observations(&book, 0).unwrap();
+    c.open_main(ModulesStyle::Grouped).unwrap();
+    action(&mut c, Intent::OpenDetail(Detail::Network), 1).unwrap();
+    let old = current(&c).pin;
+    // Legacy never-passive Unknown still allows its pre-existing settings
+    // navigation, but selecting the passive route retires that affordance.
+    book.signal(owner, Update::Unavailable(Domain::Network))
+        .unwrap();
+    c.sync_observations(&book, 2).unwrap();
+    assert!(current(&c).detail.unwrap().settings_available);
+    book.signal(owner, Update::NetworkOverviewUnavailable)
+        .unwrap();
+    assert!(book.snapshot().unwrap().network_is_passive());
+    c.sync_observations(&book, 3).unwrap();
+    let assert_passive_unknown = |c: &ControlCenter| {
+        let frame = current(c);
+        let detail = frame.detail.expect("network detail");
+        assert_eq!(detail.title, "Network");
+        assert!(!detail.known && !detail.settings_available);
+        assert_eq!(detail.title_detail, "Unavailable");
+        assert!(detail.switch.is_none() && detail.rows.is_empty());
+        assert_eq!(detail.labels, ["Read-only manager overview"]);
+    };
+    assert_passive_unknown(&c);
+    assert!(c.dispatch(old, Intent::Settings, 4).unwrap().is_none());
+    assert!(action(&mut c, Intent::Settings, 5).is_none());
+    assert!(action(&mut c, Intent::Toggle(false), 6).is_none());
+    assert!(action(&mut c, Intent::Row(RowAction::StopHotspot), 7).is_none());
+    assert!(c.tick(50_000).unwrap().requests.is_empty());
+    c.open_main(ModulesStyle::Grouped).unwrap();
+    let frame = current(&c);
+    let card = frame.view.card(Tile::Wireless).unwrap();
+    assert!(card.manager_overview && !card.enabled && card.checked.is_none());
+    assert_eq!(card.status, "Unavailable");
+    assert!(
+        action(&mut c, Intent::OpenDetail(Detail::Network), 50_001)
+            .unwrap()
+            .is_empty()
+    );
+
+    let passive = NetworkOverview {
+        state: ManagerState::Global,
+        last_connectivity: ManagerConnectivity::Full,
+        wireless_hardware_enabled: true,
+        wireless_enabled: true,
+        primary_kind: PrimaryKind::Wifi,
+    };
+    book.signal(owner, Update::NetworkOverview(passive))
+        .unwrap();
+    c.sync_observations(&book, 50_002).unwrap();
+    assert!(current(&c).detail.unwrap().known);
+    let old_passive = current(&c).pin;
+    let mut malformed = full.clone();
+    malformed.networks[0].name = "x".repeat(MAX_TEXT_BYTES + 1);
+    assert_eq!(
+        book.signal(owner, Update::Network(malformed)),
+        Err(super::observations::BookError::Invalid(
+            ObservationError::TextLimit
+        ))
+    );
+    assert!(book.snapshot().unwrap().network_is_passive());
+    assert!(book.snapshot().unwrap().network_overview.is_none());
+    c.sync_observations(&book, 50_003).unwrap();
+    assert_passive_unknown(&c);
+    assert!(
+        c.dispatch(old_passive, Intent::Settings, 50_004)
+            .unwrap()
+            .is_none()
+    );
+    assert!(action(&mut c, Intent::Settings, 50_005).is_none());
+
+    assert!(book.lose_owner(owner));
+    c.sync_observations(&book, 50_006).unwrap();
+    assert_passive_unknown(&c);
+    let next = book.bind_owner(session, Domain::Network).unwrap().unwrap();
+    assert!(!book.signal(owner, Update::Network(full.clone())).unwrap());
+    assert!(book.snapshot().unwrap().network_passive);
+    c.sync_observations(&book, 50_007).unwrap();
+    assert!(action(&mut c, Intent::Settings, 50_008).is_none());
+
+    assert!(book.revoke_session(session));
+    c.sync_observations(&book, 50_009).unwrap();
+    assert!(c.frame().unwrap().is_none());
+    let replacement = book.begin_session().unwrap();
+    assert_ne!(replacement, session);
+    assert!(book.snapshot().unwrap().network_passive);
+    assert!(book.snapshot().unwrap().network_overview.is_none());
+    c.sync_observations(&book, 50_010).unwrap();
+    c.open_standalone(Detail::Network, 50_011).unwrap();
+    assert_passive_unknown(&c);
+    assert!(action(&mut c, Intent::Settings, 50_012).is_none());
+
+    // Even a newly constructed book with no prior observations must not
+    // make this existing passive UI route actionable. Its true snapshot stays
+    // untouched so another domain's typed review still compares exactly.
+    let mut recreated = ObservationBook::default();
+    let s = recreated.begin_session().unwrap();
+    let n = recreated.bind_owner(s, Domain::Network).unwrap().unwrap();
+    let appearance = recreated
+        .bind_owner(s, Domain::Appearance)
+        .unwrap()
+        .unwrap();
+    recreated
+        .signal(appearance, Update::Appearance(false))
+        .unwrap();
+    assert!(!recreated.snapshot().unwrap().network_passive);
+    c.sync_observations(&recreated, 50_013).unwrap();
+    c.open_standalone(Detail::Network, 50_014).unwrap();
+    assert_passive_unknown(&c);
+    assert!(action(&mut c, Intent::Settings, 50_015).is_none());
+    c.open_main(ModulesStyle::Grouped).unwrap();
+    #[cfg(feature = "dbus")]
+    {
+        let pin = current(&c).pin;
+        let token = c
+            .review_bool(&recreated, appearance, pin, Tile::DarkMode, 50_016)
+            .unwrap()
+            .unwrap();
+        assert!(token.consume(&c, &recreated, appearance).is_some());
+    }
+    #[cfg(not(feature = "dbus"))]
+    assert!(action(&mut c, Intent::Tile(Tile::DarkMode), 50_016).is_some());
+    let stale_owner_frame = current(&c).pin;
+    // Even a valid *unscoped* full snapshot is not an independent verified
+    // Network owner observation and must not restore controls.
+    c.observe(
+        ServiceState {
+            network: Some(full.clone()),
+            ..Default::default()
+        },
+        50_017,
+    )
+    .unwrap();
+    c.open_standalone(Detail::Network, 50_018).unwrap();
+    assert_passive_unknown(&c);
+    assert!(action(&mut c, Intent::Settings, 50_019).is_none());
+    c.sync_observations(&recreated, 50_020).unwrap();
+    c.open_standalone(Detail::Network, 50_021).unwrap();
+    let passive_unknown_pin = current(&c).pin;
+    assert!(!book.signal(next, Update::Network(full.clone())).unwrap());
+    recreated.signal(n, Update::Network(full)).unwrap();
+    assert!(!recreated.snapshot().unwrap().network_passive);
+    c.sync_observations(&recreated, 50_022).unwrap();
+    let detail = current(&c).detail.unwrap();
+    assert!(
+        detail.known
+            && detail.settings_available
+            && detail.switch.is_some()
+            && !detail.rows.is_empty()
+    );
+    assert!(
+        c.dispatch(stale_owner_frame, Intent::Settings, 50_023)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        c.dispatch(passive_unknown_pin, Intent::Settings, 50_024)
+            .unwrap()
+            .is_none()
+    );
+    assert!(matches!(
+        action(&mut c, Intent::Settings, 50_025).unwrap().as_slice(),
+        [ServiceRequest::Settings(_)]
+    ));
+}
+
+#[test]
+fn initial_absent_passive_owner_selection_is_inert_and_exact() {
+    use super::observations::{Domain, ObservationBook, Update};
+    let mut book = ObservationBook::default();
+    let old_session = book.begin_session().unwrap();
+    let current_session = book.begin_session().unwrap();
+    assert!(!book.select_network_overview_route(old_session, None));
+    assert!(!book.snapshot().unwrap().network_is_passive());
+    assert!(book.select_network_overview_route(current_session, None));
+    assert!(book.select_network_overview_route(current_session, None));
+    assert!(book.owner_pin(Domain::Network).is_none());
+    assert!(book.snapshot().unwrap().network_is_passive());
+    assert!(book.snapshot().unwrap().network_overview.is_none());
+    let mut c = ControlCenter::default();
+    c.sync_observations(&book, 0).unwrap();
+    c.open_main(ModulesStyle::Grouped).unwrap();
+    let frame = current(&c);
+    let tile = frame.view.card(Tile::Wireless).unwrap();
+    assert!(tile.manager_overview && !tile.enabled);
+    assert_eq!(tile.status, "Unavailable");
+    assert!(
+        action(&mut c, Intent::OpenDetail(Detail::Network), 1)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!current(&c).detail.unwrap().settings_available);
+    assert!(action(&mut c, Intent::Settings, 2).is_none());
+
+    let old = book
+        .bind_owner(current_session, Domain::Network)
+        .unwrap()
+        .unwrap();
+    let ticket = book.begin_read(old).unwrap().unwrap();
+    assert!(!book.select_network_overview_route(current_session, None)); // owner no longer absent
+    assert!(book.ticket_current(ticket));
+    assert!(book.select_network_overview_route(current_session, Some(old)));
+    assert!(book.owner_pin(Domain::Network).is_none());
+    assert!(
+        !book
+            .finish_read(ticket, Update::Network(observed().network.unwrap()))
+            .unwrap()
+    );
+    let replacement = book
+        .bind_owner(current_session, Domain::Network)
+        .unwrap()
+        .unwrap();
+    assert!(!book.select_network_overview_route(current_session, Some(old)));
+    assert_eq!(book.owner_pin(Domain::Network), Some(replacement));
+    book.signal(replacement, Update::Network(observed().network.unwrap()))
+        .unwrap();
+    assert!(!book.snapshot().unwrap().network_is_passive());
+    c.sync_observations(&book, 3).unwrap();
+    assert!(current(&c).detail.unwrap().settings_available);
+}

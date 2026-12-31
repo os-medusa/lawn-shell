@@ -45,3 +45,6 @@ mod write_lease;
 
 #[cfg(feature = "dbus")]
 pub mod bluetooth_wire;
+
+#[cfg(feature = "dbus")]
+pub mod network_wire;

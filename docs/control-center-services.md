@@ -58,6 +58,54 @@ live framework owner on its shared runtime, explicit agent lifecycle if
 needed, and exact action receipts/current device incarnation. Do not run the
 passive adapter and a separate interactive manager as duplicate active owners.
 
+## NetworkManager: passive manager overview
+
+The existing Framework adapter at the same pinned commit exposes the manager
+service/path and unique owner (`clients/networkmanager/mod.rs:10–18,37–52,204–210`),
+wireless switch properties (252–253) and owner-scoped invalidation
+(`clients/networkmanager/monitor.rs:123,167–197`).
+The official [manager D-Bus contract](https://networkmanager.dev/docs/api/latest/gdbus-org.freedesktop.NetworkManager.html),
+[enum values](https://networkmanager.dev/docs/api/latest/nm-dbus-types.html) and
+[D-Bus Properties interface](https://dbus.freedesktop.org/doc/dbus-specification.html#standard-interfaces-properties)
+specify the targeted properties and signals.
+
+- Only five leaf `org.freedesktop.DBus.Properties.Get(interface, property)` calls
+  at `/org/freedesktop/NetworkManager` on its verified unique owner:
+  WirelessEnabled (b), WirelessHardwareEnabled (b), State (u), Connectivity (u),
+  PrimaryConnectionType (s). No GetAll/GetManagedObjects, GetSettings,
+  GetPermissions, saved profiles, secrets, device/connection paths, SSID,
+  addresses or active probes. Raw primary type is discarded after broad
+  Wi-Fi/Ethernet/other/unreported mapping.
+- The wireless hardware flag describes RF-kill state, not proof of an
+  adapter. Connectivity is the daemon's last reported check, not a new or
+  guaranteed Internet test. Unknown sentinels render unavailable; malformed
+  or unsupported enum values and denied/missing replies fail the snapshot
+  closed. No connection, carrier, device list, AP or hotspot state is inferred.
+- Each received reply is limited to 512 bytes before variant decoding; raw
+  type maximum 256 bytes. Only authenticated manager-root StateChanged and
+  relevant PropertiesChanged cause a fresh read; PrimaryConnection changes
+  invalidate the type without reading its object identity. Signal replies
+  are limited to 16 KiB / 128 changed and 128 invalidated properties.
+  The five sequential reads are not an atomic daemon snapshot: the shared
+  host installs matches before the read, orders invalidations and retires
+  the exact read ticket/cancellation before publishing a current result.
+- Manager overview and the prior full actionable NetworkState are mutually
+  exclusive in the same owner domain. A read-only Network card uses the
+  existing slot and generic network-category icon; the detail shows
+  manager facts without a switch, rows, settings/scan/activation actions.
+  The trusted host calls `select_network_overview_route` with its exact
+  current session and prior owner (or owner absence) even when NetworkManager
+  is unavailable. This retires old network ownership and marks the passive
+  route without IO. Before the first exact passive transport request, prior
+  full rows and scan state are retired. Passive route provenance (no observed values) remains
+  read-only unavailable through malformed/denied replies, owner loss and
+  session reset. A recreated observation book cannot restore actions on an
+  existing passive controller. Only a validated full NetworkState from the current trusted ObservationBook
+  restores the legacy controls; unscoped raw snapshots cannot restore them.
+  Unknown never-passive routes retain their
+  existing behavior. No periodic host polling or connectivity-check method
+  is introduced.
+
 ## Remaining framework integration (not compositor requirements)
 
 - **NetworkManager:** Framework `clients/networkmanager/mod.rs` has a

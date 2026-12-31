@@ -266,7 +266,11 @@ impl CenterView {
         let dispatch = self.dispatch.clone();
         let pin = frame.pin;
         let tile = card.tile;
-        let label_text = tile_label(tile);
+        let label_text = if card.manager_overview {
+            "Network"
+        } else {
+            tile_label(tile)
+        };
         let circle = self.style == ModulesStyle::Separate && detail.is_none();
         let status = if pending { "Pending" } else { &card.status };
         let mut click = controls::Button::new(format!("cc-card-{tile:?}"))
@@ -304,17 +308,25 @@ impl CenterView {
                     } else {
                         gpui::Hsla::from(gpui::Rgba::from(theme.alternate_background))
                     })
-                    .child(tile_icon(
-                        tile,
-                        checked,
-                        if circle { 24. } else { 16. },
-                        if checked {
-                            theme.highlighted_text
-                        } else {
-                            theme.text
-                        },
-                        cx,
-                    )),
+                    .child(if card.manager_overview {
+                        // Standard Network preferences category icon, not
+                        // an inferred Wi-Fi strength or live traffic icon.
+                        let mut icon = Icon::new("preferences-system-network", 16.);
+                        icon.set_color(Some(theme.text.into()));
+                        icon.element(cx)
+                    } else {
+                        tile_icon(
+                            tile,
+                            checked,
+                            if circle { 24. } else { 16. },
+                            if checked {
+                                theme.highlighted_text
+                            } else {
+                                theme.text
+                            },
+                            cx,
+                        )
+                    }),
             )
             .children((!circle).then(|| {
                 div()
@@ -684,17 +696,20 @@ impl CenterView {
             }
             root = root.child(rows);
         }
-        root.child(
-            self.control(
-                frame,
-                "cc-panel-settings",
-                (panel.settings_text, false),
-                Intent::Settings,
-                window,
-                cx,
-            )
-            .w_full(),
-        )
+        if panel.settings_available {
+            root = root.child(
+                self.control(
+                    frame,
+                    "cc-panel-settings",
+                    (panel.settings_text, false),
+                    Intent::Settings,
+                    window,
+                    cx,
+                )
+                .w_full(),
+            );
+        }
+        root
     }
 }
 impl Render for CenterView {

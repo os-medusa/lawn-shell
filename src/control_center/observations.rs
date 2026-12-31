@@ -110,6 +110,8 @@ impl MarkerObservation {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Update {
     Network(NetworkState),
+    NetworkOverview(NetworkOverview),
+    NetworkOverviewUnavailable,
     Bluetooth(BluetoothState),
     Appearance(bool),
     NotificationSettings(bool),
@@ -132,7 +134,9 @@ pub enum Update {
 impl Update {
     pub fn domain(&self) -> Domain {
         match self {
-            Self::Network(_) => Domain::Network,
+            Self::Network(_) | Self::NetworkOverview(_) | Self::NetworkOverviewUnavailable => {
+                Domain::Network
+            }
             Self::Bluetooth(_) => Domain::Bluetooth,
             Self::Appearance(_) => Domain::Appearance,
             Self::NotificationSettings(_) => Domain::NotificationSettings,
@@ -148,7 +152,17 @@ impl Update {
     }
     fn apply(self, state: &mut ServiceState) {
         match self {
-            Self::Network(v) => state.network = Some(v),
+            Self::Network(v) => {
+                state.network_overview = None;
+                state.network_passive = false;
+                state.network = Some(v);
+            }
+            Self::NetworkOverview(v) => {
+                state.network = None;
+                state.network_passive = true;
+                state.network_overview = Some(v);
+            }
+            Self::NetworkOverviewUnavailable => passive_unknown(state),
             Self::Bluetooth(v) => state.bluetooth = Some(v),
             Self::Appearance(v) => state.dark_mode = Some(v),
             Self::NotificationSettings(v) => state.do_not_disturb = Some(v),
@@ -170,9 +184,19 @@ impl Update {
         }
     }
 }
+fn passive_unknown(state: &mut ServiceState) {
+    state.network = None;
+    state.network_overview = None;
+    state.network_passive = true;
+}
 fn clear(domain: Domain, state: &mut ServiceState) {
     match domain {
-        Domain::Network => state.network = None,
+        Domain::Network => {
+            // Retire values, not the read-only route provenance.
+            state.network_passive = state.network_is_passive();
+            state.network = None;
+            state.network_overview = None;
+        }
         Domain::Bluetooth => state.bluetooth = None,
         Domain::Appearance => state.dark_mode = None,
         Domain::NotificationSettings => state.do_not_disturb = None,
@@ -389,7 +413,11 @@ impl ObservationBook {
             slot.retire_io();
         }
         self.slots = std::array::from_fn(|_| Slot::default());
-        self.state = ServiceState::default();
+        let network_passive = self.state.network_is_passive();
+        self.state = ServiceState {
+            network_passive,
+            ..Default::default()
+        };
     }
     /// Lock/session loss revokes every private display/action observation in
     /// one local transition. A delayed old-session callback cannot revoke
@@ -434,6 +462,28 @@ impl ObservationBook {
     #[cfg(feature = "dbus")]
     pub(crate) fn revision_current(&self, stamp: OwnerRevision) -> bool {
         self.owner_revision(stamp.owner) == Some(stamp)
+    }
+    /// Trusted host selects the passive NetworkManager route before owner
+    /// lookup (including an absent daemon). This restrictive transition
+    /// requires the current session and exact prior owner, or proven absence;
+    /// it retires prior values/read/action ownership without making an IO
+    /// request or minting a replacement owner. A stale owner/session cannot
+    /// retire a replacement. Use again with no owner is idempotent.
+    pub fn select_network_overview_route(
+        &mut self,
+        session: SessionPin,
+        expected_owner: Option<OwnerPin>,
+    ) -> bool {
+        if self.session != Some(session) || self.owner_pin(Domain::Network) != expected_owner {
+            return false;
+        }
+        if let Some(owner) = expected_owner
+            && !self.lose_owner(owner)
+        {
+            return false;
+        }
+        passive_unknown(&mut self.state);
+        true
     }
     /// Called only after the shared host has verified the corresponding
     /// actual service/client owner. Clears stale observations before the
@@ -512,6 +562,18 @@ impl ObservationBook {
         let (cancel, revoked) = async_channel::bounded(1);
         slot.read_cancel = Some(cancel);
         Some(ReadLease { ticket, revoked })
+    }
+    /// A passive NetworkManager adapter deliberately retires any older full
+    /// list before its first request. Exact ticket/one-shot transport start
+    /// is required; a stale preparation cannot change route provenance.
+    #[cfg(feature = "dbus")]
+    pub(super) fn start_passive_network_read(&mut self, ticket: ReadTicket) -> Option<ReadLease> {
+        if ticket.owner.domain != Domain::Network {
+            return None;
+        }
+        let lease = self.start_transport_read(ticket)?;
+        passive_unknown(&mut self.state);
+        Some(lease)
     }
     /// Shared current observation excludes CC while either writer still
     /// owns a local grant or possibly sent an affected unobserved value.

@@ -29,6 +29,8 @@ pub struct Card {
     pub checked: Option<bool>,
     pub enabled: bool,
     pub status: String,
+    /// Existing network slot rendered as a generic passive overview.
+    pub manager_overview: bool,
 }
 fn on_off(value: Option<bool>) -> String {
     match value {
@@ -45,6 +47,36 @@ fn card(tile: Tile, visible: bool, checked: Option<bool>, enabled: bool, status:
         checked,
         enabled: visible && enabled,
         status,
+        manager_overview: false,
+    }
+}
+fn manager_state_label(state: ManagerState) -> &'static str {
+    match state {
+        ManagerState::Unknown => "Unavailable",
+        ManagerState::Disabled => "Networking disabled",
+        ManagerState::Disconnected => "Disconnected",
+        ManagerState::Disconnecting => "Disconnecting",
+        ManagerState::Connecting => "Connecting",
+        ManagerState::Local => "Local connectivity",
+        ManagerState::Site => "Site connectivity",
+        ManagerState::Global => "Global (reported)",
+    }
+}
+fn connectivity_label(state: ManagerConnectivity) -> &'static str {
+    match state {
+        ManagerConnectivity::Unknown => "Unavailable",
+        ManagerConnectivity::None => "None",
+        ManagerConnectivity::Portal => "Captive portal reported",
+        ManagerConnectivity::Limited => "Limited",
+        ManagerConnectivity::Full => "Full reported",
+    }
+}
+fn primary_kind_label(kind: PrimaryKind) -> &'static str {
+    match kind {
+        PrimaryKind::Unreported => "Unavailable",
+        PrimaryKind::Wifi => "Wi-Fi",
+        PrimaryKind::Ethernet => "Ethernet",
+        PrimaryKind::Other => "Other",
     }
 }
 pub fn ethernet_status(state: Ethernet) -> &'static str {
@@ -264,7 +296,21 @@ impl ViewState {
             .as_ref()
             .filter(|b| b.available)
             .map(|b| b.enabled);
-        let cards = vec![
+        let network_card = if s.network_is_passive() {
+            // Existing slot, no check-state, no Wi-Fi adapter inference.
+            // Missing passive values stay explicitly unavailable/read-only.
+            let mut c = card(
+                Tile::Wireless,
+                true,
+                None,
+                false,
+                s.network_overview
+                    .map_or("Unavailable", |o| manager_state_label(o.state))
+                    .into(),
+            );
+            c.manager_overview = true;
+            c
+        } else {
             card(
                 Tile::Wireless,
                 wireless_visible,
@@ -273,7 +319,10 @@ impl ViewState {
                     .as_ref()
                     .is_some_and(|n| n.network.wireless_hw_enabled),
                 wireless_status,
-            ),
+            )
+        };
+        let cards = vec![
+            network_card,
             card(
                 Tile::Ethernet,
                 ethernet_visible,
@@ -441,6 +490,7 @@ pub struct PanelState {
     pub title: &'static str,
     pub settings_text: &'static str,
     pub settings_page: &'static str,
+    pub settings_available: bool,
     pub title_detail: String,
     pub switch: Option<(bool, bool)>,
     pub body_visible: bool,
@@ -460,6 +510,7 @@ impl PanelState {
             title,
             settings_text,
             settings_page,
+            settings_available: true,
             title_detail: String::new(),
             switch: None,
             body_visible: false,
@@ -471,7 +522,10 @@ impl PanelState {
         };
         match detail {
             Detail::Ethernet => {
-                if let Some(n) = &s.network {
+                if s.network_is_passive() {
+                    view.settings_available = false;
+                    view.labels.push("Adapter details unavailable".into());
+                } else if let Some(n) = &s.network {
                     view.known = true;
                     view.title_detail = ethernet_status(n.devices.ethernet).into();
                     view.labels = [n.devices.ipv4.clone(), n.devices.ipv6.clone()]
@@ -482,7 +536,46 @@ impl PanelState {
                 }
             }
             Detail::Network => {
-                if let Some(n) = &s.network {
+                if s.network_is_passive() {
+                    view.title = "Network";
+                    view.settings_available = false;
+                    if let Some(overview) = s.network_overview {
+                        view.known = true;
+                        view.title_detail = manager_state_label(overview.state).into();
+                        view.labels = vec![
+                            format!(
+                                "Last connectivity check: {}",
+                                connectivity_label(overview.last_connectivity)
+                            ),
+                            format!(
+                                "Primary connection: {}",
+                                primary_kind_label(overview.primary_kind)
+                            ),
+                            format!(
+                                "Wireless: {}",
+                                if overview.wireless_enabled {
+                                    "Enabled"
+                                } else {
+                                    "Disabled"
+                                }
+                            ),
+                            format!(
+                                "Wireless RF-kill: {}",
+                                if overview.wireless_hardware_enabled {
+                                    "Unblocked"
+                                } else {
+                                    "Blocked"
+                                }
+                            ),
+                            "Read-only manager overview".into(),
+                        ];
+                    } else {
+                        view.title_detail = "Unavailable".into();
+                        view.labels = vec!["Read-only manager overview".into()];
+                    }
+                    // No rows, controls, adapter presence, AP, or hotspot
+                    // state is inferred. Labels are rendered independently.
+                } else if let Some(n) = &s.network {
                     view.known = true;
                     view.switch = Some((n.network.wireless_hw_enabled, n.network.wireless_enabled));
                     if n.network.hotspot_active {

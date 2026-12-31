@@ -144,6 +144,9 @@ impl ReviewedMedia {
 pub struct ControlCenter {
     instance: Option<u64>,
     observed: ServiceState,
+    // An unavailable/recreated observer must not silently restore network
+    // actions after this controller has used the passive route.
+    network_passive_seen: bool,
     book_session: Option<super::observations::SessionPin>,
     network_owner: Option<super::observations::OwnerPin>,
     bluetooth_owner: Option<super::observations::OwnerPin>,
@@ -172,6 +175,7 @@ impl Default for ControlCenter {
         Self {
             instance,
             observed: ServiceState::default(),
+            network_passive_seen: false,
             book_session: None,
             network_owner: None,
             bluetooth_owner: None,
@@ -286,6 +290,7 @@ impl ControlCenter {
                 // still shown, observe_state starts a NEW scan interval.
                 self.scan_due = None;
                 self.observed.network = None;
+                self.observed.network_overview = None;
             }
             if self.bluetooth_owner != bluetooth {
                 self.bluetooth_pending = None;
@@ -314,9 +319,23 @@ impl ControlCenter {
     /// Raw local snapshots remain usable by detached model fixtures, but
     /// replacing a bound observer with an unscoped snapshot retires its
     /// previous page, pending controls and lifecycle.
-    pub fn observe(&mut self, state: ServiceState, now: u64) -> Result<Dispatch, ObservationError> {
+    pub fn observe(
+        &mut self,
+        mut state: ServiceState,
+        now: u64,
+    ) -> Result<Dispatch, ObservationError> {
         if self.book_session.is_some() {
             self.invalidate()?;
+        }
+        if self.network_passive_seen && state.network.is_some() {
+            // An unscoped local snapshot is not the independently trusted
+            // full owner observation required to restore network controls.
+            if let Err(error) = state.validate() {
+                self.invalidate()?;
+                return Err(error);
+            }
+            state.network = None;
+            state.network_passive = true;
         }
         self.observe_state(state, now)
     }
@@ -331,6 +350,12 @@ impl ControlCenter {
         }
         self.bump()?;
         let was_scanning = self.scan_eligible();
+        if state.network_is_passive() {
+            self.network_passive_seen = true;
+        } else if state.network.is_some() {
+            // Only a validated full source state may restore this route.
+            self.network_passive_seen = false;
+        }
         self.observed = state;
         if let Some((target, deadline)) = self.bluetooth_pending
             && (now >= deadline
@@ -409,6 +434,20 @@ impl ControlCenter {
         let Some(page) = self.page else {
             return Ok(None);
         };
+        // Route provenance may outlive a recreated observation book. It
+        // affects this unavailable projection only, not observed values or
+        // exact snapshot equality used by other typed wire review gates.
+        let projection_state = if self.network_passive_seen
+            && self.observed.network.is_none()
+            && !self.observed.network_is_passive()
+        {
+            std::borrow::Cow::Owned(ServiceState {
+                network_passive: true,
+                ..self.observed.clone()
+            })
+        } else {
+            std::borrow::Cow::Borrowed(&self.observed)
+        };
         Ok(Some(Frame {
             pin: FramePin {
                 instance: self.instance.ok_or(ObservationError::RevisionExhausted)?,
@@ -416,10 +455,10 @@ impl ControlCenter {
                 page,
             },
             page,
-            view: ViewState::from_state(&self.observed, self.style)?,
+            view: ViewState::from_state(&projection_state, self.style)?,
             detail: page
                 .detail()
-                .map(|d| PanelState::from_state(d, &self.observed))
+                .map(|d| PanelState::from_state(d, &projection_state))
                 .transpose()?,
             pending_bluetooth: self.bluetooth_pending.map(|(target, _)| target),
         }))
@@ -564,10 +603,12 @@ impl ControlCenter {
                     ],
                 })
             }
-            Intent::Settings => pin.page.detail().map(|d| {
-                self.close();
-                Dispatch::one(R::Settings(SettingsRequest::page(d)))
-            }),
+            Intent::Settings if frame.detail.as_ref().is_some_and(|d| d.settings_available) => {
+                pin.page.detail().map(|d| {
+                    self.close();
+                    Dispatch::one(R::Settings(SettingsRequest::page(d)))
+                })
+            }
             _ => None,
         };
         // Rejected actions cannot mutate any state and need not invalidate
