@@ -174,4 +174,54 @@ jobs:
           grep -Fx 'test dock::view::native_tests::actual_pending_unavailable_and_filtered_task_rows_never_emit_launch ... ok' "$scratch/test.log"
           grep -Fx 'test screenshot_ui::view::tests::source_safe_result_status_never_displays_saved_locator_or_name ... ok' "$scratch/test.log"
           cargo +1.100.1 clippy --locked --offline --features ui-tests,dbus-tests --lib --tests -- -D warnings
+          # Build the default-feature executable, never the ui-tests/dbus-tests
+          # graph. The scratch target started empty for this checkout; require
+          # an actual new binary and local compilation even when dependencies
+          # can be reused from the tests.
+          binary="$CARGO_TARGET_DIR/debug/lawn-shell"
+          test ! -e "$binary"
+          cargo +1.100.1 build --locked --offline --bin lawn-shell 2>&1 | tee "$scratch/cli-build.log"
+          grep -F 'Compiling lawn-shell v0.1.0' "$scratch/cli-build.log"
+          test -x "$binary"
+
+          # The executable is still intentionally dormant. Smoke only its
+          # synchronous CLI contract, not a running shell or service.
+          export XDG_RUNTIME_DIR="$scratch/cli-runtime"
+          mkdir -m 700 "$XDG_RUNTIME_DIR"
+          unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET XDG_ACTIVATION_TOKEN XAUTHORITY DBUS_STARTER_ADDRESS DBUS_STARTER_BUS_TYPE
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/no-session-bus"
+          export DBUS_SYSTEM_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/no-system-bus"
+          printf '%s\n' \
+            'Lawn Shell' '' \
+            'Usage: lawn-shell [--help | --version]' '' \
+            'Internal modules: notifications, OSD, Control Center, launcher, clipboard history, screenshot UI, Dock, Panel.' \
+            'Live runtime is disabled until verified session, native presentation and external service ownership contracts are available.' > "$scratch/help-expected"
+          printf '%s\n' 'lawn-shell 0.1.0' > "$scratch/version-expected"
+          printf '%s\n' 'Lawn Shell live runtime is not enabled; no service name was acquired.' > "$scratch/empty-expected"
+          printf '%s\n' 'Unknown options; see --help.' > "$scratch/unknown-expected"
+          for flag in --help -h; do
+            timeout -k 2s 10s "$binary" "$flag" > "$scratch/cli-out" 2> "$scratch/cli-err"
+            cmp "$scratch/help-expected" "$scratch/cli-out"
+            test ! -s "$scratch/cli-err"
+          done
+          timeout -k 2s 10s "$binary" --version > "$scratch/cli-out" 2> "$scratch/cli-err"
+          cmp "$scratch/version-expected" "$scratch/cli-out"
+          test ! -s "$scratch/cli-err"
+          check_refusal() {
+            local expected="$1" status
+            shift
+            if timeout -k 2s 10s "$binary" "$@" > "$scratch/cli-out" 2> "$scratch/cli-err"; then
+              status=0
+            else
+              status=$?
+            fi
+            test "$status" -eq 1
+            test ! -s "$scratch/cli-out"
+            cmp "$expected" "$scratch/cli-err"
+          }
+          check_refusal "$scratch/empty-expected"
+          check_refusal "$scratch/unknown-expected" --unknown
+          check_refusal "$scratch/unknown-expected" --help --version
+          test -z "$(find "$XDG_RUNTIME_DIR" -mindepth 1 -print -quit)"
+          echo 'Default-feature executable CLI contract: PASS (dormant, no live session)'
           git diff --exit-code -- Cargo.toml Cargo.lock
