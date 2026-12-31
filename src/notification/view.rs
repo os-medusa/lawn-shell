@@ -655,7 +655,8 @@ fn group_more_button(
         .self_start()
         .min_w_0()
         .max_w_full()
-        .w(px((hint.width + 8.) as f32))
+        // Leave room for the stock Label ellipsis/layout rounding within the Button.
+        .w(px((hint.width + 24.) as f32))
         .h(px((hint.height + 4.).max(20.) as f32))
         .flex()
         .items_center()
