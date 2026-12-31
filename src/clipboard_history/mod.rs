@@ -4,3 +4,4 @@
 //! clipboard, D-Bus, Wayland connection or synthetic input is owned here.
 pub mod content;
 pub mod picker;
+pub mod store;
