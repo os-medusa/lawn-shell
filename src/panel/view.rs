@@ -91,6 +91,28 @@ fn control(
 /// Stock semantic tokens (no custom desktop or global palette). Atomic
 /// projection is hidden after lock/invalid observation, never guessed.
 pub fn strip(p: &Projection, dispatch: Dispatch, window: &Window, cx: &App) -> Div {
+    strip_inner(p, dispatch, None, window, cx)
+}
+/// New tray art binds the current configured visual frame; a stale/missing
+/// binding deliberately shows no active tray label fallback.
+pub fn strip_with_tray(
+    p: &Projection,
+    pin: super::tray_view::FramePin,
+    visuals: &super::tray_view::TrayVisuals,
+    dispatch: Dispatch,
+    window: &mut Window,
+    cx: &App,
+) -> Div {
+    let tray = visuals.controls(p, pin, dispatch.clone(), window, cx);
+    strip_inner(p, dispatch, Some(tray), window, cx)
+}
+fn strip_inner(
+    p: &Projection,
+    dispatch: Dispatch,
+    tray_controls: Option<Vec<AnyElement>>,
+    window: &Window,
+    cx: &App,
+) -> Div {
     let theme = Theme::current(cx);
     let mut left = div()
         .h_full()
@@ -133,12 +155,16 @@ pub fn strip(p: &Projection, dispatch: Dispatch, window: &Window, cx: &App) -> D
         }
     }
     let mut right = div().h_full().flex().items_center().flex_shrink_0();
-    for (n, tray) in s.tray.iter().enumerate() {
-        right = right.child(render(
-            format!("panel-tray-{n}"),
-            tray.name.clone(),
-            Some(Operation::Tray(tray.key)),
-        ));
+    if let Some(controls) = tray_controls {
+        right = right.children(controls);
+    } else {
+        for (n, tray) in s.tray.iter().enumerate() {
+            right = right.child(render(
+                format!("panel-tray-{n}"),
+                tray.name.clone(),
+                Some(Operation::Tray(tray.key)),
+            ));
+        }
     }
     for status in &s.statuses {
         right = right.child(render(

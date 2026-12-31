@@ -209,3 +209,10 @@ Launcher local wheel proposal follows lawn-launcher
 normalization and `src/motion.rs::wheel` source 120-unit accumulation/settle.
 Exact current view/scope pin, one pending target until newer observed frame,
 no native input receipt, launch, actual capture or process.
+
+Panel tray visual binding follows lawn-panel `0df756f44a76d6649207ac0d00cee4740ded09c2`
+`src/panel.rs::tray_image` and `src/bar.rs`, using the existing shared Toolkit
+ImageView and strict application theme-icon cache. Original MIT notice retained
+in `LICENSES/Medusa-MIT.txt`. Absolute paths are never accepted. Source tint
+awaits actual host appearance; raw pixmap colors preserved. No live SNI watcher,
+service registration, native input authority, or claim of GPU cache retirement.

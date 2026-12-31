@@ -107,3 +107,23 @@ fn lookup_admission_bounded_by_exact_theme_size_scale_and_generation() {
     assert!(!seen.admit(icon, 1, "overflow", 48, 1.));
     assert!(seen.admit(icon, 1, "Cutefish", 48, 2.));
 }
+
+#[test]
+fn shared_name_admission_checks_tray_name_before_same_lookup_budget() {
+    let mut seen = LookupAdmission::default();
+    for bad in [
+        "/tmp/status.svg",
+        "../secret",
+        "status.PNG",
+        "http:icon",
+        "bad name",
+    ] {
+        assert!(!seen.admit_name(bad, "Cutefish", 16, 1.));
+    }
+    assert!(seen.seen.is_empty());
+    let icons = DisplayIcons::from_records(1, &[record("a", "status-icon", None)]);
+    let icon = icons.launcher(1, "a", "status-icon").unwrap();
+    assert!(seen.admit(icon, 1, "Cutefish", 16, 1.));
+    assert!(seen.admit_name("status-icon", "Cutefish", 16, 1.));
+    assert_eq!(seen.seen.len(), 1);
+}

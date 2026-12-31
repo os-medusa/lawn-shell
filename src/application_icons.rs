@@ -121,8 +121,13 @@ impl LookupAdmission {
         size: u32,
         scale: f64,
     ) -> bool {
-        if current == 0
-            || icon.generation != current
+        if current == 0 || icon.generation != current {
+            return false;
+        }
+        self.admit_name(icon.theme_name(), theme, size, scale)
+    }
+    fn admit_name(&mut self, name: &str, theme: &str, size: u32, scale: f64) -> bool {
+        if !theme_name(name)
             || !theme_name(theme)
             || !(1..=MAX_SIZE).contains(&size)
             || !scale.is_finite()
@@ -130,12 +135,7 @@ impl LookupAdmission {
         {
             return false;
         }
-        let key = (
-            theme.to_owned(),
-            icon.theme_name.clone(),
-            size,
-            scale.ceil() as u8,
-        );
+        let key = (theme.to_owned(), name.to_owned(), size, scale.ceil() as u8);
         if self.seen.contains(&key) {
             return true;
         }
@@ -149,6 +149,7 @@ impl LookupAdmission {
 #[cfg(feature = "gui")]
 mod native {
     use super::{IconRef, LookupAdmission};
+    use crate::panel::tray_view::TrayThemeRef;
     use gpui::{AnyElement, App, Window};
     use lawn_toolkit::ui::{
         icon::{Icon, ThemeIcon, theme_icon_path},
@@ -163,9 +164,21 @@ mod native {
             cx.set_global(SharedAdmission::default());
         }
     }
-    /// No real theme lookup if shared App has not installed admission or the
-    /// exact reference is stale/unknown. Fixture views use embedded glyphs;
-    /// the actual supported Toolkit theme lookup is retained for host use.
+    fn lookup_theme(name: &str, size: u32, window: &mut Window, cx: &App) -> Option<AnyElement> {
+        let admission = cx.try_global::<SharedAdmission>()?;
+        let theme = Theme::current(cx);
+        let scale = f64::from(window.scale_factor());
+        if admission
+            .0
+            .borrow_mut()
+            .admit_name(name, &theme.icon_theme, size, scale)
+            && theme_icon_path(&theme.icon_theme, name, size as i32, scale).is_some()
+        {
+            return Some(ThemeIcon::new(name, f64::from(size)).element(window, cx));
+        }
+        None
+    }
+    /// No real theme lookup without the current verified catalog reference.
     pub fn element(
         icon: Option<&IconRef>,
         generation: u64,
@@ -175,24 +188,26 @@ mod native {
         cx: &App,
     ) -> AnyElement {
         let size = size.clamp(1, 192);
-        if let Some(icon) = icon
-            && let Some(admission) = cx.try_global::<SharedAdmission>()
+        if let Some(icon) = icon.filter(|icon| generation != 0 && icon.generation == generation)
+            && let Some(element) = lookup_theme(icon.theme_name(), size, window, cx)
         {
-            let theme = Theme::current(cx);
-            let scale = f64::from(window.scale_factor());
-            if admission
-                .0
-                .borrow_mut()
-                .admit(icon, generation, &theme.icon_theme, size, scale)
-                && theme_icon_path(&theme.icon_theme, icon.theme_name(), size as i32, scale)
-                    .is_some()
-            {
-                return ThemeIcon::new(icon.theme_name(), f64::from(size)).element(window, cx);
-            }
+            return element;
         }
         Icon::new(fallback, f64::from(size)).element(cx)
     }
+    /// Exact frame-bound SNI name uses the same strict syntax and App-wide
+    /// bounded lookup set as Launcher/Dock. No path, URI or raw public entry.
+    pub(crate) fn tray_element(
+        reference: TrayThemeRef<'_>,
+        size: u32,
+        window: &mut Window,
+        cx: &App,
+    ) -> Option<AnyElement> {
+        lookup_theme(reference.name(), size, window, cx)
+    }
 }
+#[cfg(feature = "gui")]
+pub(crate) use native::tray_element;
 #[cfg(feature = "gui")]
 pub use native::{element, init};
 #[cfg(test)]
