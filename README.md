@@ -112,3 +112,37 @@ Until there is supported evidence for this contract, the live UI must remain
 hidden. A synthetic fixture may exercise layout and controls but cannot prove
 session security or real compositor compatibility. No change to the
 compositor is included in this repository.
+
+## Migration order after notifications
+
+Implementation of the next modules starts only after notification integration
+has been verified on the supported session and Toolkit contracts.
+
+- **OSD:** extract the state, timeout and icon/level presentation from
+  `src/shell/osd/` and retain `org.cutefish.Osd` compatibility. The
+  existing owners remain responsible for actual volume, brightness and
+  input changes. The module uses the shared UI runtime and session fence.
+- **Control Center:** port state projections and native panel views from
+  `src/shell/controlcenter/` against existing system service APIs. Validate
+  each real service's authorization and confirmed state; do not duplicate
+  privileged network, audio, power or display services.
+- **Clipboard history (plan only):** preserve the source's
+  `ClipboardStore`/history projection and picker semantics, its 200-entry
+  default and 16 MiB payload cap, including the password-manager hint
+  exclusion. Move history storage and UI only; selection access and paste
+  delivery remain mediated by an authorized session/Wayland contract. A
+  selection-change generation, active unlocked session and exact reviewed
+  picker entry must remain current at delivery. No background cross-session
+  clipboard reads, file dereferencing from URI lists, or synthetic input
+  outside the compositor's existing policy.
+- **Screenshot UI (plan only):** transfer selection and toolbar state,
+  destination choice and result notifications from `src/shell/screenshot/`.
+  Keep capture and output mapping in the compositor and retain the current
+  authorization and session-epoch checks. The pinned native runtime only
+  supports full-screen capture; partial-screen/recording UI remains
+  unavailable until supported capture contracts exist. Do not add a second
+  DRM/capture renderer or advertise unsupported modes.
+- **Launcher, Dock, Panel:** later independent internal module migrations;
+  preserve the compositor's external surface/task contracts and keep the
+  existing repositories unchanged until their respective migrations are
+  explicitly authorized and verified.
