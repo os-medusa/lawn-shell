@@ -116,7 +116,7 @@ state. No new privileged API, authentication scheme or wire names are assumed.
 | Evidence | Required outcome |
 | --- | --- |
 | Pure model / fake clock | Sender isolation, actions, DND/Off, urgency, replacement, expiry, grouped history and stale generations. |
-| Isolated D-Bus | Both-name arbitration/rollback and restart, sender ownership, disconnect; private Channel fixtures pass, real private daemon fixture needs Unix-socket support. |
+| Isolated D-Bus | Both-name arbitration/rollback and restart, sender ownership, disconnect; private Channel fixtures pass. The fixture-owned `dbus-daemon` migration test passed [1/1 on hosted Linux](https://github.com/os-medusa/lawn-shell/actions/runs/52976778998/job/164025873896) at `303b6f2` (synthetic data only). Local sandbox still blocked; deployed legacy-writer handoff and native presentation remain unverified. |
 | Synthetic storage | Legacy fields, durable rename and parent sync before cleanup, lease across epochs, bounded images, stale revisions and no legacy prune. |
 | GPUI fixtures / offscreen rendering | Actual measured stack, themed widgets and controls, inert markup/peeks, thumbnails and exact local asset lifecycle; not live presentation. |
 | Authorized desktop acceptance on a supported installed session | Legacy writer absence or handoff, authenticated lock/output transitions, valid configure/present/input/teardown receipts, real hotplug and closure, no focus theft, shell restart preserving compositor and applications. |

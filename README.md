@@ -66,21 +66,22 @@ projection, storage exclusivity and presentation fencing. Native GPUI test
 fixtures additionally cover stacked banner geometry, grouped center expansion,
 markup, timestamps, thumbnail layout and the single shared Toolkit host.
 The test-only D-Bus features do not enter the default build. The opt-in
-migration ownership
-fixture requires `dbus-daemon` and Unix-socket support. It spawns its own isolated
-daemon with a unique fixture socket, never the desktop session bus:
+migration ownership fixture requires `dbus-daemon` and Unix-socket support.
+It spawns its own isolated daemon with a unique fixture socket, never the
+desktop session bus:
 
 ```sh
 cargo test --locked --no-default-features --features dbus-tests --lib \
   notification::service::tests::isolated_private_daemon_migration_acceptance -- --ignored --exact
 ```
 
-This fixture cannot run in the restricted cloud sandbox and does not establish
-compatibility with a running legacy compositor. Real session ownership and
-native surfaces are not yet verified. Do not
-start a second owner of `org.freedesktop.Notifications` in a real desktop
-session. Native UI will use Wayland LayerShell, not ordinary application
-windows.
+The fixture passed (1/1) on the [hosted Linux runner](https://github.com/os-medusa/lawn-shell/actions/runs/52976778998/job/164025873896)
+for commit `303b6f2`, using its own private daemon and synthetic legacy data.
+It still cannot run in the restricted local sandbox. This verifies neither
+actual deployed legacy-writer shutdown nor native Wayland presentation;
+real-session ownership remains unverified. Do not start a second owner of
+`org.freedesktop.Notifications` in a real desktop session. Native UI will use
+Wayland LayerShell, not ordinary application windows.
 
 ## Known boundaries
 
