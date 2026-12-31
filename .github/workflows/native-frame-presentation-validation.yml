@@ -1,0 +1,159 @@
+name: Native frame presentation validation
+
+on:
+  push:
+    branches:
+      - 'validation/native-frame-presentation-*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_BUILD_JOBS: '2'
+
+jobs:
+  opt-in:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust and signed test-only build dependencies
+        shell: bash
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+          rustc +1.100.1 --version
+          cargo +1.100.1 --version
+          apt_options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=45 -o Acquire::https::Timeout=45)
+          sudo apt-get "${apt_options[@]}" update
+          # GPUI test-support compiles more than the production Wayland graph.
+          # This SDK matches stock validation; no X server or desktop is started.
+          sudo apt-get "${apt_options[@]}" install -y --no-install-recommends build-essential binutils pkg-config libfontconfig-dev libfreetype-dev fonts-dejavu-core fontconfig libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-xkb-dev libudev-dev libgl-dev libegl-dev libvulkan1 dbus-daemon curl ca-certificates patch python3
+      - name: Fresh disposable overlay, actual opt-in fixtures and strict lint
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LC_ALL=C TZ=UTC
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git show -s --format='Validation source: %H' HEAD
+          checkout="$PWD"
+          scratch="$(mktemp -d "$RUNNER_TEMP/lawn-native-frame.XXXXXXXX")"
+          trap 'rm -rf -- "$scratch"' EXIT
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+          export HOME="$scratch/home" XDG_RUNTIME_DIR="$scratch/runtime" XDG_CONFIG_HOME="$scratch/config" XDG_DATA_HOME="$scratch/data" XDG_CACHE_HOME="$scratch/cache" XDG_STATE_HOME="$scratch/state"
+          mkdir -m 700 "$HOME" "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME"
+          unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET XDG_ACTIVATION_TOKEN DBUS_STARTER_ADDRESS DBUS_STARTER_BUS_TYPE
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/no-session-bus"
+          export DBUS_SYSTEM_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/no-system-bus"
+          export CARGO_TARGET_DIR="$scratch/target"
+
+          # The checked-out canonical source and Cargo.lock stay untouched.
+          mkdir "$scratch/shell" "$scratch/archives"
+          git archive HEAD | tar -x -C "$scratch/shell"
+          cmp Cargo.lock "$scratch/shell/Cargo.lock"
+          cp Cargo.lock "$scratch/canonical.Cargo.lock"
+          git init -q "$scratch/toolkit"
+          git -C "$scratch/toolkit" -c protocol.file.allow=never fetch --depth=1 --no-tags https://github.com/os-medusa/lawn-toolkit.git 6ba55a86d25c2b543159d9a282ab04f44f428304
+          git -C "$scratch/toolkit" checkout --detach FETCH_HEAD
+          test "$(git -C "$scratch/toolkit" rev-parse HEAD)" = 6ba55a86d25c2b543159d9a282ab04f44f428304
+          test "$(git -C "$scratch/toolkit" rev-parse HEAD^{tree})" = 2036176b6c3287fd3733d62b17f104908dd82785
+          test -z "$(git -C "$scratch/toolkit" status --porcelain)"
+
+          # Obtain only the three known release archives, not moving branches.
+          for crate in gpui-fast gpui-fast-linux gpui-fast-wgpu; do
+            curl --fail --location --retry 2 --connect-timeout 15 --max-time 90 --proto '=https' --proto-redir '=https' "https://static.crates.io/crates/$crate/$crate-0.1.24.crate" -o "$scratch/archives/$crate-0.1.24.crate"
+          done
+          (
+            cd "$scratch/archives"
+            sha256sum -c <<'SHA'
+          f7124dfc2d1ac20f672de5723b8bbe9d13e25e7c099854c80f9e8f9a86324c69  gpui-fast-0.1.24.crate
+          6cc51a31e5e6ced7a24010af692016d99c3748c5aaa00873e6f9179dd94e24ec  gpui-fast-linux-0.1.24.crate
+          7df1e27a9689cb0d26b5107473baacd1210dae6ef12913b98f5f253a683731e9  gpui-fast-wgpu-0.1.24.crate
+          SHA
+          )
+          # The exact helper verifies its own lock hashes again and applies
+          # the three reviewed patches without fuzz, outside the Cargo cache.
+          python3 "$scratch/toolkit/scripts/prepare-gpui-presentation.py" "$scratch/overlay" --archives "$scratch/archives"
+
+          cd "$scratch/shell"
+          cargo +1.100.1 fmt --check
+          cargo +1.100.1 fetch --locked --target x86_64-unknown-linux-gnu
+          features=native-frame-presentation,ui-tests,dbus-tests
+          cargo +1.100.1 --config "$scratch/overlay/patch.toml" metadata --offline --format-version=1 --filter-platform x86_64-unknown-linux-gnu --features "$features" > "$scratch/metadata.json"
+          python3 - "$scratch/canonical.Cargo.lock" Cargo.lock "$scratch/metadata.json" "$scratch/overlay" <<'PY'
+          import json, pathlib, sys, tomllib
+
+          def packages(path):
+              with open(path, 'rb') as stream:
+                  rows = tomllib.load(stream)['package']
+              result = {(row['name'], row['version']): row for row in rows}
+              assert len(result) == len(rows), 'duplicate lock identity'
+              return result
+
+          old, new = map(packages, sys.argv[1:3])
+          assert old.keys() == new.keys(), 'package/version drift'
+          patched = {'gpui-fast', 'gpui-fast-linux', 'gpui-fast-wgpu'}
+          changed = {key for key in old if old[key] != new[key]}
+          assert changed == {(name, '0.1.24') for name in patched}, changed
+          for key in changed:
+              assert old[key]['source'].startswith('registry+') and 'checksum' in old[key]
+              assert new[key] == {k: v for k, v in old[key].items()
+                                 if k not in ('source', 'checksum')}, key
+          print(f'Canonical lock identities unchanged: {len(old)}; exactly three overlay sources')
+
+          with open(sys.argv[3], encoding='utf-8') as stream:
+              meta = json.load(stream)
+          nodes = {node['id']: node for node in meta['resolve']['nodes']}
+          overlay = pathlib.Path(sys.argv[4])
+          for name in sorted(patched | {'gpui-fast-platform', 'gpui-base', 'lawn-toolkit', 'lawn-shell'}):
+              rows = [row for row in meta['packages'] if row['name'] == name]
+              assert len(rows) == 1, name
+              row = rows[0]
+              features = nodes[row['id']]['features']
+              if name in patched:
+                  assert row['source'] is None and row['version'] == '0.1.24', name
+                  assert pathlib.Path(row['manifest_path']) == overlay / f'{name}-0.1.24' / 'Cargo.toml', name
+              elif name in {'gpui-fast-platform', 'gpui-base'}:
+                  expected = '0.1.24' if name == 'gpui-fast-platform' else '1.1.0'
+                  assert row['version'] == expected and row['source'].startswith('registry+'), name
+              elif name == 'lawn-toolkit':
+                  assert row['source'] == 'git+https://github.com/os-medusa/lawn-toolkit.git?rev=6ba55a86d25c2b543159d9a282ab04f44f428304#6ba55a86d25c2b543159d9a282ab04f44f428304'
+                  assert 'native-frame-presentation' in features
+              else:
+                  assert 'native-frame-presentation' in features
+              if name in {'gpui-fast-platform', 'gpui-fast-linux'}:
+                  assert 'wayland' in features and 'x11' not in features, name
+              print(name, row['version'], row['source'] or 'local', ','.join(features))
+          PY
+
+          cargo +1.100.1 --config "$scratch/overlay/patch.toml" test --locked --offline --features "$features" --lib --no-run 2>&1 | tee "$scratch/build.log"
+          grep -F 'Compiling lawn-shell v0.1.0' "$scratch/build.log"
+          timeout -k 10s 8m cargo +1.100.1 --config "$scratch/overlay/patch.toml" test --locked --offline --features "$features" --lib -- --test-threads=1 | tee "$scratch/test.log"
+          awk '
+            /^running [0-9]+ tests$/ { total=$2; runs++ }
+            /^test result: ok[.] [0-9]+ passed; 0 failed; [0-9]+ ignored; 0 measured; 0 filtered out; finished in [0-9.]+s$/ {
+              summaries++
+              if ($4 < 563 || $4 + $8 != total) bad=1
+            }
+            END { if (runs != 1 || summaries != 1 || bad) exit 1 }
+          ' "$scratch/test.log"
+          grep -Fx 'test notification::native_frame_presentation::tests::exact_candidate_outcome_type_mapping_is_not_native_authority ... ok' "$scratch/test.log"
+          grep -Fx 'test notification::native_frame_presentation::tests::toolkit_testplatform_root_has_no_native_feedback ... ok' "$scratch/test.log"
+          grep -Fx 'test notification::native_frame_presentation::tests::toolkit_receipt_registration_outside_render_is_not_drawing ... ok' "$scratch/test.log"
+          grep -Fx 'test notification::content_gate::tests::current_ticket_read_and_reject_are_exact_and_never_retire_observed_content ... ok' "$scratch/test.log"
+          cargo +1.100.1 clippy --config "$scratch/overlay/patch.toml" --locked --offline --all-targets --features "$features" -- -D warnings
+
+          cmp "$scratch/canonical.Cargo.lock" "$checkout/Cargo.lock"
+          git -C "$checkout" diff --exit-code
