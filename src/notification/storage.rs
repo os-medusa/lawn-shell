@@ -10,6 +10,8 @@
 //! notification_models.rs, notification_settings.rs, notification_images.rs}.
 //! Callers must acquire both notification D-Bus names before opening production
 //! storage. All I/O is explicit and must be serialized by the owning runtime.
+#[cfg(feature = "dbus")]
+use super::cache_image::{VerifiedCacheImage, load_cache_image};
 use super::model::{ApplicationMode, HISTORY_LIMIT, Notification};
 use lawn_toolkit::{
     base::{
@@ -165,6 +167,33 @@ impl Storage {
 
     pub fn settings(&self) -> &NotificationSettings {
         &self.settings
+    }
+
+    /// The serial notification owner supplies an exact current row. This
+    /// private adapter only attempts the two existing row references through
+    /// the configured cache loader; it neither exposes a general path lookup
+    /// nor writes, deletes, scans, logs or retries an optional image.
+    #[cfg(feature = "dbus")]
+    pub(super) fn load_notification_images(
+        &self,
+        row: &Notification,
+    ) -> (Option<VerifiedCacheImage>, Option<VerifiedCacheImage>) {
+        let load = |reference: &str| {
+            if reference.is_empty() {
+                None
+            } else {
+                load_cache_image(&self.paths.images, Path::new(reference))
+                    .ok()
+                    .flatten()
+            }
+        };
+        let icon = load(&row.app_icon);
+        let image = if row.image == row.app_icon {
+            icon.clone()
+        } else {
+            load(&row.image)
+        };
+        (icon, image)
     }
 
     fn update_settings(&self, f: impl FnOnce(&mut Settings)) -> io::Result<()> {

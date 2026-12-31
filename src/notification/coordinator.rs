@@ -6,6 +6,7 @@
 //! Production callers must acquire both notification bus names BEFORE opening
 //! the shared legacy storage and must stop admission/presentation on fault.
 use super::{
+    cache_image::{ImageRowPin, PinnedNotificationImages},
     dbus::{ApplicationInfo, Command, Reply, SettingsSignal},
     model::{
         ApplicationMode, Event, Notification, NotificationState, NotifyError, Policy,
@@ -91,6 +92,52 @@ impl NotificationCoordinator {
     }
     pub fn can_present(&self) -> bool {
         !self.faulted && self.session == SessionState::Unlocked
+    }
+
+    fn load_images(&self, pin: ImageRowPin, row: &Notification) -> PinnedNotificationImages {
+        let (icon, image) = self.storage.load_notification_images(row);
+        PinnedNotificationImages {
+            pin,
+            icon_reference: row.app_icon.clone(),
+            image_reference: row.image.clone(),
+            icon,
+            image,
+        }
+    }
+
+    /// Read-only synchronous image projection for the serial background owner.
+    /// Stale or non-presentable rows never reach the cache reader. The caller
+    /// must separately revalidate the original presentation/session/frame
+    /// epoch AND exact pinned refs on any delayed foreground result.
+    pub fn load_banner_images(&self, id: u32, generation: u64) -> Option<PinnedNotificationImages> {
+        if !self.can_present()
+            || self.center_open()
+            || self.state.banners_suppressed()
+            || self.state.banner_generation(id) != Some(generation)
+        {
+            return None;
+        }
+        let row = self.state.banners().find(|row| row.id == id)?;
+        Some(self.load_images(ImageRowPin::Banner { id, generation }, row))
+    }
+
+    /// Historic/live center rows are only presentable while the center is
+    /// explicitly open. The history generation and exact row index, not a
+    /// historical D-Bus ID, determine which references may be inspected.
+    pub fn load_history_images(
+        &self,
+        generation: u64,
+        index: usize,
+    ) -> Option<PinnedNotificationImages> {
+        if !self.can_present()
+            || !self.center_open()
+            || generation == u64::MAX
+            || self.state.history_generation() != generation
+        {
+            return None;
+        }
+        let row = self.state.history().get(index)?;
+        Some(self.load_images(ImageRowPin::History { generation, index }, row))
     }
     fn apply_events(&mut self, events: Vec<Event>) -> Batch {
         // Dedup/Off/cancel/no-op never scan or clean the cache. On actual

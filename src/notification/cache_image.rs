@@ -46,6 +46,29 @@ impl VerifiedCacheImage {
     }
 }
 
+/// Exact model-row identity for a verified image result. The foreground also
+/// pins the current presentation/session/frame epoch separately; an async
+/// result alone can neither authorize rendering nor reopen a stale surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageRowPin {
+    Banner { id: u32, generation: u64 },
+    History { generation: u64, index: usize },
+}
+
+/// Immutable, bounded image data for a pinned current notification row. The
+/// two reference strings are for exact equality checks against that current
+/// model row ONLY. They are not filenames for the renderer to open, a URI or
+/// a source of identity. Every optional image already passed the constrained
+/// cache loader; absence is an inert result, not an automatic retry request.
+#[derive(Clone)]
+pub struct PinnedNotificationImages {
+    pub pin: ImageRowPin,
+    pub icon_reference: String,
+    pub image_reference: String,
+    pub icon: Option<VerifiedCacheImage>,
+    pub image: Option<VerifiedCacheImage>,
+}
+
 /// Read a single exact UUID.png path inside the caller's configured cache.
 /// Non-candidates and missing files return None without creating directories
 /// or scanning the cache. Unsafe/malformed matching files fail closed.

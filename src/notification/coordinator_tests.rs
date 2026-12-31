@@ -835,3 +835,247 @@ fn cleanup_failure_stops_service_without_publishing_close_or_touching_external_f
     assert_eq!(fs::read(external).unwrap(), b"unowned");
     assert!(moved.join(image.file_name().unwrap()).exists());
 }
+
+#[test]
+fn pinned_banner_image_returns_only_current_verified_pixels_and_exact_reference() {
+    let (_directory, paths) = fixture();
+    let mut c = NotificationCoordinator::open(paths.clone()).unwrap();
+    assert!(c.set_session(SessionState::Unlocked).failure.is_none());
+    let id = submit_image(&mut c, ":1.1", "Current", 0, 0).0.unwrap();
+    let generation = c.state().banner_generation(id).unwrap();
+    let image_ref = c.state().open(id).unwrap().image.clone();
+    let original = fs::read(&image_ref).unwrap();
+    let loaded = c.load_banner_images(id, generation).unwrap();
+    assert_eq!(loaded.pin, ImageRowPin::Banner { id, generation });
+    assert!(loaded.icon_reference.is_empty());
+    assert!(loaded.icon.is_none());
+    assert_eq!(loaded.image_reference, image_ref);
+    let verified = loaded.image.unwrap();
+    assert_eq!(
+        (verified.bitmap().width(), verified.bitmap().height()),
+        (2, 2)
+    );
+    assert_eq!(verified.bitmap().pixel(0, 0), 0xff0b1621);
+    assert!(!verified.normalized_png().is_empty());
+    assert_eq!(fs::read(&image_ref).unwrap(), original);
+    assert!(c.load_banner_images(id, generation + 1).is_none());
+    assert!(c.load_banner_images(id + 1, generation).is_none());
+    assert!(
+        c.load_history_images(c.state().history_generation(), 0)
+            .is_none()
+    );
+    let (same, batch) = submit_image(&mut c, ":1.1", "Changed", id, 1);
+    assert_eq!(same.unwrap(), id);
+    assert!(batch.failure.is_none());
+    let new = c.state().banner_generation(id).unwrap();
+    assert_ne!(new, generation);
+    assert!(c.load_banner_images(id, generation).is_none());
+    let now = c.load_banner_images(id, new).unwrap();
+    assert_ne!(now.image_reference, image_ref);
+    assert_eq!(now.image_reference, c.state().open(id).unwrap().image);
+    assert!(now.image.is_some());
+    assert!(!std::path::Path::new(&image_ref).exists());
+}
+
+#[test]
+fn pinned_history_image_requires_open_center_current_generation_and_index() {
+    let (_directory, paths) = fixture();
+    let mut c = NotificationCoordinator::open(paths).unwrap();
+    // Unknown accepts history only, but never permits presentation.
+    let id = submit_image(&mut c, ":1.1", "Saved", 0, 0).0.unwrap();
+    let initial = c.state().history_generation();
+    assert!(c.load_history_images(initial, 0).is_none());
+    assert!(c.set_session(SessionState::Unlocked).failure.is_none());
+    assert!(c.load_history_images(initial, 0).is_none());
+    assert!(c.set_center_open(true).failure.is_none());
+    let saved = c.load_history_images(initial, 0).unwrap();
+    assert_eq!(
+        saved.pin,
+        ImageRowPin::History {
+            generation: initial,
+            index: 0
+        }
+    );
+    assert_eq!(saved.image_reference, c.state().history()[0].image);
+    assert!(saved.image.is_some());
+    assert!(c.load_banner_images(id, 1).is_none());
+    assert!(c.load_history_images(initial, 1).is_none());
+    submit_image(&mut c, ":1.1", "New", 0, 1).0.unwrap();
+    let updated = c.state().history_generation();
+    assert_ne!(updated, initial);
+    assert!(c.load_history_images(initial, 0).is_none());
+    assert!(c.load_history_images(updated, usize::MAX).is_none());
+    assert_eq!(
+        c.load_history_images(updated, 1).unwrap().image_reference,
+        saved.image_reference
+    );
+    assert!(c.set_center_open(false).failure.is_none());
+    assert!(c.load_history_images(updated, 1).is_none());
+    assert!(c.set_center_open(true).failure.is_none());
+    assert!(c.set_session(SessionState::Locked).failure.is_none());
+    assert!(c.load_history_images(updated, 1).is_none());
+    assert!(c.set_session(SessionState::Unknown).failure.is_none());
+    assert!(c.load_history_images(updated, 1).is_none());
+    assert!(c.set_session(SessionState::Unlocked).failure.is_none());
+    assert!(c.load_history_images(updated, 1).is_none()); // no automatic center reopening
+}
+
+#[test]
+fn center_open_drains_banner_and_only_exact_history_pin_can_load_its_image() {
+    let (_directory, paths) = fixture();
+    let mut c = NotificationCoordinator::open(paths).unwrap();
+    assert!(c.set_session(SessionState::Unlocked).failure.is_none());
+    let id = submit_image(&mut c, ":1.1", "Banner", 0, 0).0.unwrap();
+    let generation = c.state().banner_generation(id).unwrap();
+    let before = c.load_banner_images(id, generation).unwrap();
+    assert!(before.image.is_some());
+    let batch = c.set_center_open(true);
+    assert!(batch.failure.is_none());
+    assert!(c.load_banner_images(id, generation).is_none());
+    let history = c.state().history_generation();
+    let after = c.load_history_images(history, 0).unwrap();
+    assert_eq!(after.image_reference, before.image_reference);
+    assert_eq!(
+        after.image.unwrap().normalized_png(),
+        before.image.unwrap().normalized_png()
+    );
+    assert!(c.clear_history(history).failure.is_none());
+    assert!(c.load_history_images(history, 0).is_none());
+}
+
+#[test]
+fn legacy_current_refs_omit_malformed_missing_and_external_paths_independently_without_mutation() {
+    let (directory, paths) = fixture();
+    let (mut legacy, _) = Storage::open(paths.clone()).unwrap();
+    let good = legacy.save_image(inline_hint().as_ref()).unwrap();
+    let malformed = legacy.save_image(inline_hint().as_ref()).unwrap();
+    fs::write(&malformed, b"not a PNG fixture").unwrap();
+    let missing = paths.images.join(format!(
+        "{}.png",
+        lawn_toolkit::base::uuid::Uuid::generate()
+    ));
+    let outside_paths = StoragePaths {
+        settings: directory.path().join("outside.conf"),
+        history: directory.path().join("outside-history.json"),
+        images: directory.path().join("outside-cache"),
+    };
+    let (mut outside_storage, _) = Storage::open(outside_paths.clone()).unwrap();
+    let outside = outside_storage.save_image(inline_hint().as_ref()).unwrap();
+    assert!(
+        load_cache_image(&outside_paths.images, &outside)
+            .unwrap()
+            .is_some()
+    );
+    let outside_bytes = fs::read(&outside).unwrap();
+    // Static FIFO outside the configured cache cannot be an image source.
+    let fifo = directory.path().join(format!(
+        "{}.png",
+        lawn_toolkit::base::uuid::Uuid::generate()
+    ));
+    rustix::fs::mkfifoat(
+        rustix::fs::CWD,
+        &fifo,
+        rustix::fs::Mode::from_raw_mode(0o600),
+    )
+    .unwrap();
+    let rows = [
+        Notification {
+            app_name: "A".into(),
+            summary: "Mixed".into(),
+            app_icon: good.to_str().unwrap().into(),
+            image: malformed.to_str().unwrap().into(),
+            ..Notification::default()
+        },
+        Notification {
+            app_name: "B".into(),
+            summary: "Outside".into(),
+            app_icon: outside.to_str().unwrap().into(),
+            image: missing.to_str().unwrap().into(),
+            ..Notification::default()
+        },
+        Notification {
+            app_name: "C".into(),
+            summary: "FIFO".into(),
+            app_icon: fifo.to_str().unwrap().into(),
+            image: good.to_str().unwrap().into(),
+            ..Notification::default()
+        },
+        Notification {
+            app_name: "D".into(),
+            summary: "Same exact refs".into(),
+            app_icon: good.to_str().unwrap().into(),
+            image: good.to_str().unwrap().into(),
+            ..Notification::default()
+        },
+    ];
+    legacy.save_history(&rows).unwrap();
+    drop(legacy);
+    let history_bytes = fs::read(&paths.history).unwrap();
+    let good_bytes = fs::read(&good).unwrap();
+    let mut c = NotificationCoordinator::open(paths.clone()).unwrap();
+    assert!(c.set_session(SessionState::Unlocked).failure.is_none());
+    assert!(c.set_center_open(true).failure.is_none());
+    let generation = c.state().history_generation();
+    let before = c.state().history().to_vec();
+    let mixed = c.load_history_images(generation, 0).unwrap();
+    assert_eq!(mixed.icon_reference, good.to_str().unwrap());
+    assert_eq!(mixed.image_reference, malformed.to_str().unwrap());
+    assert_eq!(mixed.icon.unwrap().bitmap().pixel(0, 0), 0xff0b1621);
+    assert!(mixed.image.is_none());
+    let external = c.load_history_images(generation, 1).unwrap();
+    assert_eq!(external.icon_reference, outside.to_str().unwrap());
+    assert!(external.icon.is_none());
+    assert!(external.image.is_none());
+    let pipe = c.load_history_images(generation, 2).unwrap();
+    assert!(pipe.icon.is_none());
+    assert!(pipe.image.is_some());
+    let identical = c.load_history_images(generation, 3).unwrap();
+    assert_eq!(identical.icon_reference, identical.image_reference);
+    assert_eq!(
+        identical.icon.unwrap().normalized_png(),
+        identical.image.unwrap().normalized_png()
+    );
+    assert!(!c.is_faulted());
+    assert_eq!(c.state().history_generation(), generation);
+    assert_eq!(c.state().history(), before);
+    assert_eq!(fs::read(&paths.history).unwrap(), history_bytes);
+    assert_eq!(fs::read(&good).unwrap(), good_bytes);
+    assert_eq!(fs::read(&malformed).unwrap(), b"not a PNG fixture");
+    assert_eq!(fs::read(outside).unwrap(), outside_bytes);
+    assert!(!missing.exists());
+    assert_eq!(cache_count(&paths), 2);
+}
+
+#[test]
+fn terminal_fault_denies_current_image_pin_without_attempting_optional_load() {
+    let (directory, paths) = fixture();
+    let mut c = NotificationCoordinator::open(paths.clone()).unwrap();
+    assert!(c.set_session(SessionState::Unlocked).failure.is_none());
+    let id = submit_image(&mut c, ":1.1", "Live", 0, 0).0.unwrap();
+    let generation = c.state().banner_generation(id).unwrap();
+    assert!(
+        c.load_banner_images(id, generation)
+            .unwrap()
+            .image
+            .is_some()
+    );
+    let external = directory.path().join("settings-external");
+    fs::write(&external, b"untouched").unwrap();
+    symlink(&external, &paths.settings).unwrap();
+    let (reply, batch) = request(
+        &mut c,
+        |reply| Command::SetDoNotDisturb {
+            enabled: true,
+            reply,
+        },
+        1,
+    );
+    assert!(reply.is_err());
+    assert!(batch.failure.is_some());
+    assert!(c.is_faulted());
+    // Model row still exists after settings persistence fault; presentation
+    // must nevertheless not read or return those current pixels.
+    assert_eq!(c.state().banner_generation(id), Some(generation));
+    assert!(c.load_banner_images(id, generation).is_none());
+    assert_eq!(fs::read(external).unwrap(), b"untouched");
+}
