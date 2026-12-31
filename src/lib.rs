@@ -21,3 +21,5 @@ pub mod osd;
 pub mod dock;
 
 pub mod panel;
+
+pub mod application_catalog;

@@ -109,3 +109,13 @@ and source service observations. Original Reion Wong copyright
 and Cutefish BSD-3-Clause conditions are retained in
 LICENSES/Cutefish-BSD-3-Clause.txt. New local interaction fencing
 and independent shell composition remain GPL-3.0-only.
+
+### Shared installed application projection
+
+The pure registry adapter follows the pinned Lawn Toolkit
+`85f7dcd1fc710a57471da3f6140fc446ff237be4` ApplicationRegistry and desktop entry
+semantics, lawn-launcher `543924e46a8a50b5faa59fe6758534d07fefe81b` and
+lawn-dock `34de19fb` catalog adapters, plus the existing descriptor-safe
+notification settings resolver. It is a new GPL-3.0-only local projection;
+no registry scanner, process launch code, or external identity guessing is
+copied.
