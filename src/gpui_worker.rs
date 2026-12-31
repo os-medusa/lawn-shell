@@ -6,6 +6,8 @@ use crate::notification::service::SerialWorker;
 use gpui::BackgroundExecutor;
 use std::{
     future::Future,
+    num::NonZeroU64,
+    sync::atomic::{AtomicU64, Ordering},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -74,13 +76,45 @@ use std::time::Duration;
 /// Never race `apply` or `load_images` with another event: their serial
 /// worker owns the service and the storage fence until completion.
 pub struct NotificationLoop {
+    owner: WakeOwner,
     service: NotificationService,
     worker: GpuiSerialWorker,
     clock: ShellClock,
     executor: BackgroundExecutor,
 }
 
-pub enum Wake {
+static NEXT_WAKE_OWNER: AtomicU64 = AtomicU64::new(1);
+
+/// Opaque, process-local notification-loop witness. It is not a native
+/// session, role or transport authorization; just a non-reused local epoch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct WakeOwner(NonZeroU64);
+impl WakeOwner {
+    fn allocate(counter: &AtomicU64) -> Option<Self> {
+        counter
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .ok()
+            .and_then(NonZeroU64::new)
+            .map(Self)
+    }
+    fn wrap(self, kind: WakeKind) -> Wake {
+        Wake { owner: self, kind }
+    }
+    fn take(self, wake: Wake) -> Option<WakeKind> {
+        // Drop an old Command (and its old reply sender) without reaching
+        // the new service, storage, scheduler clock, or current reply path.
+        (wake.owner == self).then_some(wake.kind)
+    }
+}
+
+/// A one-use wake from the exact issuing loop. The foreground host races it
+/// with its other observations, then gives it back to that same loop. An
+/// old wake cannot be replayed into a replacement loop or manufactured here.
+pub struct Wake {
+    owner: WakeOwner,
+    kind: WakeKind,
+}
+enum WakeKind {
     Command(Command),
     Expiry,
     Disconnected,
@@ -96,13 +130,26 @@ impl NotificationLoop {
         clock: &ShellClock,
         capabilities: Capabilities,
     ) -> Result<Self, ServiceError> {
+        // Exhaustion fails before claiming names or touching storage. A
+        // failed open burns its local identity; it is never reused.
+        let owner = WakeOwner::allocate(&NEXT_WAKE_OWNER)
+            .ok_or(ServiceError::WakeOwnerExhausted)?;
         let service = NotificationService::open(worker, capabilities).await?;
-        Ok(Self {
+        Ok(Self::from_service(owner, worker, clock, service))
+    }
+    fn from_service(
+        owner: WakeOwner,
+        worker: &GpuiSerialWorker,
+        clock: &ShellClock,
+        service: NotificationService,
+    ) -> Self {
+        Self {
+            owner,
             service,
             worker: worker.clone(),
             clock: clock.clone(),
             executor: clock.executor.clone(),
-        })
+        }
     }
     pub fn coordinator(&self) -> Option<&NotificationCoordinator> {
         self.service.coordinator()
@@ -112,7 +159,7 @@ impl NotificationLoop {
     /// banner exists, the bus's own closed future wakes on disconnection.
     pub async fn wait(&self) -> Wake {
         if !self.service.is_connected() {
-            return Wake::Disconnected;
+            return self.owner.wrap(WakeKind::Disconnected);
         }
         let (_, now) = self.clock.now_ms();
         let delay = self
@@ -122,34 +169,43 @@ impl NotificationLoop {
             self.service
                 .recv_command()
                 .await
-                .map_or(Wake::Disconnected, Wake::Command)
+                .map_or(WakeKind::Disconnected, WakeKind::Command)
         };
-        match delay {
+        let kind = match delay {
             None => receive.await,
-            Some(0) => Wake::Expiry,
+            Some(0) => WakeKind::Expiry,
             Some(ms) => {
                 futures_lite::future::race(receive, async {
                     self.executor.timer(Duration::from_millis(ms)).await;
-                    Wake::Expiry
+                    WakeKind::Expiry
                 })
                 .await
             }
-        }
+        };
+        self.owner.wrap(kind)
     }
-    pub async fn apply(&mut self, wake: Wake) -> Result<Batch, ServiceError> {
+    /// Some(batch) is a current applied wake; None is a stale wake dropped
+    /// inertly, not a successful current command, failure, or shutdown.
+    /// In particular an obsolete disconnect cannot stop the replacement.
+    pub async fn apply(&mut self, wake: Wake) -> Result<Option<Batch>, ServiceError> {
+        let Some(kind) = self.owner.take(wake) else {
+            return Ok(None);
+        };
         let (wall, mono) = self.clock.now_ms();
-        match wake {
-            Wake::Command(command) => {
+        match kind {
+            WakeKind::Command(command) => {
                 self.service
                     .dispatch(&self.worker, command, wall, mono)
                     .await
+                    .map(Some)
             }
-            Wake::Expiry => {
+            WakeKind::Expiry => {
                 self.service
                     .mutate(&self.worker, move |c| c.tick(mono))
                     .await
+                    .map(Some)
             }
-            Wake::Disconnected => {
+            WakeKind::Disconnected => {
                 let _ = self.service.shutdown().await;
                 Err(ServiceError::Disconnected)
             }
@@ -183,6 +239,122 @@ mod tests {
             -1234
         );
     }
+    #[test]
+    fn recreated_loop_ignores_all_old_wake_kinds_and_drops_old_reply_only() {
+        let counter = AtomicU64::new(1);
+        let old = WakeOwner::allocate(&counter).unwrap();
+        let replacement = WakeOwner::allocate(&counter).unwrap();
+        assert_ne!(old, replacement);
+        assert!(replacement.take(old.wrap(WakeKind::Disconnected)).is_none());
+        assert!(replacement.take(old.wrap(WakeKind::Expiry)).is_none());
+
+        let (old_reply, old_receive) = async_channel::bounded(1);
+        let (current_reply, current_receive) = async_channel::bounded(1);
+        let delayed = old.wrap(WakeKind::Command(Command::SetDoNotDisturb {
+            enabled: true,
+            reply: old_reply,
+        }));
+        let current = replacement.wrap(WakeKind::Command(Command::SetDoNotDisturb {
+            enabled: false,
+            reply: current_reply,
+        }));
+        assert!(replacement.take(delayed).is_none());
+        assert!(matches!(
+            old_receive.try_recv(),
+            Err(async_channel::TryRecvError::Closed)
+        ));
+        // Keeping an unrelated current reply alive proves no success or
+        // cancellation was sent to the replacement command.
+        assert!(matches!(
+            current_receive.try_recv(),
+            Err(async_channel::TryRecvError::Empty)
+        ));
+        let Some(WakeKind::Command(Command::SetDoNotDisturb { enabled: false, reply })) =
+            replacement.take(current)
+        else {
+            panic!("exact current command was lost")
+        };
+        assert!(reply.try_send(Ok(())).is_ok());
+        assert!(matches!(current_receive.try_recv(), Ok(Ok(()))));
+        assert!(matches!(
+            replacement.take(replacement.wrap(WakeKind::Expiry)),
+            Some(WakeKind::Expiry)
+        ));
+        assert!(matches!(
+            replacement.take(replacement.wrap(WakeKind::Disconnected)),
+            Some(WakeKind::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn wake_owner_exhaustion_never_reuses_prior_identity() {
+        let counter = AtomicU64::new(u64::MAX - 1);
+        let last = WakeOwner::allocate(&counter).unwrap();
+        assert!(WakeOwner::allocate(&counter).is_none());
+        assert!(WakeOwner::allocate(&counter).is_none());
+        assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
+        assert!(matches!(
+            last.take(last.wrap(WakeKind::Disconnected)),
+            Some(WakeKind::Disconnected)
+        ));
+    }
+
+    #[cfg(all(feature = "ui-tests", feature = "dbus-tests"))]
+    #[gpui::test]
+    fn stale_disconnect_from_stopped_loop_cannot_shutdown_private_replacement(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::notification::{
+            dbus::{PATH, SERVICE},
+            storage::StoragePaths,
+        };
+        use futures_lite::future::block_on;
+        use lawn_toolkit::base::file::TemporaryDirectory;
+        let executor = cx.background_executor.clone();
+        let worker = GpuiSerialWorker::new(&executor);
+        let clock = ShellClock::new(&executor);
+
+        // Old stopped-loop state is synthetic, but wait() and the opaque
+        // returned wake are the actual local loop API.
+        let old = NotificationLoop::from_service(
+            WakeOwner::allocate(&NEXT_WAKE_OWNER).unwrap(),
+            &worker,
+            &clock,
+            NotificationService::test_stopped(),
+        );
+        let delayed_disconnect = block_on(old.wait());
+        drop(old);
+        let directory = TemporaryDirectory::new().unwrap();
+        let paths = StoragePaths {
+            settings: directory.path().join("shell.conf"),
+            history: directory.path().join("notification-history.json"),
+            images: directory.path().join("images"),
+        };
+        // One private in-memory D-Bus Channel with fixture-owned storage:
+        // there is no user's daemon/name/desktop connection. Startup uses
+        // the existing serial service path on a deterministic inline worker.
+        let (service, peer) = block_on(NotificationService::test_open_channel(paths)).unwrap();
+        let mut current = NotificationLoop::from_service(
+            WakeOwner::allocate(&NEXT_WAKE_OWNER).unwrap(),
+            &worker,
+            &clock,
+            service,
+        );
+        assert!(current.coordinator().is_some());
+        assert!(block_on(current.apply(delayed_disconnect)).unwrap().is_none());
+        assert!(current.coordinator().is_some());
+        // Real private Channel method remains usable; no actual capture,
+        // notification emission, current write or user session.
+        block_on(async {
+            let proxy = zbus::Proxy::new(&peer, ":1.60", PATH, SERVICE)
+                .await
+                .unwrap();
+            assert!(proxy.call::<_, _, Vec<String>>("GetCapabilities", &()).await.is_ok());
+        });
+        block_on(current.shutdown()).unwrap();
+        assert!(current.coordinator().is_none());
+    }
+
     #[cfg(feature = "ui-tests")]
     #[gpui::test]
     async fn worker_and_clock_use_existing_scheduler(cx: &mut gpui::TestAppContext) {

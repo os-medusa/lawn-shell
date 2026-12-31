@@ -27,6 +27,7 @@ pub enum ServiceError {
     Stopped,
     Disconnected,
     StartupInvariant,
+    WakeOwnerExhausted,
     Persistence(io::Error),
     StorageLease(io::Error),
     Bus(zbus::Error),
@@ -38,6 +39,9 @@ impl fmt::Display for ServiceError {
             Self::Disconnected => f.write_str("Notification bus disconnected; no automatic retry"),
             Self::StartupInvariant => {
                 f.write_str("Notification service startup was not presentation-suppressed")
+            }
+            Self::WakeOwnerExhausted => {
+                f.write_str("Notification loop identity exhausted; no automatic restart")
             }
             Self::Persistence(error) => write!(
                 f,
@@ -142,6 +146,30 @@ impl NotificationService {
                 lease,
             }),
         })
+    }
+    // Private local Channel only: construct an already stopped old loop
+    // and one actual synthetic live replacement without connecting to a
+    // user's bus or exporting a production constructor.
+    #[cfg(all(test, feature = "ui-tests", feature = "dbus-tests"))]
+    pub(crate) fn test_stopped() -> Self {
+        Self { live: None }
+    }
+    #[cfg(all(test, feature = "ui-tests", feature = "dbus-tests"))]
+    pub(crate) async fn test_open_channel(
+        paths: StoragePaths,
+    ) -> Result<(Self, zbus::Connection), ServiceError> {
+        struct Inline;
+        impl SerialWorker for Inline {
+            fn run<T: Send + 'static>(
+                &self,
+                job: impl FnOnce() -> T + Send + 'static,
+            ) -> impl Future<Output = T> {
+                std::future::ready(job())
+            }
+        }
+        let (bus, peer, _probe) = NotificationBus::test_fixture(Capabilities::default()).await;
+        let service = Self::open_reserved(&Inline, bus, move || paths).await?;
+        Ok((service, peer))
     }
     /// Foreground immutable access only. The host must never present this
     /// state without independent trusted current unlock/epoch evidence.
