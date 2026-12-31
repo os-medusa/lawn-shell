@@ -17,6 +17,7 @@ use super::{
     },
     metrics::{Direction, Margins, Metrics, Rect, pages_for},
     model::{Model, Row},
+    rename::{self, Presentation as RenamePresentation, Ticket as RenameTicket},
     wheel::{Frame as WheelFrame, WheelDelta, WheelGate},
 };
 use crate::application_icons::{self, DisplayIcons};
@@ -65,6 +66,17 @@ pub enum Op {
         selected: Option<String>,
     },
     DismissLauncher,
+    RequestRename(String),
+    RenameApply {
+        ticket: RenameTicket,
+        opened: ViewPin,
+        folder: String,
+        name: String,
+    },
+    RenameCancel {
+        ticket: RenameTicket,
+        opened: ViewPin,
+    },
     RequestMenu {
         target: MenuTarget,
         anchor: (i32, i32),
@@ -358,6 +370,7 @@ pub struct Snapshot {
     folder: Option<FolderSnapshot>,
     icons: Option<Arc<DisplayIcons>>,
     menu: Option<MenuOverlay>,
+    rename: Option<RenamePresentation>,
 }
 impl Snapshot {
     pub fn from_model(
@@ -385,7 +398,14 @@ impl Snapshot {
             folder: None,
             icons: None,
             menu: None,
+            rename: None,
         }
+    }
+    /// Inert exact draft from RenameOwner; view never persists or renames
+    /// until the owner resolves an explicit current Apply intent.
+    pub fn with_rename(mut self, presentation: RenamePresentation) -> Self {
+        self.rename = Some(presentation);
+        self
     }
     /// The host supplies a cloneable inert menu projection, owned by its
     /// exact one-shot MenuOwner. Invalid projection remains modal and inert.
@@ -443,6 +463,28 @@ fn clip(text: &str, cap: usize) -> &str {
 fn label(text: &str, window: &Window, cx: &App) -> impl IntoElement {
     Label::new(clip(text, 512)).element(window, cx)
 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RenameGeometry {
+    width: i32,
+    height: i32,
+    title: BoxF,
+    panel: BoxF,
+    page: usize,
+    capacity: usize,
+}
+struct RenameModal {
+    presentation: RenamePresentation,
+    submitted: Rc<Cell<bool>>,
+    retired: bool,
+}
+struct RenameField {
+    presentation: RenamePresentation,
+    geometry: RenameGeometry,
+    input: Entity<InputState>,
+    frame: Entity<FieldFrame<InputMode>>,
+    submitted: Rc<Cell<bool>>,
+    _subscription: Subscription,
+}
 pub struct LauncherView {
     snapshot: Snapshot,
     search: Entity<InputState>,
@@ -452,6 +494,9 @@ pub struct LauncherView {
     drag_bridge: Option<DragBridge>,
     wheel: WheelGate,
     focus: FocusHandle,
+    rename_field: Option<RenameField>,
+    rename_modal: Option<RenameModal>,
+    rename_high: Option<RenameTicket>,
 }
 impl LauncherView {
     pub fn new(
@@ -468,7 +513,10 @@ impl LauncherView {
             &search,
             window,
             |view, field, event: &InputEvent, window, cx| {
-                if view.snapshot.folder.is_some() || view.snapshot.menu.is_some() {
+                if view.snapshot.folder.is_some()
+                    || view.snapshot.menu.is_some()
+                    || view.snapshot.rename.is_some()
+                {
                     return;
                 }
                 let value = field.read(cx).value().to_string();
@@ -506,7 +554,7 @@ impl LauncherView {
                 }
             },
         );
-        Self {
+        let mut view = Self {
             snapshot,
             search,
             search_frame,
@@ -515,12 +563,24 @@ impl LauncherView {
             drag_bridge: None,
             wheel: WheelGate::default(),
             focus: cx.focus_handle(),
-        }
+            rename_field: None,
+            rename_modal: None,
+            rename_high: None,
+        };
+        view.sync_rename(window, cx);
+        view
     }
     /// Future verified host may focus this exact local view only after
     /// native input/frame admission. Construction never forces focus.
     pub fn focus_handle(&self) -> FocusHandle {
         self.focus.clone()
+    }
+    /// Actual host may focus the exact current editor only after its native
+    /// frame is admitted; this accessor never forces focus.
+    pub fn rename_focus_handle(&self, cx: &App) -> Option<FocusHandle> {
+        self.rename_field
+            .as_ref()
+            .map(|field| field.input.read(cx).focus_handle(cx))
     }
     /// No drag owner is installed by default. Actual native capture and
     /// frame admission remain a host requirement; fixtures may attach a
@@ -544,6 +604,7 @@ impl LauncherView {
                 f.set_value(self.snapshot.query.as_str(), window, cx)
             });
         }
+        self.sync_rename(window, cx);
         cx.notify();
     }
     fn metrics(&self, window: &Window) -> Metrics {
@@ -554,6 +615,180 @@ impl LauncherView {
             Style::Classic => Metrics::classic(width, height),
             Style::Fullscreen(margins) => Metrics::fullscreen(width, height, margins),
         }
+    }
+}
+impl LauncherView {
+    fn rename_geometry(
+        &self,
+        p: &RenamePresentation,
+        m: &Metrics,
+        w: &Window,
+        cx: &App,
+    ) -> Option<RenameGeometry> {
+        let s = &self.snapshot;
+        if !s.catalog_ready
+            || s.menu.is_some()
+            || p.pin() != s.pin
+            || !s.query.is_empty()
+            || s.category != super::model::ALL
+        {
+            return None;
+        }
+        let (folder, row) = s.folder_projection()?;
+        if folder.id != p.folder() || row.name != p.original() {
+            return None;
+        }
+        let g = folder_geometry(m, row.children.len(), w, cx);
+        if g.title.w <= 0.
+            || g.title.h <= 0.
+            || g.title.right() <= 0.
+            || g.title.x >= f64::from(m.width)
+            || g.title.bottom() <= 0.
+            || g.title.y >= f64::from(m.height)
+        {
+            return None;
+        }
+        let page = folder.page.min(g.pages.saturating_sub(1));
+        let start = page.saturating_mul(g.capacity);
+        let visible: Vec<_> = row
+            .children
+            .iter()
+            .skip(start)
+            .take(g.capacity)
+            .enumerate()
+            .filter_map(|(i, child)| {
+                let slot = g.cell(m, i, 0.);
+                (slot.right() > 0.
+                    && slot.x < f64::from(m.width)
+                    && slot.bottom() > 0.
+                    && slot.y < f64::from(m.height))
+                .then_some(child.id.clone())
+            })
+            .collect();
+        if visible != p.visible() {
+            return None;
+        }
+        Some(RenameGeometry {
+            width: m.width,
+            height: m.height,
+            title: g.title,
+            panel: g.panel,
+            page,
+            capacity: g.capacity,
+        })
+    }
+    fn rename_valid(&self, p: &RenamePresentation, m: &Metrics, w: &Window, cx: &App) -> bool {
+        self.rename_modal
+            .as_ref()
+            .is_some_and(|modal| !modal.retired && &modal.presentation == p)
+            && self.rename_field.as_ref().is_some_and(|field| {
+                &field.presentation == p
+                    && self.rename_geometry(p, m, w, cx) == Some(field.geometry)
+            })
+    }
+    fn retire_rename(&mut self) {
+        if let Some(modal) = self.rename_modal.as_mut() {
+            modal.retired = true;
+        }
+        self.rename_field = None;
+    }
+    fn sync_rename(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(presentation) = self.snapshot.rename.clone() else {
+            self.rename_modal = None;
+            self.rename_field = None;
+            return;
+        };
+        if self
+            .rename_modal
+            .as_ref()
+            .is_none_or(|modal| modal.presentation != presentation)
+        {
+            let fresh = self
+                .rename_high
+                .is_none_or(|high| presentation.ticket() > high);
+            if fresh {
+                self.rename_high = Some(presentation.ticket());
+            }
+            self.rename_field = None;
+            self.rename_modal = Some(RenameModal {
+                presentation: presentation.clone(),
+                submitted: Rc::new(Cell::new(false)),
+                retired: !fresh,
+            });
+        }
+        let Some(modal) = self.rename_modal.as_ref() else {
+            return;
+        };
+        if modal.retired {
+            return;
+        }
+        let m = self.metrics(w);
+        let Some(geometry) = self.rename_geometry(&presentation, &m, w, cx) else {
+            self.retire_rename();
+            return;
+        };
+        if let Some(field) = self.rename_field.as_ref() {
+            if field.presentation != presentation || field.geometry != geometry {
+                self.retire_rename();
+            }
+            return;
+        }
+        let submitted = modal.submitted.clone();
+        let input = cx.new(|cx| {
+            InputState::new(w, cx)
+                .default_value(presentation.original().to_owned())
+                .validate(|s, _| rename::valid_name(s))
+        });
+        let frame = cx.new(|cx| {
+            FieldFrame::input(&input, "Folder name", cx).font_size(px(folder::name_font(&m) as f32))
+        });
+        let subscription = cx.subscribe_in(&input, w, |view, field, event: &InputEvent, w, cx| {
+            let Some(draft) = view.rename_field.as_ref() else {
+                return;
+            };
+            if draft.input.entity_id() != field.entity_id()
+                || view.snapshot.rename.as_ref() != Some(&draft.presentation)
+                || !view.rename_valid(&draft.presentation, &view.metrics(w), w, cx)
+            {
+                return;
+            }
+            if matches!(
+                event,
+                InputEvent::PressEnter {
+                    secondary: false,
+                    shift: false
+                }
+            ) && field.read(cx).focus_handle(cx).is_focused(w)
+                && !field.read(cx).is_composing()
+                && !cx.has_active_drag()
+            {
+                let name = field.read(cx).value().to_string();
+                if rename::valid_name(&name) && !draft.submitted.replace(true) {
+                    let p = &draft.presentation;
+                    (view.dispatch)(
+                        Intent {
+                            pin: view.snapshot.pin,
+                            operation: Op::RenameApply {
+                                ticket: p.ticket(),
+                                opened: p.pin(),
+                                folder: p.folder().into(),
+                                name,
+                            },
+                        },
+                        cx,
+                    );
+                }
+            }
+            cx.notify();
+        });
+        self.rename_field = Some(RenameField {
+            presentation,
+            geometry,
+            input,
+            frame,
+            submitted,
+            _subscription: subscription,
+        });
     }
 }
 fn leaf_icon(s: &Snapshot, row: &Row, size: i32, w: &mut Window, cx: &App) -> gpui::AnyElement {
@@ -1028,18 +1263,35 @@ impl LauncherView {
             }
             panel = panel.child(wrapper);
         }
+        let folder_id = f.id.clone();
+        let rename_emit = self.dispatch.clone();
+        let title_can_rename = interactive && s.query.is_empty() && s.category == super::model::ALL;
         overlay = overlay.child(panel).child(
             place(div(), box_rect(g.title))
+                .id("launcher-folder-title")
                 .occlude()
                 .flex()
                 .items_center()
                 .justify_center()
+                .debug_selector(|| "launcher-folder-title".into())
                 .child({
                     let mut title = Label::new(clip(&row.name, 512));
                     title.set_font_size(f64::from(folder::name_font(m)));
                     title.element(window, cx)
+                })
+                .on_click(move |_, _, cx| {
+                    if title_can_rename && !cx.has_active_drag() {
+                        rename_emit(
+                            Intent {
+                                pin,
+                                operation: Op::RequestRename(folder_id.clone()),
+                            },
+                            cx,
+                        );
+                    }
                 }),
         );
+
         if g.pages > 1 {
             let indicator_geometry =
                 IndicatorGeometry::at(g.indicator, f64::from(m.indicator_dot_size.max(1)), g.pages);
@@ -1102,9 +1354,192 @@ impl LauncherView {
     }
 }
 impl LauncherView {
+    fn render_rename(&self, m: &Metrics, w: &mut Window, cx: &mut Context<Self>) -> Div {
+        let s = &self.snapshot;
+        let root = if s.folder.is_some() {
+            self.render_folder(m, w, cx, false)
+        } else {
+            self.inert_root(m, w, cx)
+        };
+        let Some(p) = s.rename.as_ref() else {
+            return root;
+        };
+        let pin = s.pin;
+        let ticket = p.ticket();
+        let opened = p.pin();
+        let draft = self
+            .rename_field
+            .as_ref()
+            .filter(|d| &d.presentation == p && self.rename_valid(p, m, w, cx));
+        let theme = Theme::current(cx);
+        let title = s
+            .folder_projection()
+            .map(|(_, row)| folder_geometry(m, row.children.len(), w, cx).title);
+        let width = title
+            .map_or(320, |r| r.w.round() as i32)
+            .max(160)
+            .min(m.width.saturating_sub(12).max(1));
+        let height = 84.min(m.height.max(1));
+        let x = ((m.width - width) / 2).max(0);
+        let y = title
+            .map_or((m.height - height) / 2, |r| r.y.round() as i32)
+            .clamp(0, (m.height - height).max(0));
+        let mut body = place(div(), Rect::new(x, y, width, height))
+            .id("launcher-rename-panel")
+            .occlude()
+            .overflow_hidden()
+            .p(px(6.))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .rounded(px(theme.medium_radius as f32))
+            .bg(gpui::Rgba::from(theme.second_background));
+        let mut actions = div().flex().items_center().justify_end().gap(px(4.));
+        let submitted = self
+            .rename_modal
+            .as_ref()
+            .filter(|modal| &modal.presentation == p)
+            .map_or_else(
+                || Rc::new(Cell::new(false)),
+                |modal| modal.submitted.clone(),
+            );
+        if let Some(draft) = draft {
+            body = body.child(
+                div()
+                    .debug_selector(|| "launcher-rename-input".into())
+                    .child(draft.frame.clone()),
+            );
+            let current = draft.input.read(cx);
+            let disabled = current.is_composing()
+                || !rename::valid_name(current.value().as_str())
+                || submitted.get();
+            actions = actions.child(
+                div()
+                    .debug_selector(|| "launcher-rename-apply".into())
+                    .child(
+                        controls::button_with_state(
+                            "launcher-rename-apply",
+                            "Apply",
+                            disabled,
+                            w,
+                            cx,
+                        )
+                        .on_click(cx.listener(move |view, _, w, cx| {
+                            let Some(draft) = view.rename_field.as_ref() else {
+                                return;
+                            };
+                            if cx.has_active_drag()
+                                || view.snapshot.pin != pin
+                                || draft.presentation.ticket() != ticket
+                                || draft.presentation.pin() != opened
+                                || view.snapshot.rename.as_ref() != Some(&draft.presentation)
+                                || !view.rename_valid(&draft.presentation, &view.metrics(w), w, cx)
+                            {
+                                return;
+                            }
+                            let state = draft.input.read(cx);
+                            let name = state.value().to_string();
+                            if state.is_composing()
+                                || !rename::valid_name(&name)
+                                || draft.submitted.replace(true)
+                            {
+                                return;
+                            }
+                            let folder = draft.presentation.folder().to_owned();
+                            cx.notify();
+                            (view.dispatch)(
+                                Intent {
+                                    pin,
+                                    operation: Op::RenameApply {
+                                        ticket,
+                                        opened,
+                                        folder,
+                                        name,
+                                    },
+                                },
+                                cx,
+                            );
+                        })),
+                    ),
+            );
+        } else {
+            body = body.child(label("Rename unavailable", w, cx));
+        }
+        let current_submit = submitted.clone();
+        actions = actions.child(
+            div()
+                .debug_selector(|| "launcher-rename-cancel".into())
+                .child(
+                    controls::button_with_state(
+                        "launcher-rename-cancel",
+                        "Cancel",
+                        submitted.get(),
+                        w,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        if view.snapshot.pin != pin
+                            || view
+                                .snapshot
+                                .rename
+                                .as_ref()
+                                .is_none_or(|p| p.ticket() != ticket || p.pin() != opened)
+                            || current_submit.replace(true)
+                        {
+                            return;
+                        }
+                        cx.notify();
+                        (view.dispatch)(
+                            Intent {
+                                pin,
+                                operation: Op::RenameCancel { ticket, opened },
+                            },
+                            cx,
+                        );
+                    })),
+                ),
+        );
+        // Explicit pointer Cancel may discard a draft. Escape first belongs
+        // to native IME when it is composing; blur never implicitly commits.
+        root.track_focus(&self.focus)
+            .on_key_down(cx.listener(move |view, event: &gpui::KeyDownEvent, _, cx| {
+                if view.snapshot.pin != pin
+                    || view
+                        .snapshot
+                        .rename
+                        .as_ref()
+                        .is_none_or(|p| p.ticket() != ticket || p.pin() != opened)
+                {
+                    return;
+                }
+                if event.keystroke.key == "escape"
+                    && !event.is_held
+                    && !event.keystroke.modifiers.modified()
+                    && view
+                        .rename_field
+                        .as_ref()
+                        .is_none_or(|d| !d.input.read(cx).is_composing())
+                    && !submitted.replace(true)
+                {
+                    cx.stop_propagation();
+                    cx.notify();
+                    (view.dispatch)(
+                        Intent {
+                            pin,
+                            operation: Op::RenameCancel { ticket, opened },
+                        },
+                        cx,
+                    );
+                }
+            }))
+            .child(div().absolute().size_full().occlude())
+            .child(body.child(actions))
+    }
+}
+impl LauncherView {
     fn wheel_frame(&self, m: &Metrics, w: &Window, cx: &App) -> Option<WheelFrame> {
         let s = &self.snapshot;
-        if !s.catalog_ready || s.menu.is_some() {
+        if !s.catalog_ready || s.menu.is_some() || s.rename.is_some() {
             return None;
         }
         if s.folder.is_some() {
@@ -1204,6 +1639,7 @@ impl LauncherView {
             move |view, event: &gpui::KeyDownEvent, w, cx| {
                 if view.snapshot.pin != pin
                     || view.snapshot.menu.is_some()
+                    || view.snapshot.rename.is_some()
                     || cx.has_active_drag()
                     || view.search.read(cx).is_composing()
                     || event.keystroke.modifiers.modified()
@@ -1277,6 +1713,7 @@ impl LauncherView {
             }
             let now = cx.background_executor().now();
             if view.snapshot.menu.is_some()
+                || view.snapshot.rename.is_some()
                 || cx.has_active_drag()
                 || view.search.read(cx).is_composing()
             {
@@ -1320,7 +1757,10 @@ impl Render for LauncherView {
         if !self.snapshot.catalog_ready {
             self.wheel.revoke();
             wheel_frame = None;
-        } else if self.snapshot.menu.is_some() || cx.has_active_drag() {
+        } else if self.snapshot.menu.is_some()
+            || self.snapshot.rename.is_some()
+            || cx.has_active_drag()
+        {
             self.wheel.suspend(now);
             wheel_frame = None;
         } else if let Some(frame) = wheel_frame.as_ref() {
@@ -1330,6 +1770,10 @@ impl Render for LauncherView {
             }
         } else {
             self.wheel.revoke();
+        }
+        if self.snapshot.rename.is_some() {
+            self.sync_rename(window, cx);
+            return self.render_rename(&m, window, cx);
         }
         if self.snapshot.menu.is_some() {
             return self.render_menu(&m, window, cx).track_focus(&self.focus);
@@ -2461,5 +2905,413 @@ mod tests {
                 operation: Op::Page(1)
             }]
         );
+    }
+    #[gpui::test]
+    fn actual_local_folder_title_rename_ime_and_explicit_apply_once(cx: &mut TestAppContext) {
+        use crate::launcher::rename::{Frame as RenameFrame, Outcome, RenameOwner};
+        use gpui::EntityInputHandler;
+        cx.update(lawn_toolkit::ui::init);
+        let mut model = Model::new(Layout::default());
+        model.reconcile(vec![
+            InstalledApp {
+                id: "a".into(),
+                name: "A".into(),
+                ..Default::default()
+            },
+            InstalledApp {
+                id: "b".into(),
+                name: "B".into(),
+                ..Default::default()
+            },
+        ]);
+        let folder = model.create_folder("a", "Original").unwrap();
+        assert!(model.move_to_folder("b", &folder));
+        let pin = ViewPin {
+            context: ContextPin {
+                authority: 1,
+                session: 1,
+                output: 1,
+            },
+            context_revision: 1,
+            catalog: 2,
+            frame: 3,
+        };
+        let snapshot = Snapshot::from_model(
+            pin,
+            Style::Fullscreen(Margins::default()),
+            &model,
+            0,
+            None,
+            true,
+        )
+        .with_folder(folder.clone(), 0, None);
+        let emitted = Rc::new(RefCell::new(Vec::new()));
+        let capture = emitted.clone();
+        let (host, visual) = cx.add_window_view(move |w, cx| {
+            LauncherView::new(
+                snapshot,
+                Rc::new(move |e, _| capture.borrow_mut().push(e)),
+                w,
+                cx,
+            )
+        });
+        visual.simulate_accessibility_activation();
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        let title = visual.debug_bounds("launcher-folder-title").unwrap();
+        visual.simulate_click(
+            gpui::point(
+                title.left() + title.size.width / 2.,
+                title.top() + title.size.height / 2.,
+            ),
+            Modifiers::default(),
+        );
+        assert_eq!(
+            &*emitted.borrow(),
+            &[Intent {
+                pin,
+                operation: Op::RequestRename(folder.clone())
+            }]
+        );
+        let scope = MenuScope::Folder(folder.clone());
+        let visible = vec!["a".into(), "b".into()];
+        let f = RenameFrame {
+            pin,
+            scope: &scope,
+            visible: &visible,
+            title_visible: true,
+        };
+        let mut owner = RenameOwner::default();
+        let draft = owner.open(&model, &f, &folder).unwrap();
+        let ticket = draft.ticket();
+        let snapshot = Snapshot::from_model(
+            pin,
+            Style::Fullscreen(Margins::default()),
+            &model,
+            0,
+            None,
+            true,
+        )
+        .with_folder(folder.clone(), 0, None)
+        .with_rename(draft);
+        visual.update(|w, cx| host.update(cx, |v, cx| v.replace_snapshot(snapshot, w, cx)));
+        visual.update(|_, cx| {
+            let input = host.read(cx).rename_field.as_ref().unwrap().input.clone();
+            input.update(cx, |_, cx| {
+                cx.emit(InputEvent::PressEnter {
+                    secondary: false,
+                    shift: false,
+                })
+            });
+        });
+        assert_eq!(emitted.borrow().len(), 1); // no actual local editor focus
+        visual.update(|w, cx| {
+            let focus = host.read(cx).rename_focus_handle(cx).unwrap();
+            w.focus(&focus, cx);
+            w.draw(cx).clear(cx);
+        });
+        visual.update(|_, cx| {
+            let input = host.read(cx).rename_field.as_ref().unwrap().input.clone();
+            input.update(cx, |_, cx| {
+                cx.emit(InputEvent::PressEnter {
+                    secondary: true,
+                    shift: false,
+                });
+                cx.emit(InputEvent::PressEnter {
+                    secondary: false,
+                    shift: true,
+                });
+            });
+        });
+        assert_eq!(emitted.borrow().len(), 1);
+        visual.update(|w, cx| {
+            let input = host.read(cx).rename_field.as_ref().unwrap().input.clone();
+            input.update(cx, |state, cx| {
+                state.replace_and_mark_text_in_range(None, "仮", None, w, cx);
+                assert!(state.is_composing());
+                cx.emit(InputEvent::PressEnter {
+                    secondary: false,
+                    shift: false,
+                });
+            });
+        });
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        assert_eq!(emitted.borrow().len(), 1); // preedit Enter never commits
+        visual.update(|w, cx| {
+            let input = host.read(cx).rename_field.as_ref().unwrap().input.clone();
+            input.update(cx, |state, cx| {
+                state.unmark_text(w, cx);
+                state.set_value("Renamed", w, cx);
+            });
+        });
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        assert_eq!(emitted.borrow().len(), 1); // Change/blur never commits
+        let apply = visual.debug_bounds("launcher-rename-apply").unwrap();
+        let pos = gpui::point(
+            apply.left() + apply.size.width / 2.,
+            apply.top() + apply.size.height / 2.,
+        );
+        visual.simulate_click(pos, Modifiers::default());
+        visual.simulate_click(pos, Modifiers::default());
+        assert_eq!(emitted.borrow().len(), 2);
+        assert_eq!(
+            emitted.borrow().last(),
+            Some(&Intent {
+                pin,
+                operation: Op::RenameApply {
+                    ticket,
+                    opened: pin,
+                    folder: folder.clone(),
+                    name: "Renamed".into()
+                }
+            })
+        );
+        assert_eq!(
+            owner.apply(&mut model, &f, ticket, "Renamed"),
+            Outcome::Changed
+        );
+        assert_eq!(model.row(&folder).unwrap().name, "Renamed");
+    }
+    #[gpui::test]
+    fn stale_rename_modal_cancel_uses_original_ticket_and_current_pin(cx: &mut TestAppContext) {
+        use crate::launcher::rename::{Frame as RenameFrame, RenameOwner};
+        cx.update(lawn_toolkit::ui::init);
+        let mut model = Model::new(Layout::default());
+        model.reconcile(vec![InstalledApp {
+            id: "a".into(),
+            name: "A".into(),
+            ..Default::default()
+        }]);
+        let folder = model.create_folder("a", "Original").unwrap();
+        let old = ViewPin {
+            context: ContextPin {
+                authority: 1,
+                session: 1,
+                output: 1,
+            },
+            context_revision: 1,
+            catalog: 2,
+            frame: 3,
+        };
+        let current = ViewPin { frame: 4, ..old };
+        let scope = MenuScope::Folder(folder.clone());
+        let visible = vec!["a".into()];
+        let f = RenameFrame {
+            pin: old,
+            scope: &scope,
+            visible: &visible,
+            title_visible: true,
+        };
+        let mut owner = RenameOwner::default();
+        let draft = owner.open(&model, &f, &folder).unwrap();
+        let ticket = draft.ticket();
+        let snapshot = Snapshot::from_model(
+            current,
+            Style::Fullscreen(Margins::default()),
+            &model,
+            0,
+            None,
+            true,
+        )
+        .with_folder(folder.clone(), 0, None)
+        .with_rename(draft);
+        let emitted = Rc::new(RefCell::new(Vec::new()));
+        let capture = emitted.clone();
+        let (_, visual) = cx.add_window_view(move |w, cx| {
+            LauncherView::new(
+                snapshot,
+                Rc::new(move |e, _| capture.borrow_mut().push(e)),
+                w,
+                cx,
+            )
+        });
+        visual.simulate_accessibility_activation();
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(visual.debug_bounds("launcher-rename-apply").is_none());
+        let cancel = visual.debug_bounds("launcher-rename-cancel").unwrap();
+        visual.simulate_click(
+            gpui::point(
+                cancel.left() + cancel.size.width / 2.,
+                cancel.top() + cancel.size.height / 2.,
+            ),
+            Modifiers::default(),
+        );
+        assert_eq!(
+            &*emitted.borrow(),
+            &[Intent {
+                pin: current,
+                operation: Op::RenameCancel {
+                    ticket,
+                    opened: old
+                }
+            }]
+        );
+        assert!(owner.cancel(ticket, old));
+        let next = RenameFrame { pin: current, ..f };
+        let replacement = owner.open(&model, &next, &folder).unwrap();
+        assert!(!owner.cancel(ticket, old));
+        assert!(owner.cancel(replacement.ticket(), current));
+        assert_eq!(model.row(&folder).unwrap().name, "Original");
+    }
+    #[gpui::test]
+    fn same_pin_rename_geometry_aba_retires_editor_and_cancel_stays_one_shot(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::launcher::rename::{Frame as RenameFrame, RenameOwner};
+        cx.update(lawn_toolkit::ui::init);
+        let mut model = Model::new(Layout::default());
+        model.reconcile(vec![InstalledApp {
+            id: "a".into(),
+            name: "A".into(),
+            ..Default::default()
+        }]);
+        let folder = model.create_folder("a", "Original").unwrap();
+        let pin = ViewPin {
+            context: ContextPin {
+                authority: 1,
+                session: 1,
+                output: 1,
+            },
+            context_revision: 1,
+            catalog: 2,
+            frame: 3,
+        };
+        let scope = MenuScope::Folder(folder.clone());
+        let visible = vec!["a".into()];
+        let f = RenameFrame {
+            pin,
+            scope: &scope,
+            visible: &visible,
+            title_visible: true,
+        };
+        let mut owner = RenameOwner::default();
+        let draft = owner.open(&model, &f, &folder).unwrap();
+        let ticket = draft.ticket();
+        let old_presentation = draft.clone();
+        let snapshot = Snapshot::from_model(
+            pin,
+            Style::Fullscreen(Margins::default()),
+            &model,
+            0,
+            None,
+            true,
+        )
+        .with_folder(folder.clone(), 0, None);
+        let emitted = Rc::new(RefCell::new(Vec::new()));
+        let capture = emitted.clone();
+        let (host, visual) = cx.add_window_view(move |w, cx| {
+            LauncherView::new(
+                snapshot,
+                Rc::new(move |e, _| capture.borrow_mut().push(e)),
+                w,
+                cx,
+            )
+        });
+        visual.simulate_accessibility_activation();
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        let original_size = visual.update(|w, _| w.bounds().size);
+        let snapshot = Snapshot::from_model(
+            pin,
+            Style::Fullscreen(Margins::default()),
+            &model,
+            0,
+            None,
+            true,
+        )
+        .with_folder(folder.clone(), 0, None)
+        .with_rename(draft);
+        visual.update(|w, cx| host.update(cx, |v, cx| v.replace_snapshot(snapshot, w, cx)));
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(visual.debug_bounds("launcher-rename-apply").is_some());
+        let old_input =
+            visual.update(|_, cx| host.read(cx).rename_field.as_ref().unwrap().input.clone());
+        visual.simulate_resize(gpui::size(px(500.), px(400.)));
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(visual.debug_bounds("launcher-rename-apply").is_none());
+        visual.simulate_resize(original_size);
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(visual.debug_bounds("launcher-rename-apply").is_none());
+        visual.update(|w, cx| {
+            old_input.update(cx, |state, cx| {
+                state.set_value("Stale", w, cx);
+                cx.emit(InputEvent::PressEnter {
+                    secondary: false,
+                    shift: false,
+                });
+            });
+        });
+        assert!(emitted.borrow().is_empty());
+        let cancel = visual.debug_bounds("launcher-rename-cancel").unwrap();
+        let point = gpui::point(
+            cancel.left() + cancel.size.width / 2.,
+            cancel.top() + cancel.size.height / 2.,
+        );
+        visual.simulate_click(point, Modifiers::default());
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        visual.simulate_click(point, Modifiers::default());
+        assert_eq!(
+            &*emitted.borrow(),
+            &[Intent {
+                pin,
+                operation: Op::RenameCancel {
+                    ticket,
+                    opened: pin
+                }
+            }]
+        );
+        assert!(owner.cancel(ticket, pin));
+        let base = Snapshot::from_model(
+            pin,
+            Style::Fullscreen(Margins::default()),
+            &model,
+            0,
+            None,
+            true,
+        )
+        .with_folder(folder.clone(), 0, None);
+        visual.update(|w, cx| host.update(cx, |v, cx| v.replace_snapshot(base.clone(), w, cx)));
+        visual.update(|w, cx| {
+            host.update(cx, |v, cx| {
+                v.replace_snapshot(base.clone().with_rename(old_presentation), w, cx)
+            })
+        });
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(visual.debug_bounds("launcher-rename-apply").is_none());
+        let replacement = owner.open(&model, &f, &folder).unwrap();
+        let replacement_ticket = replacement.ticket();
+        visual.update(|w, cx| {
+            host.update(cx, |v, cx| {
+                v.replace_snapshot(base.with_rename(replacement), w, cx)
+            })
+        });
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(visual.debug_bounds("launcher-rename-apply").is_some());
+        assert_eq!(model.row(&folder).unwrap().name, "Original");
+        visual.update(|w, cx| {
+            let field = host.read(cx).rename_field.as_ref().unwrap().input.clone();
+            field.update(cx, |state, cx| state.set_value("Keyboard", w, cx));
+            let focus = host.read(cx).rename_focus_handle(cx).unwrap();
+            w.focus(&focus, cx);
+            w.draw(cx).clear(cx);
+        });
+        visual.simulate_keystrokes("enter");
+        visual.simulate_keystrokes("enter");
+        assert_eq!(emitted.borrow().len(), 2);
+        assert_eq!(
+            emitted.borrow().last(),
+            Some(&Intent {
+                pin,
+                operation: Op::RenameApply {
+                    ticket: replacement_ticket,
+                    opened: pin,
+                    folder: folder.clone(),
+                    name: "Keyboard".into()
+                }
+            })
+        );
+        assert_eq!(
+            owner.apply(&mut model, &f, replacement_ticket, "Keyboard"),
+            crate::launcher::rename::Outcome::Changed
+        );
+        assert_eq!(model.row(&folder).unwrap().name, "Keyboard");
     }
 }
