@@ -98,7 +98,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install pinned Rust and signed stock Wayland build dependencies
+      - name: Install pinned Rust and signed stock Wayland and test build dependencies
         shell: bash
         timeout-minutes: 25
         run: |
@@ -108,10 +108,10 @@ jobs:
           cargo +1.100.1 --version
           apt_options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=45 -o Acquire::https::Timeout=45)
           sudo apt-get "${apt_options[@]}" update
-          # Same stock font/Wayland/render build prerequisites as the
-          # Launcher CI; X11-specific SDK packages are not needed by this
-          # Wayland-only graph. No compositor, portal or desktop service start.
-          sudo apt-get "${apt_options[@]}" install -y --no-install-recommends build-essential binutils pkg-config libfontconfig-dev libfreetype-dev fonts-dejavu-core fontconfig libxkbcommon-dev libwayland-dev libudev-dev libgl-dev libegl-dev libvulkan1 dbus-daemon
+          # Upstream GPUI 0.1.24 test-support includes wayland and x11.
+          # Match the proven Launcher CI SDK for compiling test support.
+          # No X server, XWayland, compositor, portal or desktop service start.
+          sudo apt-get "${apt_options[@]}" install -y --no-install-recommends build-essential binutils pkg-config libfontconfig-dev libfreetype-dev fonts-dejavu-core fontconfig libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-xkb-dev libudev-dev libgl-dev libegl-dev libvulkan1 dbus-daemon
       - name: Fresh locked stock GPUI TestPlatform fixtures and lint
         shell: bash
         run: |
@@ -130,14 +130,23 @@ jobs:
           export DBUS_SYSTEM_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/no-system-bus"
           cargo +1.100.1 fmt --all --check
 
-          # Show exact public Toolkit and stock GPUI graph before compiling;
-          # fail closed on an accidental native-frame or GPUI X11 feature.
+          # Production (default normal/build edges, no dev or test features)
+          # must remain Wayland-only. TestPlatform's upstream test-support
+          # explicitly enables gpui/x11; it does not authorize an X backend.
+          cargo +1.100.1 tree --locked -e normal,build,features > "$scratch/production-graph.log"
+          grep -E 'gpui-fast v0[.]1[.]24([[:space:]]|$)' "$scratch/production-graph.log"
+          grep -F 'gpui-fast-platform feature "wayland"' "$scratch/production-graph.log"
+          if grep -E '(lawn-shell|lawn-toolkit|gpui-fast|gpui-fast-platform|gpui-fast-linux) feature "(native-frame-presentation|x11|test-support|gpui-test-support|ui-tests)"' "$scratch/production-graph.log"; then
+            echo 'Unexpected opt-in native-frame/X11/test feature in production graph' >&2
+            exit 1
+          fi
+          # Show the exact public Toolkit and stock test graph separately.
           cargo +1.100.1 tree --locked --features ui-tests,dbus-tests -e features -i lawn-toolkit | tee "$scratch/toolkit-graph.log"
           grep -E 'lawn-toolkit v0[.]1[.]0 .*#6ba55a86' "$scratch/toolkit-graph.log"
           cargo +1.100.1 tree --locked --features ui-tests,dbus-tests -e features > "$scratch/stock-graph.log"
           grep -E 'gpui-fast v0[.]1[.]24([[:space:]]|$)' "$scratch/stock-graph.log"
-          if grep -E '(lawn-shell|lawn-toolkit|gpui-fast|gpui-fast-platform|gpui-fast-linux) feature "(native-frame-presentation|x11)"' "$scratch/stock-graph.log"; then
-            echo 'Unexpected opt-in native-frame/X11 feature in stock validation' >&2
+          if grep -E '(lawn-shell|lawn-toolkit|gpui-fast|gpui-fast-platform|gpui-fast-linux) feature "native-frame-presentation"' "$scratch/stock-graph.log"; then
+            echo 'Unexpected opt-in native-frame feature in stock validation' >&2
             exit 1
           fi
           cargo +1.100.1 test --locked --features ui-tests,dbus-tests --lib --no-run 2>&1 | tee "$scratch/build.log"
