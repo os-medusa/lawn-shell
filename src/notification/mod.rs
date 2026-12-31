@@ -20,3 +20,5 @@ pub mod storage_lease;
 
 #[cfg(feature = "dbus")]
 pub mod service;
+
+pub mod admission;
