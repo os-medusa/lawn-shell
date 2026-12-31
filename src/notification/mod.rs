@@ -15,3 +15,5 @@ pub mod installed_apps;
 
 #[cfg(feature = "dbus")]
 pub mod coordinator;
+
+pub mod storage_lease;
