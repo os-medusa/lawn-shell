@@ -226,6 +226,99 @@ fn partial_shift_preserves_degenerate_and_clamped_previous_drafts() {
 }
 
 #[test]
+fn partial_space_moves_draft_and_anchor_then_resumes_resize() {
+    let bounds = rect(0, 0, 1000, 800);
+    let mut drag = PartialDrag::new(bounds, Point { x: 400, y: 300 }).unwrap();
+    assert_eq!(
+        drag.update(Point { x: 500, y: 350 }, false, false),
+        Some(rect(400, 300, 100, 50))
+    );
+    drag.set_space(true);
+    assert!(drag.space_held());
+    assert_eq!(
+        drag.update(Point { x: 530, y: 370 }, true, true),
+        Some(rect(430, 320, 100, 50))
+    );
+    assert_eq!(
+        drag.update(Point { x: 550, y: 380 }, false, false),
+        Some(rect(450, 330, 100, 50))
+    );
+    drag.set_space(false);
+    assert!(!drag.space_held());
+    assert_eq!(
+        drag.update(Point { x: 580, y: 410 }, false, false),
+        Some(rect(450, 330, 130, 80))
+    );
+}
+
+#[test]
+fn partial_space_preserves_existing_shift_lock_and_rejects_outside_target() {
+    let bounds = rect(0, 0, 1000, 800);
+    let mut drag = PartialDrag::new(bounds, Point { x: 400, y: 300 }).unwrap();
+    assert_eq!(
+        drag.update(Point { x: 500, y: 350 }, false, false),
+        Some(rect(400, 300, 100, 50))
+    );
+    assert_eq!(
+        drag.update(Point { x: 520, y: 360 }, false, true),
+        Some(rect(400, 300, 120, 50))
+    );
+    drag.set_space(true);
+    assert_eq!(
+        drag.update(Point { x: 550, y: 380 }, false, false),
+        Some(rect(430, 320, 120, 50))
+    );
+    drag.set_space(false);
+    assert_eq!(
+        drag.update(Point { x: 600, y: 380 }, false, true),
+        Some(rect(430, 300, 170, 50))
+    );
+
+    let bounds = rect(-1000, 0, 1000, 800);
+    let mut drag = PartialDrag::new(bounds, Point { x: -900, y: 100 }).unwrap();
+    assert_eq!(
+        drag.update(Point { x: -800, y: 150 }, true, false),
+        Some(rect(-1000, 50, 200, 100))
+    );
+    drag.set_space(true);
+    let outside = drag.update(Point { x: -1000, y: 150 }, false, false).unwrap();
+    assert_eq!(outside, rect(-1200, 50, 200, 100));
+    assert!(outside.intersect(bounds).is_none());
+    let mut ui = CaptureUi::default();
+    assert!(ui.observe_host(host(1, [true; 6])));
+    assert!(ui.start_partial(false));
+    assert!(ui.finish_drag(outside, 0).is_none());
+    assert!(ui.selection().is_none());
+    assert!(matches!(ui.phase(), Phase::Editing));
+}
+
+#[test]
+fn partial_space_unrepresentable_translation_retires_the_drag() {
+    let bounds = rect(i32::MAX - 1000, 0, 1000, 800);
+    let anchor = Point {
+        x: i32::MAX - 500,
+        y: 100,
+    };
+    let mut drag = PartialDrag::new(bounds, anchor).unwrap();
+    assert!(
+        drag.update(
+            Point {
+                x: i32::MAX - 400,
+                y: 200,
+            },
+            false,
+            false
+        )
+        .is_some()
+    );
+    drag.set_space(true);
+    assert_eq!(drag.update(Point { x: i32::MIN, y: 200 }, false, false), None);
+    assert!(!drag.space_held());
+    drag.set_space(false);
+    assert_eq!(drag.update(anchor, false, false), None);
+}
+
+#[test]
 fn partial_region_auto_confirms_and_center_clips_to_exact_output() {
     let mut ui = CaptureUi::default();
     assert!(ui.observe_host(host(1, [true; 6])));

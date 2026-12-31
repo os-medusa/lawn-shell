@@ -3,8 +3,9 @@
 //! This is a local fixture/host view; it never creates a capture backend.
 use super::model::*;
 use gpui::{
-    App, Bounds, Div, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
-    Point as GPoint, StatefulInteractiveElement, Styled, Window, canvas, div, px, svg,
+    App, Bounds, Div, FocusHandle, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    Pixels, Point as GPoint, StatefulInteractiveElement, Styled, Subscription, Window, canvas, div,
+    px, svg,
 };
 use lawn_toolkit::ui::{
     color_id::ColorId, color_provider::ColorProvider, controls, label::Label, theme::Theme,
@@ -406,6 +407,8 @@ pub struct PreviewState {
     context: Option<PreviewContext>,
     bounds: Option<Bounds<Pixels>>,
     gesture: Option<Gesture>,
+    focus: Option<FocusHandle>,
+    focus_out: Option<Subscription>,
 }
 impl PreviewState {
     fn record_bounds(&mut self, context: PreviewContext, bounds: Bounds<Pixels>) {
@@ -420,6 +423,34 @@ impl PreviewState {
             return None;
         }
         self.gesture.take()
+    }
+
+    fn retire_unfocused(
+        &mut self,
+        context: PreviewContext,
+        focus: &FocusHandle,
+        window: &Window,
+    ) -> bool {
+        self.context == Some(context)
+            && self.focus.as_ref() == Some(focus)
+            && !focus.is_focused(window)
+            && self.take_gesture(context).is_some()
+    }
+
+    fn set_space(&mut self, context: PreviewContext, held: bool, repeat: bool) -> bool {
+        if self.context != Some(context) {
+            return false;
+        }
+        let Some(gesture) = self.gesture.as_mut().filter(|g| g.ctx == context) else {
+            return false;
+        };
+        let Some(partial) = gesture.partial.as_mut() else {
+            return false;
+        };
+        if !repeat {
+            partial.set_space(held);
+        }
+        true
     }
 }
 fn preview_context(ui: &CaptureUi) -> Option<PreviewContext> {
@@ -462,6 +493,8 @@ pub fn selection_preview(
         state.context = None;
         state.bounds = None;
         state.gesture = None;
+        state.focus = None;
+        state.focus_out = None;
         return div()
             .w(px(420.))
             .h(px(240.))
@@ -475,14 +508,18 @@ pub fn selection_preview(
                     .element(w, cx),
             );
     };
-    {
+    let focus = {
         let mut state = retained.borrow_mut();
         if state.context != Some(context) {
             state.context = Some(context);
             state.bounds = None;
             state.gesture = None;
+            state.focus_out = None;
+            state.focus = (context.enabled && context.style == Style::Partial)
+                .then(|| cx.focus_handle());
         }
-    }
+        state.focus.clone()
+    };
     let output = context.bounds;
     let scale = (420. / f64::from(output.width)).min(240. / f64::from(output.height));
     let width = f64::from(output.width) * scale;
@@ -548,7 +585,7 @@ pub fn selection_preview(
     let up = retained.clone();
     let out = retained.clone();
     preview = preview
-        .on_mouse_down(MouseButton::Left, move |event, w, _| {
+        .on_mouse_down(MouseButton::Left, move |event, w, cx| {
             let mut s = down.borrow_mut();
             if s.context != Some(context) {
                 return;
@@ -572,7 +609,26 @@ pub fn selection_preview(
                 },
                 draft: original,
             });
+            let focus = s.focus.clone();
+            let subscribe = s.focus_out.is_none();
             drop(s);
+            if let Some(focus) = focus {
+                if subscribe {
+                    let weak = Rc::downgrade(&down);
+                    let lost_focus = focus.clone();
+                    let subscription = w.on_focus_out(&focus, cx, move |_, w, _| {
+                        if let Some(retained) = weak.upgrade()
+                            && retained.borrow_mut().retire_unfocused(context, &lost_focus, w)
+                        {
+                            w.refresh();
+                        }
+                    });
+                    down.borrow_mut().focus_out = Some(subscription);
+                }
+                // Only an explicit pointer press in this enabled Partial
+                // preview gives its own local element focus, never global focus.
+                focus.focus(w, cx);
+            }
             w.refresh();
         })
         .on_mouse_move(move |event, w, _| {
@@ -583,6 +639,14 @@ pub fn selection_preview(
             let Some(mut g) = s.gesture.filter(|g| g.ctx == context) else {
                 return;
             };
+            if context.style == Style::Partial
+                && !s.focus.as_ref().is_some_and(|f| f.is_focused(w))
+            {
+                let _ = s.take_gesture(context);
+                drop(s);
+                w.refresh();
+                return;
+            }
             let Some(p) = s
                 .bounds
                 .and_then(|b| logical_point(b, output, event.position))
@@ -608,6 +672,13 @@ pub fn selection_preview(
             let Some(g) = s.take_gesture(context) else {
                 return;
             };
+            if context.style == Style::Partial
+                && !s.focus.as_ref().is_some_and(|f| f.is_focused(w))
+            {
+                drop(s);
+                w.refresh();
+                return;
+            }
             let draft = if context.style == Style::Partial {
                 // The source commits the last moved partial draft, not a
                 // new geometry inferred from release modifiers or position.
@@ -628,6 +699,32 @@ pub fn selection_preview(
                 w.refresh();
             }
         });
+    if let Some(focus) = focus {
+        let press = retained.clone();
+        let release = retained.clone();
+        let down_focus = focus.clone();
+        let up_focus = focus.clone();
+        preview = preview
+            .track_focus(&focus)
+            .on_key_down(move |event, w, cx| {
+                if event.keystroke.key == "space"
+                    && down_focus.is_focused(w)
+                    && press.borrow_mut().set_space(context, true, event.is_held)
+                {
+                    cx.stop_propagation();
+                }
+            })
+            .on_key_up(move |event, w, cx| {
+                if event.keystroke.key == "space"
+                    && up_focus.is_focused(w)
+                    && release.borrow_mut().set_space(context, false, false)
+                {
+                    cx.stop_propagation();
+                }
+            });
+    }
+    // Idle overlay Space toggles selection mode and repicks the native
+    // surface in the source; that requires the separate host focus contract.
     div().child(preview)
 }
 
