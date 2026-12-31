@@ -1,0 +1,101 @@
+name: Disposable Shell content feedback probe
+on:
+  workflow_dispatch:
+  push:
+    branches: [validation/lawn-native-content-probe]
+permissions:
+  contents: read
+jobs:
+  real-headless-content:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_BUILD_JOBS: '2'
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install exact Rust and signed headless/Wayland SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal
+          rustc +1.100.1 --version
+          apt_options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=45 -o Acquire::https::Timeout=45)
+          sudo apt-get "${apt_options[@]}" update
+          sudo apt-get "${apt_options[@]}" install -y --no-install-recommends \
+            sway wayland-utils wayland-protocols mesa-vulkan-drivers \
+            build-essential pkg-config libfontconfig-dev libfreetype-dev fonts-dejavu-core fontconfig \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev libx11-xcb-dev \
+            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-xkb-dev \
+            libudev-dev libgl-dev libegl-dev libvulkan1 libssl-dev libzstd-dev
+      - name: Build exact opt-in adapter and run real disposable headless fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          trial=$(mktemp -d "$RUNNER_TEMP/lawn-content.XXXXXXXX")
+          trap 'rm -rf -- "$trial"' EXIT
+          mkdir "$trial/shell" "$trial/archives"
+          git archive HEAD | tar -xf - -C "$trial/shell"
+          git init -q "$trial/toolkit"
+          git -C "$trial/toolkit" fetch --depth=1 --no-tags https://github.com/os-medusa/lawn-toolkit.git 6ba55a86d25c2b543159d9a282ab04f44f428304
+          git -C "$trial/toolkit" checkout --detach FETCH_HEAD
+          test "$(git -C "$trial/toolkit" rev-parse HEAD)" = 6ba55a86d25c2b543159d9a282ab04f44f428304
+          test "$(git -C "$trial/toolkit" rev-parse HEAD^{tree})" = 2036176b6c3287fd3733d62b17f104908dd82785
+          cd "$trial/shell"
+          cp Cargo.lock "$trial/canonical.Cargo.lock"
+          # Pure checker regression; not counted as native feedback evidence.
+          python3 -B tests/hosted-content-probe/test_trace_checker.py -v
+          export CARGO_TARGET_DIR="$trial/target"
+          cargo +1.100.1 fetch --locked --target x86_64-unknown-linux-gnu
+          for crate in gpui-fast gpui-fast-linux gpui-fast-wgpu; do
+            mapfile -t matches < <(find "${CARGO_HOME:-$HOME/.cargo}/registry/cache" -name "$crate-0.1.24.crate" -type f)
+            test "${#matches[@]}" -eq 1
+            cp "${matches[0]}" "$trial/archives/"
+          done
+          python3 "$trial/toolkit/scripts/prepare-gpui-presentation.py" "$trial/overlay" --archives "$trial/archives"
+          # Temporary-only binary target shares the actual private modules.
+          # No permanent feature, module export, CLI option, or mounting path.
+          cp tests/hosted-content-probe/hosted_content_probe.rs src/notification/hosted_content_probe.rs
+          printf '\nmod hosted_content_probe;\npub(crate) use hosted_content_probe::run as run_hosted_content_probe;\n' >> src/notification/mod.rs
+          printf 'include!("lib.rs");\nfn main() { notification::run_hosted_content_probe(); }\n' > src/hosted_content_probe_main.rs
+          python3 - <<'PY'
+          from pathlib import Path
+          cargo = Path("Cargo.toml")
+          old = cargo.read_text()
+          assert old.count("[package]\n") == 1 and "autolib" not in old
+          cargo.write_text(old.replace("[package]\n", "[package]\nautolib = false\n", 1) + '\n[[bin]]\nname = "lawn-shell-hosted-content-probe"\npath = "src/hosted_content_probe_main.rs"\n')
+          PY
+          cargo +1.100.1 --config "$trial/overlay/patch.toml" metadata --offline --format-version=1 --filter-platform x86_64-unknown-linux-gnu --features native-frame-presentation > "$trial/metadata.json"
+          python3 - "$trial/canonical.Cargo.lock" Cargo.lock <<'PY'
+          import sys, tomllib
+          def packages(path):
+              with open(path, "rb") as stream:
+                  rows = tomllib.load(stream)["package"]
+              result = {(row["name"], row["version"]): row for row in rows}
+              assert len(result) == len(rows), "duplicate package identity"
+              return result
+          old, new = map(packages, sys.argv[1:])
+          assert old.keys() == new.keys(), "unexpected package/version drift"
+          changed = {key for key in old if old[key] != new[key]}
+          assert changed == {(name, "0.1.24") for name in ("gpui-fast", "gpui-fast-linux", "gpui-fast-wgpu")}, changed
+          for key in changed:
+              assert old[key]["source"].startswith("registry+") and "checksum" in old[key]
+              assert new[key] == {k: v for k, v in old[key].items() if k not in ("source", "checksum")}, key
+          print("PASS exact three presentation overlay package identities; no dependency drift")
+          PY
+          cargo +1.100.1 --config "$trial/overlay/patch.toml" build --locked --offline --features native-frame-presentation --bin lawn-shell-hosted-content-probe
+          bash tests/hosted-content-probe/run.sh "$trial/target/debug/lawn-shell-hosted-content-probe" tests/hosted-content-probe/check_trace.py "$GITHUB_WORKSPACE/hosted-content-probe-logs"
+          cd "$GITHUB_WORKSPACE"
+          git diff --exit-code -- Cargo.toml Cargo.lock src
+      - name: Keep actual hosted test-compositor traces
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: lawn-shell-hosted-content-probe-traces
+          path: hosted-content-probe-logs/
+          retention-days: 3
