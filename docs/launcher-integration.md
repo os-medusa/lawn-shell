@@ -35,8 +35,9 @@ hook; Unicode fallback is not a claim of exact ICU search.
   locale, desktop visibility, bundle handling and exact entry identity there.
 - Preserve the existing standalone Launcher layout/preferences via a reviewed
   storage handoff and existing `src/config.rs` codec (layout/home path,
-  optimistic revisions and exclusive writer); no writes or new storage format
-  are introduced by this pure model. Folder and favorites layout is local state.
+  optimistic revisions and exclusive writer); the compatible local config codec is ported with directory locking and
+  optimistic byte/identity CAS. Production writes remain disabled until the
+  legacy writer handoff; synthetic temporary-directory tests only. Folder and favorites layout is local state.
 - Activation: typed one-shot current visible leaf/entry request only.
   The native adapter must verify actual current session, frame/input serial
   and installed entry revision before delegating to the existing desktop
@@ -52,8 +53,8 @@ hook; Unicode fallback is not a claim of exact ICU search.
 Source provenance: original Cutefish BSD-3-Clause notice and Lawn launcher
 adaptations retained in module headers; existing `LICENSES/Cutefish-BSD-3-Clause.txt`
 is byte-identical to lawn-launcher LICENSE. The folder geometry file preserves
-its Sacha Grandcolas/Medusa OS contributor notices. No MIT catalog code
-or standalone provider/process code has been imported.
+its Sacha Grandcolas/Medusa OS contributor notices. MIT license retained in LICENSES/Medusa-MIT.txt for the config codec;
+no MIT catalog or standalone provider/process code has been imported.
 
 The internal GPUI view is now present as synthetic stock Toolkit projection:
 Classic and FullScreen composition, current stable selection and typed local

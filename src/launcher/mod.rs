@@ -4,6 +4,7 @@
 //! of the shared Toolkit renderer and verified desktop activation adapter.
 //! Source: os-medusa/lawn-launcher 543924e46a8a50b5faa59fe6758534d07fefe81b;
 //! original Cutefish BSD-3-Clause terms retained in LICENSES/Cutefish-BSD-3-Clause.txt.
+pub mod config;
 pub mod drag;
 pub mod folder;
 pub mod indicator;
