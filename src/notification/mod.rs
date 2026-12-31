@@ -46,3 +46,5 @@ pub mod thumbnails;
 
 #[cfg(feature = "gui")]
 pub mod frame_assets;
+
+pub mod group_clear;

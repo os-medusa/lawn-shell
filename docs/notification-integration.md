@@ -81,9 +81,13 @@ Toolkit `85f7dcd1fc710a57471da3f6140fc446ff237be4`, GPUI Fast 0.1.24.
   history generation and visible membership, not arbitrary stale indexes.
 - Collapsed group clear must arm and explicitly confirm the canonical current
   group from an actually visible trigger. A newly rendered confirmation
-  needs its own genuine frame/control receipt. It must not broaden ordinary
-  row removal to hidden arbitrary rows. The current local UI only dismisses
-  the lead row; focused Escape is fixture-tested, not live input validation.
+  needs its own genuine frame/control receipt. The local one-shot
+  `GroupClearReview` verifies the exact current collapsed target; it does
+  not authorize queued deletion. The serial worker must still revalidate the
+  current center admission, scoped lifecycle and history generation before
+  mutation. Ordinary row removal must not admit arbitrary hidden rows.
+  The current local UI only dismisses the lead row; focused Escape is
+  fixture-tested, not live input validation.
 - DND and persistence changes use current settings and acknowledge only
   committed effects. Emit each causal close/action/settings signal once.
   Never infer sender identity from rendering metadata or load untrusted
