@@ -269,3 +269,36 @@ fn invalid_duplicate_projection_never_begins_or_commits() {
     );
     assert_eq!(ids(&m), ["a", "b", "c", "d"]);
 }
+
+#[test]
+fn recreated_drag_owner_same_frame_never_accepts_old_release() {
+    let mut m = fixture();
+    let root = Scope::Root;
+    let visible = ids(&m);
+    let f = Frame {
+        pin: pin(1),
+        scope: &root,
+        visible: &visible,
+    };
+    let mut d = DragSession::default();
+    let old = d.begin(&mut m, &f, "a").unwrap();
+    assert_eq!(d.revoke(&mut m), Effect::RolledBack);
+    drop(d);
+    let mut replacement = DragSession::default();
+    let next = replacement.begin(&mut m, &f, "a").unwrap();
+    assert_ne!(old, next);
+    assert_eq!(replacement.cancel(&mut m, old), Effect::None);
+    assert_eq!(
+        replacement.drop_at(
+            &mut m,
+            old,
+            &f,
+            DropTarget::Merge("b".into()),
+            Instant::now(),
+            "New Folder"
+        ),
+        Effect::None
+    );
+    assert!(m.has_active_reorder());
+    assert_eq!(replacement.cancel(&mut m, next), Effect::RolledBack);
+}

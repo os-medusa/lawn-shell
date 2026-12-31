@@ -10,10 +10,17 @@ use super::{
     menu::Scope,
     model::{Model, Row},
 };
-use std::{collections::BTreeSet, time::Instant};
+use std::{
+    collections::BTreeSet,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Instant,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Ticket(u64);
+pub struct Ticket {
+    owner: u64,
+    serial: u64,
+}
 pub struct Frame<'a> {
     pub pin: ViewPin,
     pub scope: &'a Scope,
@@ -38,10 +45,23 @@ struct Active {
     timing: DragTiming,
     needs_new_frame: bool,
 }
-#[derive(Default)]
+static NEXT_DRAG_OWNER: AtomicU64 = AtomicU64::new(1);
 pub struct DragSession {
+    owner: u64,
     high: u64,
     active: Option<Active>,
+}
+impl Default for DragSession {
+    fn default() -> Self {
+        let owner = NEXT_DRAG_OWNER
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .unwrap_or(0);
+        Self {
+            owner,
+            high: 0,
+            active: None,
+        }
+    }
 }
 fn rows(model: &Model, scope: &Scope) -> Vec<Row> {
     match scope {
@@ -116,10 +136,18 @@ fn reorder(model: &mut Model, a: &Active, target: &str) -> bool {
 }
 impl DragSession {
     pub fn begin(&mut self, model: &mut Model, f: &Frame<'_>, id: &str) -> Option<Ticket> {
-        if self.active.is_some() || model.filtered() || !valid_frame(f) || !has_row(model, f, id) {
+        if self.owner == 0
+            || self.active.is_some()
+            || model.filtered()
+            || !valid_frame(f)
+            || !has_row(model, f, id)
+        {
             return None;
         }
-        let ticket = Ticket(self.high.checked_add(1)?);
+        let ticket = Ticket {
+            owner: self.owner,
+            serial: self.high.checked_add(1)?,
+        };
         let a = Active {
             ticket,
             pin: f.pin,
@@ -131,7 +159,7 @@ impl DragSession {
         if !source_current(model, &a) || !model.begin_reorder() {
             return None;
         }
-        self.high = ticket.0;
+        self.high = ticket.serial;
         self.active = Some(a);
         Some(ticket)
     }

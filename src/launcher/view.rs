@@ -6,6 +6,8 @@
 //! Current verified icon references share Toolkit theme lookup; unknown entries
 //! use stock embedded glyphs. Native drag/menu/activation remain later bindings.
 use super::{
+    drag::DropTarget,
+    drag_session::Ticket as DragTicket,
     folder::{self, BoxF, FolderGeometry},
     indicator::IndicatorGeometry,
     launch::ViewPin,
@@ -18,8 +20,9 @@ use super::{
 };
 use crate::application_icons::{self, DisplayIcons};
 use gpui::{
-    App, AppContext, Context, Div, Entity, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Window, div, px,
+    App, AppContext, Bounds, Context, Div, Entity, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Pixels, Point, Render, StatefulInteractiveElement, Styled, Subscription, Window,
+    div, px,
 };
 use lawn_toolkit::ui::{
     controls,
@@ -28,7 +31,11 @@ use lawn_toolkit::ui::{
     label::Label,
     theme::Theme,
 };
-use std::{rc::Rc, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Style {
@@ -70,6 +77,250 @@ pub struct Intent {
     pub operation: Op,
 }
 pub type Dispatch = Rc<dyn Fn(Intent, &mut App)>;
+/// Local GPUI gesture proposal only. Host-owned callback must verify the
+/// actual admitted frame and captured input before using DragSession.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DragBegin {
+    pub pin: ViewPin,
+    pub scope: MenuScope,
+    pub id: String,
+    pub visible: Vec<String>,
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DragMove {
+    pub ticket: DragTicket,
+    pub pin: ViewPin,
+    pub scope: MenuScope,
+    pub visible: Vec<String>,
+    pub target: DropTarget,
+}
+pub type BeginDrag = Rc<dyn Fn(DragBegin, &mut App) -> Option<DragTicket>>;
+pub type MoveDrag = Rc<dyn Fn(DragMove, &mut App)>;
+pub type CancelDrag = Rc<dyn Fn(DragTicket, &mut App)>;
+#[derive(Clone)]
+pub struct DragBridge {
+    pub begin: BeginDrag,
+    pub hover: MoveDrag,
+    pub drop_at: MoveDrag,
+    pub cancel: CancelDrag,
+}
+struct DragPayload {
+    pin: ViewPin,
+    scope: MenuScope,
+    id: String,
+    leaf: bool,
+    ticket: Rc<Cell<Option<DragTicket>>>,
+}
+struct DragBadge {
+    label: String,
+    _release: Subscription,
+}
+impl Render for DragBadge {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .rounded(px(6.))
+            .p(px(6.))
+            .bg(gpui::Rgba::from(Theme::current(cx).second_background))
+            .child(label(&self.label, w, cx))
+    }
+}
+#[derive(Default)]
+struct PaintedGrid {
+    bounds: Option<Bounds<Pixels>>,
+    tiles: Vec<PaintedTile>,
+}
+struct PaintedTile {
+    id: String,
+    slot: Option<Bounds<Pixels>>,
+    icon: Option<Bounds<Pixels>>,
+}
+type PaintGrid = Rc<RefCell<PaintedGrid>>;
+impl PaintedGrid {
+    fn visible(&self) -> Vec<String> {
+        self.tiles
+            .iter()
+            .filter(|t| {
+                self.bounds.zip(t.slot).is_some_and(|(grid, slot)| {
+                    slot.left() < grid.right()
+                        && slot.right() > grid.left()
+                        && slot.top() < grid.bottom()
+                        && slot.bottom() > grid.top()
+                })
+            })
+            .map(|t| t.id.clone())
+            .collect()
+    }
+    fn target(&self, payload: &DragPayload, scope: &MenuScope, point: Point<Pixels>) -> DropTarget {
+        if &payload.scope != scope || self.bounds.is_none_or(|b| !b.contains(&point)) {
+            return DropTarget::Outside;
+        }
+        let Some(tile) = self
+            .tiles
+            .iter()
+            .rev()
+            .find(|t| t.id != payload.id && t.slot.is_some_and(|b| b.contains(&point)))
+        else {
+            return DropTarget::Empty;
+        };
+        let Some(icon) = tile.icon else {
+            return DropTarget::Outside;
+        };
+        if *scope == MenuScope::Root && payload.leaf && icon.contains(&point) {
+            DropTarget::Merge(tile.id.clone())
+        } else {
+            DropTarget::Reorder(tile.id.clone())
+        }
+    }
+}
+fn grid_marker(grid: PaintGrid) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| (),
+        move |bounds, _, _, _| grid.borrow_mut().bounds = Some(bounds),
+    )
+    .absolute()
+    .left(px(0.))
+    .top(px(0.))
+    .size_full()
+}
+fn slot_marker(grid: PaintGrid, index: usize) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| (),
+        move |bounds, _, _, _| {
+            if let Some(t) = grid.borrow_mut().tiles.get_mut(index) {
+                t.slot = Some(bounds);
+            }
+        },
+    )
+    .absolute()
+    .left(px(0.))
+    .top(px(0.))
+    .size_full()
+}
+fn icon_marker(grid: PaintGrid, index: usize) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| (),
+        move |bounds, _, _, _| {
+            if let Some(t) = grid.borrow_mut().tiles.get_mut(index) {
+                t.icon = Some(bounds);
+            }
+        },
+    )
+    .absolute()
+    .left(px(0.))
+    .top(px(0.))
+    .size_full()
+}
+fn arm_tile_drag(
+    tile: controls::Button,
+    bridge: Option<&DragBridge>,
+    grid: PaintGrid,
+    source: DragPayload,
+    name: String,
+) -> controls::Button {
+    let Some(bridge) = bridge.cloned() else {
+        return tile;
+    };
+    tile.on_drag(source, move |payload, _, _, cx| {
+        if let Some(old) = payload.ticket.take() {
+            (bridge.cancel)(old, cx);
+        }
+        let visible = grid.borrow().visible();
+        let ticket = visible
+            .iter()
+            .any(|id| id == &payload.id)
+            .then(|| {
+                (bridge.begin)(
+                    DragBegin {
+                        pin: payload.pin,
+                        scope: payload.scope.clone(),
+                        id: payload.id.clone(),
+                        visible,
+                    },
+                    cx,
+                )
+            })
+            .flatten();
+        // The callback owns exactly the returned local ticket. A late old
+        // avatar release must never read/cancel a newly assigned ticket.
+        payload.ticket.set(ticket);
+        let cell = payload.ticket.clone();
+        let cancel = bridge.cancel.clone();
+        let name = name.clone();
+        cx.new(|cx| DragBadge {
+            label: name,
+            _release: cx.on_release(move |_, cx| {
+                if let Some(ticket) = ticket {
+                    if cell.get() == Some(ticket) {
+                        cell.set(None);
+                    }
+                    cancel(ticket, cx);
+                }
+            }),
+        })
+    })
+}
+fn bind_drag_grid(
+    root: Div,
+    bridge: Option<&DragBridge>,
+    pin: ViewPin,
+    scope: MenuScope,
+    grid: PaintGrid,
+) -> Div {
+    let Some(bridge) = bridge.cloned() else {
+        return root;
+    };
+    let hover_grid = grid.clone();
+    let hover_scope = scope.clone();
+    let hover = bridge.hover.clone();
+    root.on_drag_move::<DragPayload>(move |event, _, cx| {
+        let Some(payload) = event.dragged_item().downcast_ref::<DragPayload>() else {
+            return;
+        };
+        let Some(ticket) = payload.ticket.get() else {
+            return;
+        };
+        let (target, visible) = {
+            let grid = hover_grid.borrow();
+            (
+                grid.target(payload, &hover_scope, event.event.position),
+                grid.visible(),
+            )
+        };
+        hover(
+            DragMove {
+                ticket,
+                pin,
+                scope: hover_scope.clone(),
+                visible,
+                target,
+            },
+            cx,
+        );
+    })
+    .on_drop(move |payload: &DragPayload, w, cx| {
+        let Some(ticket) = payload.ticket.take() else {
+            return;
+        };
+        let (target, visible) = {
+            let grid = grid.borrow();
+            (
+                grid.target(payload, &scope, w.mouse_position()),
+                grid.visible(),
+            )
+        };
+        (bridge.drop_at)(
+            DragMove {
+                ticket,
+                pin,
+                scope: scope.clone(),
+                visible,
+                target,
+            },
+            cx,
+        );
+        cx.stop_propagation();
+    })
+}
 
 /// One model snapshot. The owning host projects rows from the current trusted
 /// catalog; frame receipt and input admission stay independent of rendering.
@@ -191,6 +442,7 @@ pub struct LauncherView {
     search_frame: Entity<FieldFrame<InputMode>>,
     dispatch: Dispatch,
     _search_subscription: Subscription,
+    drag_bridge: Option<DragBridge>,
 }
 impl LauncherView {
     pub fn new(
@@ -251,7 +503,15 @@ impl LauncherView {
             search_frame,
             dispatch,
             _search_subscription: subscription,
+            drag_bridge: None,
         }
+    }
+    /// No drag owner is installed by default. Actual native capture and
+    /// frame admission remain a host requirement; fixtures may attach a
+    /// local model-only bridge without any real surface authority.
+    pub fn with_drag_bridge(mut self, bridge: DragBridge) -> Self {
+        self.drag_bridge = Some(bridge);
+        self
     }
     /// Host refreshes the exact model projection. No focus is claimed here;
     /// the native frame admission adapter must reject callbacks for pending
@@ -635,6 +895,17 @@ impl LauncherView {
         let start = page.saturating_mul(g.capacity);
         let end = start.saturating_add(g.capacity).min(row.children.len());
         let children = &row.children[start..end];
+        let drag_bridge = self
+            .drag_bridge
+            .as_ref()
+            .filter(|_| interactive && s.query.is_empty() && s.category == super::model::ALL);
+        let painted = PaintGrid::default();
+        let grid_rect = BoxF::new(
+            g.grid.x - g.panel.x,
+            g.grid.y - g.panel.y,
+            g.grid.w,
+            g.grid.h,
+        );
         let mut panel = place(div(), box_rect(g.panel))
             .id("launcher-folder-panel")
             .occlude()
@@ -642,6 +913,10 @@ impl LauncherView {
             .rounded(px((f64::from(m.icon_size) * 0.3).round() as f32))
             .bg(gpui::Rgba::from(theme.second_background))
             .debug_selector(|| "launcher-folder-panel".into());
+        if drag_bridge.is_some() {
+            panel =
+                panel.child(place(div(), box_rect(grid_rect)).child(grid_marker(painted.clone())));
+        }
         for (i, child) in children.iter().enumerate() {
             let slot = g.cell(m, i, 0.);
             if slot.right() <= 0.
@@ -656,6 +931,25 @@ impl LauncherView {
             let folder_id = f.id.clone();
             let app = child.id.clone();
             let id = app.clone();
+            let drag_index = {
+                let mut p = painted.borrow_mut();
+                let i = p.tiles.len();
+                p.tiles.push(PaintedTile {
+                    id: app.clone(),
+                    slot: None,
+                    icon: None,
+                });
+                i
+            };
+            let icon_id = child.id.clone();
+            let mut icon = div()
+                .relative()
+                .size(px(m.icon_size.max(1) as f32))
+                .debug_selector(move || format!("launcher-drag-icon-{icon_id}"))
+                .child(leaf_icon(s, child, m.icon_size, window, cx));
+            if drag_bridge.is_some() {
+                icon = icon.child(icon_marker(painted.clone(), drag_index));
+            }
             let menu_target = MenuTarget::Item {
                 scope: MenuScope::Folder(f.id.clone()),
                 id: app.clone(),
@@ -686,7 +980,7 @@ impl LauncherView {
                 .gap(px(m.cell_spacing.max(0) as f32))
                 .accessibility_label(child.name.clone())
                 .aria_selected(f.selected.as_ref() == Some(&app))
-                .child(leaf_icon(s, child, m.icon_size, window, cx))
+                .child(icon)
                 .child(label(&child.name, window, cx))
                 .on_click(move |_, _, cx| {
                     emit(
@@ -700,11 +994,26 @@ impl LauncherView {
                         cx,
                     )
                 });
-            panel = panel.child(
-                place(div(), box_rect(rect))
-                    .debug_selector(move || format!("launcher-folder-leaf-{id}"))
-                    .child(tile),
+            let tile = arm_tile_drag(
+                tile,
+                drag_bridge,
+                painted.clone(),
+                DragPayload {
+                    pin,
+                    scope: MenuScope::Folder(f.id.clone()),
+                    id: child.id.clone(),
+                    leaf: true,
+                    ticket: Rc::new(Cell::new(None)),
+                },
+                child.name.clone(),
             );
+            let mut wrapper = place(div(), box_rect(rect))
+                .debug_selector(move || format!("launcher-folder-leaf-{id}"))
+                .child(tile);
+            if drag_bridge.is_some() {
+                wrapper = wrapper.child(slot_marker(painted.clone(), drag_index));
+            }
+            panel = panel.child(wrapper);
         }
         overlay = overlay.child(panel).child(
             place(div(), box_rect(g.title))
@@ -770,7 +1079,13 @@ impl LauncherView {
                 );
             }
         }
-        root.child(overlay)
+        bind_drag_grid(
+            root.child(overlay),
+            drag_bridge,
+            pin,
+            MenuScope::Folder(f.id.clone()),
+            painted,
+        )
     }
 }
 impl Render for LauncherView {
@@ -854,6 +1169,14 @@ impl Render for LauncherView {
                         .child(self.search_frame.clone()),
                 ),
         );
+        let drag_bridge = self
+            .drag_bridge
+            .as_ref()
+            .filter(|_| s.catalog_ready && s.query.is_empty() && s.category == super::model::ALL);
+        let painted = PaintGrid::default();
+        if drag_bridge.is_some() {
+            root = root.child(place(div(), m.grid_area).child(grid_marker(painted.clone())));
+        }
         if !s.catalog_ready || s.rows.is_empty() {
             root = root.child(
                 place(div(), m.grid_area)
@@ -881,6 +1204,25 @@ impl Render for LauncherView {
                 };
                 let title = clip(&row.name, 512).to_string();
                 let badge = row.new_installed;
+                let drag_index = {
+                    let mut p = painted.borrow_mut();
+                    let i = p.tiles.len();
+                    p.tiles.push(PaintedTile {
+                        id: row.id.clone(),
+                        slot: None,
+                        icon: None,
+                    });
+                    i
+                };
+                let icon_id = row.id.clone();
+                let mut icon = div()
+                    .relative()
+                    .size(px(m.icon_size.max(1) as f32))
+                    .debug_selector(move || format!("launcher-drag-icon-{icon_id}"))
+                    .child(row_icon(s, row, m.icon_size, window, cx));
+                if drag_bridge.is_some() {
+                    icon = icon.child(icon_marker(painted.clone(), drag_index));
+                }
                 let menu_target = MenuTarget::Item {
                     scope: MenuScope::Root,
                     id: row.id.clone(),
@@ -910,7 +1252,7 @@ impl Render for LauncherView {
                     .size_full()
                     .accessibility_label(title.clone())
                     .aria_selected(s.selected.as_ref() == Some(&row.id))
-                    .child(row_icon(s, row, m.icon_size, window, cx))
+                    .child(icon)
                     .child(label(&title, window, cx))
                     .on_click(move |_, _, cx| {
                         emit(
@@ -924,12 +1266,27 @@ impl Render for LauncherView {
                 if badge {
                     tile = tile.child(label("New", window, cx));
                 }
-                let id = row.id.clone();
-                root = root.child(
-                    place(div(), m.cell_rect(idx))
-                        .debug_selector(move || format!("launcher-tile-bounds-{id}"))
-                        .child(tile),
+                let tile = arm_tile_drag(
+                    tile,
+                    drag_bridge,
+                    painted.clone(),
+                    DragPayload {
+                        pin,
+                        scope: MenuScope::Root,
+                        id: row.id.clone(),
+                        leaf: !row.is_folder(),
+                        ticket: Rc::new(Cell::new(None)),
+                    },
+                    row.name.clone(),
                 );
+                let id = row.id.clone();
+                let mut wrapper = place(div(), m.cell_rect(idx))
+                    .debug_selector(move || format!("launcher-tile-bounds-{id}"))
+                    .child(tile);
+                if drag_bridge.is_some() {
+                    wrapper = wrapper.child(slot_marker(painted.clone(), drag_index));
+                }
+                root = root.child(wrapper);
             }
         }
         let pages = pages_for(s.rows.len(), m.page_count.max(1) as usize);
@@ -982,7 +1339,7 @@ impl Render for LauncherView {
             }
             root = root.child(indicator);
         }
-        root
+        bind_drag_grid(root, drag_bridge, s.pin, MenuScope::Root, painted)
     }
 }
 
@@ -1363,6 +1720,233 @@ mod tests {
                 .select(ticket, &frame, &model, None, &action)
                 .is_none()
         );
+    }
+    #[test]
+    fn current_painted_target_geometry_uses_exact_icon_not_guessed_slot() {
+        let p = |x: f32, y: f32| gpui::point(px(x), px(y));
+        let b = |x: f32, y: f32, w: f32, h: f32| Bounds {
+            origin: p(x, y),
+            size: gpui::size(px(w), px(h)),
+        };
+        let root = MenuScope::Root;
+        let pin = ViewPin {
+            context: ContextPin {
+                authority: 1,
+                session: 1,
+                output: 1,
+            },
+            context_revision: 1,
+            catalog: 2,
+            frame: 3,
+        };
+        let payload = DragPayload {
+            pin,
+            scope: root.clone(),
+            id: "a".into(),
+            leaf: true,
+            ticket: Rc::new(Cell::new(None)),
+        };
+        let grid = PaintedGrid {
+            bounds: Some(b(0., 0., 100., 100.)),
+            tiles: vec![
+                PaintedTile {
+                    id: "a".into(),
+                    slot: Some(b(0., 0., 30., 30.)),
+                    icon: Some(b(5., 5., 20., 20.)),
+                },
+                PaintedTile {
+                    id: "b".into(),
+                    slot: Some(b(30., 0., 30., 30.)),
+                    icon: Some(b(35., 5., 20., 20.)),
+                },
+                PaintedTile {
+                    id: "outside".into(),
+                    slot: Some(b(150., 0., 30., 30.)),
+                    icon: None,
+                },
+            ],
+        };
+        assert_eq!(grid.visible(), ["a", "b"]);
+        assert_eq!(
+            grid.target(&payload, &root, p(40., 10.)),
+            DropTarget::Merge("b".into())
+        );
+        assert_eq!(
+            grid.target(&payload, &root, p(31., 1.)),
+            DropTarget::Reorder("b".into())
+        );
+        assert_eq!(grid.target(&payload, &root, p(90., 90.)), DropTarget::Empty);
+        assert_eq!(
+            grid.target(&payload, &root, p(150., 10.)),
+            DropTarget::Outside
+        );
+        assert_eq!(
+            grid.target(&payload, &MenuScope::Folder("folder:1".into()), p(40., 10.)),
+            DropTarget::Outside
+        );
+    }
+    #[gpui::test]
+    fn actual_local_drag_hit_and_drop_routes_exact_ticket_to_model_without_launch(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::launcher::drag_session::{DragSession, Effect, Frame};
+        use std::time::Instant;
+        cx.update(lawn_toolkit::ui::init);
+        let mut model = Model::new(Layout::default());
+        model.reconcile(vec![
+            InstalledApp {
+                id: "a".into(),
+                name: "A".into(),
+                ..Default::default()
+            },
+            InstalledApp {
+                id: "b".into(),
+                name: "B".into(),
+                ..Default::default()
+            },
+        ]);
+        let pin = ViewPin {
+            context: ContextPin {
+                authority: 1,
+                session: 1,
+                output: 1,
+            },
+            context_revision: 1,
+            catalog: 2,
+            frame: 3,
+        };
+        let snapshot = Snapshot::from_model(pin, Style::Classic, &model, 0, None, true);
+        let state = Rc::new(RefCell::new((model, DragSession::default())));
+        let now = Instant::now();
+        let begin_state = state.clone();
+        let hover_state = state.clone();
+        let drop_state = state.clone();
+        let cancel_state = state.clone();
+        let effects = Rc::new(RefCell::new(Vec::new()));
+        let drop_effects = effects.clone();
+        let moves = Rc::new(RefCell::new(Vec::new()));
+        let hover_moves = moves.clone();
+        let drop_moves = moves.clone();
+        let bridge = DragBridge {
+            begin: Rc::new(move |event, _| {
+                let (m, d) = &mut *begin_state.borrow_mut();
+                d.begin(
+                    m,
+                    &Frame {
+                        pin: event.pin,
+                        scope: &event.scope,
+                        visible: &event.visible,
+                    },
+                    &event.id,
+                )
+            }),
+            hover: Rc::new(move |event, _| {
+                hover_moves.borrow_mut().push(("hover", event.clone()));
+                let (m, d) = &mut *hover_state.borrow_mut();
+                d.motion(
+                    m,
+                    event.ticket,
+                    &Frame {
+                        pin: event.pin,
+                        scope: &event.scope,
+                        visible: &event.visible,
+                    },
+                    event.target,
+                    now,
+                );
+            }),
+            drop_at: Rc::new(move |event, _| {
+                drop_moves.borrow_mut().push(("drop", event.clone()));
+                let (m, d) = &mut *drop_state.borrow_mut();
+                drop_effects.borrow_mut().push(d.drop_at(
+                    m,
+                    event.ticket,
+                    &Frame {
+                        pin: event.pin,
+                        scope: &event.scope,
+                        visible: &event.visible,
+                    },
+                    event.target,
+                    now,
+                    "New Folder",
+                ));
+            }),
+            cancel: Rc::new(move |ticket, _| {
+                let (m, d) = &mut *cancel_state.borrow_mut();
+                d.cancel(m, ticket);
+            }),
+        };
+        let intents = Rc::new(RefCell::new(Vec::new()));
+        let capture = intents.clone();
+        let (_, visual) = cx.add_window_view(move |w, cx| {
+            LauncherView::new(
+                snapshot,
+                Rc::new(move |event, _| capture.borrow_mut().push(event)),
+                w,
+                cx,
+            )
+            .with_drag_bridge(bridge)
+        });
+        visual.simulate_accessibility_activation();
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        let a = visual.debug_bounds("launcher-drag-icon-a").unwrap();
+        let b = visual.debug_bounds("launcher-drag-icon-b").unwrap();
+        let centre = |r: Bounds<Pixels>| {
+            gpui::point(r.left() + r.size.width / 2., r.top() + r.size.height / 2.)
+        };
+        let from = centre(a);
+        let to = centre(b);
+        visual.simulate_mouse_move(from, None, Modifiers::default());
+        visual.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+        visual.simulate_mouse_move(
+            gpui::point(from.x + px(12.), from.y),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        visual.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+        visual.simulate_mouse_move(
+            gpui::point(to.x + px(1.), to.y),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        visual.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+        assert!(intents.borrow().is_empty());
+        let recorded = moves.borrow();
+        assert!(
+            recorded
+                .iter()
+                .any(|(kind, event)| *kind == "hover"
+                    && event.target == DropTarget::Merge("b".into())),
+            "actual hover targets {recorded:?}"
+        );
+        let drops: Vec<_> = recorded
+            .iter()
+            .filter(|(kind, _)| *kind == "drop")
+            .map(|(_, event)| &event.target)
+            .collect();
+        assert_eq!(drops, vec![&DropTarget::Merge("b".into())]);
+        let effects = effects.borrow();
+        let [
+            Effect::Committed {
+                merged: Some(folder),
+            },
+        ] = effects.as_slice()
+        else {
+            panic!("{effects:?}; actual local moves {recorded:?}");
+        };
+        let state = state.borrow();
+        assert_eq!(
+            state
+                .0
+                .row(folder)
+                .unwrap()
+                .children
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>(),
+            ["b", "a"]
+        );
+        assert!(!state.0.has_active_reorder());
     }
     #[gpui::test]
     fn stale_menu_projection_dismisses_exact_original_ticket_from_new_frame(
