@@ -40,3 +40,6 @@ pub mod friendly_time_native;
 pub mod image_wire;
 
 pub mod cache_image;
+
+#[cfg(feature = "gui")]
+pub mod thumbnails;
