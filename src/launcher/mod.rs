@@ -11,3 +11,5 @@ pub mod launch;
 pub mod metrics;
 pub mod model;
 pub mod navigation;
+#[cfg(feature = "gui")]
+pub mod view;

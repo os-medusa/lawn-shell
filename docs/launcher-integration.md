@@ -54,3 +54,8 @@ adaptations retained in module headers; existing `LICENSES/Cutefish-BSD-3-Clause
 is byte-identical to lawn-launcher LICENSE. The folder geometry file preserves
 its Sacha Grandcolas/Medusa OS contributor notices. No MIT catalog code
 or standalone provider/process code has been imported.
+
+The internal GPUI view is now present as synthetic stock Toolkit projection:
+Classic and FullScreen composition, current stable selection and typed local
+intent callbacks are tested using TestPlatform. No ordinary/native host
+window, application launch, native hit-region or receipt is manufactured.
