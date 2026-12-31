@@ -166,3 +166,7 @@ Clipboard bounded image preview follows original Reion Wong
 `clipboard_picker_images.rs` at the pinned lawn-compositor source
 `3b2dad0c87e13a240acd3f4da1e8bd651538a321`. Existing Cutefish BSD attribution
 retained as above; no actual clipboard or native image transfer is owned.
+
+Optional native-locale clipboard recorded-time formatting follows
+`clipboard_history.rs::title` from the same pinned compositor source and
+existing Toolkit DateTime/Locale services; no new clock or filesystem owner.
