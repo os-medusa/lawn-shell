@@ -3,6 +3,7 @@
 //! src/shell/notification/{notification_card,centre_card_content,notification_centre}.rs.
 use super::{
     admission::Controller,
+    friendly_time::{Message, classify},
     markup::{ProjectionLimits, project_body},
     model::Notification,
     presentation::{BannerKey, CARD_WIDTH, CentreEntry, FramePin, GAP, Stack, centre_entries},
@@ -11,6 +12,7 @@ use gpui::{
     App, Div, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
     Window, div, px,
 };
+use lawn_toolkit::base::locale::Locale;
 use lawn_toolkit::ui::{
     button, controls,
     geometry::Color,
@@ -455,6 +457,55 @@ pub fn banner_stack(
     }
     Some(root)
 }
+/// A single caller-supplied wall-clock/locale snapshot for this history
+/// revision. The shell recomputes it when the center opens, time/locale
+/// changes, or the recorded rows change. No real clock is read in Render.
+pub struct HistoryTimeLabels {
+    generation: u64,
+    rows: Vec<(Option<i64>, String)>,
+}
+impl HistoryTimeLabels {
+    pub fn project(
+        history: &[Notification],
+        generation: u64,
+        wall_ms: i64,
+        locale: &Locale,
+        translate: impl Fn(Message) -> String,
+    ) -> Option<Self> {
+        if history.len() > super::model::HISTORY_LIMIT {
+            return None;
+        }
+        let rows = history
+            .iter()
+            .map(|note| {
+                let label = classify(note.created, wall_ms).label_with(
+                    locale,
+                    &translate,
+                    |epoch, locale| {
+                        #[cfg(feature = "native-locale")]
+                        {
+                            super::friendly_time_native::format_short_date(epoch, locale)
+                        }
+                        #[cfg(not(feature = "native-locale"))]
+                        {
+                            let _ = (epoch, locale);
+                            String::new()
+                        }
+                    },
+                );
+                (note.created, label)
+            })
+            .collect();
+        Some(Self { generation, rows })
+    }
+    pub fn label(&self, generation: u64, index: usize, created: Option<i64>) -> Option<&str> {
+        if self.generation != generation {
+            return None;
+        }
+        let (recorded, label) = self.rows.get(index)?;
+        (*recorded == created && !label.is_empty()).then_some(label.as_str())
+    }
+}
 pub struct CentreSnapshot<'a> {
     pub frame: FramePin,
     pub generation: u64,
@@ -462,6 +513,7 @@ pub struct CentreSnapshot<'a> {
     pub history: &'a [Notification],
     pub expanded: &'a BTreeSet<String>,
     pub detailed: &'a BTreeSet<usize>,
+    pub times: &'a HistoryTimeLabels,
 }
 fn centre_intent(frame: FramePin, generation: u64, op: CentreOp) -> Intent {
     Intent::Centre {
@@ -592,33 +644,56 @@ pub fn centre_panel(
             } => {
                 let note = &snapshot.history[index];
                 let detail = snapshot.detailed.contains(&index);
-                let text = labels(note, detail);
+                let mut text = labels(note, detail);
+                if note.summary.is_empty() {
+                    text.title.set_text(preview(&note.app_name, 4096, 1));
+                }
+                let has_subtitle = !note.summary.is_empty()
+                    && !note.app_name.is_empty()
+                    && note.app_name != note.summary;
+                text.app.set_font_size(theme.small_font_size());
                 let icon = div()
                     .size(px(ICON_SIZE as f32))
                     .flex_none()
                     .child(app_icon(note, window, cx));
-                let column = div()
+                let mut title_row = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(text.title.element(window, cx).flex_1().min_w_0());
+                if let Some(time) = snapshot.times.label(generation, index, note.created) {
+                    let mut time_label = Label::new(preview(time, 256, 1));
+                    time_label.set_font_size(theme.small_font_size());
+                    time_label.set_color(Some(theme.disabled_text.into()));
+                    title_row = title_row.child(
+                        time_label
+                            .element(window, cx)
+                            .id(format!("history-time-{index}"))
+                            .role(gpui::Role::Label)
+                            .aria_label(time_label.text().to_owned())
+                            .flex_none(),
+                    );
+                }
+                title_row = title_row.child(centre_close_row_button(
+                    index,
+                    snapshot,
+                    dispatch.clone(),
+                    window,
+                    cx,
+                ));
+                let mut column = div()
                     .flex()
                     .flex_col()
                     .gap(px(6.))
                     .flex_1()
                     .min_w_0()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(text.app.element(window, cx).flex_1().min_w_0())
-                            .child(centre_close_row_button(
-                                index,
-                                snapshot,
-                                dispatch.clone(),
-                                window,
-                                cx,
-                            )),
-                    )
-                    .child(text.title.element(window, cx))
-                    .child(text.body.element(window, cx));
+                    .child(title_row);
+                if has_subtitle {
+                    column = column.child(text.app.element(window, cx));
+                }
+                if !text.body.text().is_empty() {
+                    column = column.child(text.body.element(window, cx));
+                }
                 // History never displays live actions or progress.
                 let mut card = div()
                     .flex()
@@ -710,6 +785,31 @@ pub fn centre_panel(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn history_time_labels_are_recorded_and_generation_pinned() {
+        let locale = Locale::new("C");
+        let wall = 1_760_000_000_000;
+        let notes = vec![
+            Notification {
+                created: Some(wall - 60_000),
+                ..Default::default()
+            },
+            Notification {
+                created: None,
+                ..Default::default()
+            },
+        ];
+        let labels = HistoryTimeLabels::project(&notes, 7, wall, &locale, |m| {
+            m.neutral_pattern().to_owned()
+        })
+        .unwrap();
+        assert_eq!(labels.label(7, 0, notes[0].created), Some("1 minute ago"));
+        assert_eq!(labels.label(8, 0, notes[0].created), None);
+        assert_eq!(labels.label(7, 0, Some(wall)), None);
+        assert_eq!(labels.label(7, 1, None), None);
+        assert_eq!(labels.label(7, 3, None), None);
+    }
+
     #[test]
     fn body_markup_maps_to_inert_native_label_spans_without_mutating_note() {
         let note = Notification {
@@ -904,6 +1004,12 @@ mod native_tests {
     }
     impl Render for Fixture {
         fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let locale = Locale::new("C");
+            let times =
+                HistoryTimeLabels::project(&self.notes, 1, 1_760_000_000_000, &locale, |m| {
+                    m.neutral_pattern().to_owned()
+                })
+                .unwrap();
             centre_panel(
                 &CentreSnapshot {
                     frame: self.frame,
@@ -912,6 +1018,7 @@ mod native_tests {
                     history: &self.notes,
                     expanded: &self.expanded,
                     detailed: &self.detail,
+                    times: &times,
                 },
                 Rc::new(|_, _| {}),
                 w,
@@ -937,6 +1044,7 @@ mod native_tests {
                     app_name: "Fixture mail".into(),
                     summary: "Offline fixture".into(),
                     body: "Synthetic content".into(),
+                    created: Some(1_760_000_000_000 - 120_000),
                     actions: vec!["launch".into(), "Do not launch".into()],
                     value: 80,
                     ..Default::default()
@@ -961,6 +1069,12 @@ mod native_tests {
         assert!(named("Close"));
         assert!(named("Do not disturb"));
         assert!(named("1 more notification"));
+        assert!(nodes.values().any(|n| {
+            let aria = &n["aria"];
+            aria["role"] == "Label"
+                && aria["label"] == "2 minutes ago"
+                && aria["on_action"].as_array().is_none_or(Vec::is_empty)
+        }));
         assert!(!named("Do not launch"));
         assert!(
             !nodes
