@@ -38,3 +38,5 @@ pub mod friendly_time_native;
 
 #[cfg(feature = "dbus")]
 pub mod image_wire;
+
+pub mod cache_image;
