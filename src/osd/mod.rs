@@ -4,3 +4,5 @@ pub mod model;
 
 #[cfg(feature = "dbus")]
 pub mod dbus;
+#[cfg(feature = "gui")]
+pub mod view;

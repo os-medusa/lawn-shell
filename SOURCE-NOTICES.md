@@ -127,3 +127,13 @@ src/screenshot_ui/icons/ are exact files from the pinned compositor
 3b2dad0c87e13a240acd3f4da1e8bd651538a321 data/shell/.
 No external resources or screen pixels are included. The original
 Cutefish BSD-3-Clause attribution above applies.
+
+## OSD
+
+Floating and attached OSD state and view geometry follow pinned Lawn
+Compositor 3b2dad0c87e13a240acd3f4da1e8bd651538a321
+src/shell/osd/{osd,level_track}.rs and data/shell/ artwork.
+The eight exact SVG files in src/osd/assets/ retain the original
+Copyright 2026 Reion Wong and Cutefish BSD-3-Clause terms in
+LICENSES/Cutefish-BSD-3-Clause.txt. No external image, device or
+screen content is loaded by the view.
