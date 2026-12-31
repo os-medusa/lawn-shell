@@ -24,8 +24,9 @@ not establish the state of a running installation.
   policy, not by assuming identity from a process name, application ID or
   D-Bus name. Native access/delivery remains [#19](https://github.com/os-medusa/lawn-compositor/issues/19);
   scoped connection authority remains [#21](https://github.com/os-medusa/lawn-compositor/issues/21).
-- The pinned [Lawn Toolkit clipboard adapter](https://github.com/os-medusa/lawn-toolkit/blob/85f7dcd1fc710a57471da3f6140fc446ff237be4/src/ui/clipboard.rs#L127-L166)
-  reconstructs MIME data from an already-read GPUI ClipboardItem. The actual
+- The [Lawn Toolkit clipboard adapter audited at 85f7dcd1](https://github.com/os-medusa/lawn-toolkit/blob/85f7dcd1fc710a57471da3f6140fc446ff237be4/src/ui/clipboard.rs#L127-L166),
+  unchanged in the current Toolkit pin, reconstructs MIME data from an
+  already-read GPUI ClipboardItem. The actual
   [GPUI-fast 0.1.24 Wayland client](https://github.com/longbridge/gpui-fast/blob/b1e7ad51e41173c6a7919c71bf0c7179395629e1/crates/gpui_platform_linux/src/linux/wayland/client.rs#L243-L299)
   binds ordinary data-device and primary selection, and [its private reader](https://github.com/longbridge/gpui-fast/blob/b1e7ad51e41173c6a7919c71bf0c7179395629e1/crates/gpui_platform_linux/src/linux/wayland/clipboard.rs#L196-L211)
   fetches text or image before returning a ClipboardItem. The pinned public

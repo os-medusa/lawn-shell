@@ -5,7 +5,9 @@ is one restartable process and shared Toolkit/Wayland runtime. The compositor
 retains window management, input, outputs, rendering and secure presentation.
 No compositor, Dock, Panel or Lawn Auth changes are proposed in this repository.
 Compositor reference: `3b2dad0c87e13a240acd3f4da1e8bd651538a321`;
-Toolkit `85f7dcd1fc710a57471da3f6140fc446ff237be4`, GPUI Fast 0.1.24.
+Toolkit `6ba55a86d25c2b543159d9a282ab04f44f428304`, stock GPUI Fast 0.1.24.
+The optional Toolkit native frame feedback interface is not enabled in Shell;
+its availability alone is not a configure, presentation or input receipt.
 
 ## 1. Notification service and storage ownership
 

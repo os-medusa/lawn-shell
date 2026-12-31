@@ -17,7 +17,7 @@ the Rust port or later Lawn work:
 > found in the LICENSE file.
 
 The existing Lawn Toolkit is used as a separately licensed dependency pinned
-to revision `85f7dcd1fc710a57471da3f6140fc446ff237be4`. Shell does not
+to revision `6ba55a86d25c2b543159d9a282ab04f44f428304`. Shell does not
 depend on or compile the compositor source tree.
 
 The source `src/shell/notification/centre_card_content.rs` additionally carries
@@ -112,7 +112,7 @@ and independent shell composition remain GPL-3.0-only.
 
 ### Shared installed application projection
 
-The pure registry adapter follows the pinned Lawn Toolkit
+The pure registry adapter follows the reviewed Lawn Toolkit
 `85f7dcd1fc710a57471da3f6140fc446ff237be4` ApplicationRegistry and desktop entry
 semantics, lawn-launcher `543924e46a8a50b5faa59fe6758534d07fefe81b` and
 lawn-dock `34de19fb` catalog adapters, plus the existing descriptor-safe

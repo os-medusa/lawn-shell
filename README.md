@@ -41,7 +41,8 @@ The migration is based on the reviewed Lawn Compositor snapshot `3b2dad0c87e13a2
 
 ## Build and run
 
-The workspace pins Rust 1.100.1 and Lawn Toolkit 85f7dcd1. On Linux with the
+The workspace pins Rust 1.100.1 and Lawn Toolkit 6ba55a8. Ordinary builds use
+stock GPUI Fast 0.1.24; native frame feedback is not enabled. On Linux with the
 standard GPUI Fast Wayland build dependencies installed:
 
 ```sh
