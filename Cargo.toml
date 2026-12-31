@@ -21,7 +21,7 @@ native-locale = ["lawn-toolkit/native-locale"]
 ui-tests = ["gui", "gpui/test-support", "lawn-toolkit/gpui-test-support"]
 
 [dependencies]
-lawn-toolkit = { git = "https://github.com/os-medusa/lawn-toolkit.git", rev = "85f7dcd1fc710a57471da3f6140fc446ff237be4", default-features = false }
+lawn-toolkit = { git = "https://github.com/os-medusa/lawn-toolkit.git", rev = "6ba55a86d25c2b543159d9a282ab04f44f428304", default-features = false }
 jiff = { version = "=1.1.1", default-features = false, features = ["std"] }
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
