@@ -16,7 +16,11 @@ use lawn_toolkit::ui::{
     label::{Label, Span},
     theme::Theme,
 };
-use std::{collections::BTreeSet, rc::Rc};
+use lawn_toolkit::ui::{
+    icon::{Icon, ThemeIcon, theme_icon_path},
+    progress::{ProgressModel, progress},
+};
+use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BannerOp {
@@ -142,34 +146,150 @@ fn rgba(color: Color) -> gpui::Rgba {
 fn action_caption(label: &str) -> String {
     preview(label, 512, 1)
 }
+const ICON_SIZE: f64 = 38.;
+const ICON_GAP: f64 = 11.;
+const CARD_PAD_X: f64 = 14.;
+const MAX_ICON_NAME_BYTES: usize = 128;
+const MAX_ICON_LOOKUPS: usize = 256;
+const FALLBACK_ICON: &str = "preferences-desktop-notification";
+const MAX_VISIBLE_ACTIONS: usize = 3;
+const ACTION_GAP: f64 = 8.;
+const ACTION_TOP_PAD: f64 = 4.;
+
+/// The original Cutefish card shows at most three non-default actions.
+/// Preserve the canonical model list; this is only the displayed subset.
+pub fn visible_actions(note: &Notification) -> Vec<super::model::Action> {
+    note.action_list()
+        .into_iter()
+        .take(MAX_VISIBLE_ACTIONS)
+        .collect()
+}
+fn simple_theme_name(name: &str) -> bool {
+    let b = name.as_bytes();
+    if b.is_empty()
+        || b.len() > MAX_ICON_NAME_BYTES
+        || !b[0].is_ascii_alphanumeric()
+        || !b
+            .iter()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(*c, b'.' | b'_' | b'-'))
+        || name.contains("..")
+        || name.ends_with('.')
+    {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    ![
+        ".png", ".svg", ".svgz", ".jpeg", ".jpg", ".bmp", ".ico", ".icns", ".webp", ".gif",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+#[derive(Default)]
+struct IconNames(RefCell<BTreeSet<String>>);
+impl gpui::Global for IconNames {}
+impl IconNames {
+    fn admit(&self, name: &str) -> bool {
+        if !simple_theme_name(name) {
+            return false;
+        }
+        let mut names = self.0.borrow_mut();
+        if names.contains(name) {
+            return true;
+        }
+        if names.len() >= MAX_ICON_LOOKUPS {
+            return false;
+        }
+        names.insert(name.to_owned());
+        true
+    }
+}
+/// Install one bounded name-admission cache in the shared Toolkit App.
+/// The Toolkit itself owns the actual theme resolution/cache.
+pub fn init_notification_icons(cx: &mut App) {
+    if !cx.has_global::<IconNames>() {
+        cx.set_global(IconNames::default());
+    }
+}
+fn app_icon(note: &Notification, w: &mut Window, cx: &App) -> gpui::AnyElement {
+    let Some(names) = cx.try_global::<IconNames>() else {
+        // No theme lookup until the actual shared App installs the cache.
+        return Icon::new("info", ICON_SIZE).element(cx);
+    };
+    let theme = Theme::current(cx);
+    let scale = f64::from(w.scale_factor());
+    let name: &str = if names.admit(&note.app_icon)
+        && theme_icon_path(&theme.icon_theme, &note.app_icon, ICON_SIZE as i32, scale).is_some()
+    {
+        &note.app_icon
+    } else {
+        FALLBACK_ICON
+    };
+    if theme_icon_path(&theme.icon_theme, name, ICON_SIZE as i32, scale).is_some() {
+        ThemeIcon::new(name, ICON_SIZE).element(w, cx)
+    } else {
+        Icon::new("info", ICON_SIZE).element(cx)
+    }
+}
+fn banner_body_width() -> f64 {
+    f64::from(CARD_WIDTH) - 2. * CARD_PAD_X - ICON_SIZE - ICON_GAP
+}
+fn close_button_height(window: &Window, cx: &App) -> f64 {
+    button::size_for_label(Label::new("×").size_hint(window, cx), Theme::current(cx)).height
+}
+fn compact_close_button(
+    id: impl Into<gpui::ElementId>,
+    window: &Window,
+    cx: &App,
+) -> controls::Button {
+    let size = px(close_button_height(window, cx) as f32);
+    controls::button(id, "×", window, cx)
+        .w(size)
+        .h(size)
+        .px(px(0.))
+        .rounded_full()
+        .accessibility_label("Dismiss notification")
+}
+fn progress_model(note: &Notification) -> Option<ProgressModel> {
+    if note.value < 0 {
+        return None;
+    }
+    let mut model = ProgressModel::new();
+    model.set_value(f64::from(note.value.clamp(0, 100)) / 100.);
+    model.set_preferred_width(Some(banner_body_width()));
+    Some(model)
+}
+fn action_button_height(action: &super::model::Action, window: &Window, cx: &App) -> f64 {
+    let label = Label::new(action_caption(&action.label));
+    button::size_for_label(label.size_hint(window, cx), Theme::current(cx)).height
+}
+fn action_row_height(actions: &[super::model::Action], window: &Window, cx: &App) -> f64 {
+    actions
+        .iter()
+        .map(|a| action_button_height(a, window, cx))
+        .fold(0., f64::max)
+}
+fn action_button_width(count: usize) -> f64 {
+    debug_assert!((1..=MAX_VISIBLE_ACTIONS).contains(&count));
+    (f64::from(CARD_WIDTH) - 2. * CARD_PAD_X - ACTION_GAP * (count - 1) as f64) / count as f64
+}
 /// Uses the same native toolkit shaper and button hint as the rendered card.
 pub fn measured_banner_height(note: &Notification, window: &Window, cx: &App) -> u32 {
     let text = labels(note, false);
-    let theme = Theme::current(cx);
-    let button_h = |caption: String| {
-        button::size_for_label(Label::new(caption).size_hint(window, cx), theme).height
-    };
-    let header = text
-        .app
-        .size_hint(window, cx)
-        .height
-        .max(button_h("×".into()));
-    let actions = note.action_list();
+    let close_height = close_button_height(window, cx);
+    let header = text.app.size_hint(window, cx).height.max(close_height);
+    let actions = visible_actions(note);
     let action_height = if actions.is_empty() {
         0.
     } else {
-        6. + actions
-            .iter()
-            .map(|a| button_h(action_caption(&a.label)))
-            .sum::<f64>()
-            + 4. * (actions.len() - 1) as f64
+        6. + ACTION_TOP_PAD + action_row_height(&actions, window, cx)
     };
-    (24. + header
+    let text_h = header
         + 6.
         + text.title.size_hint(window, cx).height
         + 6.
-        + text.body.height_for_width(332., window, cx)
-        + action_height)
+        + text.body.height_for_width(banner_body_width(), window, cx)
+        + progress_model(note).map_or(0., |p| 6. + p.size_hint().height);
+    (24. + text_h.max(ICON_SIZE) + action_height)
         .ceil()
         .min(u32::MAX as f64) as u32
 }
@@ -181,7 +301,7 @@ fn banner_card(
     key: BannerKey,
     frame: FramePin,
     dispatch: Dispatch,
-    window: &Window,
+    window: &mut Window,
     cx: &App,
 ) -> impl IntoElement {
     let text = labels(note, false);
@@ -189,25 +309,24 @@ fn banner_card(
     let close = dispatch.clone();
     let click = dispatch.clone();
     let hover = dispatch.clone();
-    let mut root = div()
-        .id(format!("banner-{}-{}", key.id, key.generation))
-        .w(px(CARD_WIDTH as f32))
+    let icon = div()
+        .size(px(ICON_SIZE as f32))
+        .flex_none()
+        .child(app_icon(note, window, cx));
+    let mut column = div()
         .flex()
         .flex_col()
         .gap(px(6.))
-        .px(px(14.))
-        .py(px(12.))
-        .rounded(px(theme.huge_radius as f32))
-        .bg(rgba(theme.second_background))
-        .on_hover(move |v, _, cx| hover(banner_intent(frame, key, BannerOp::Hover(*v)), cx))
+        .flex_1()
+        .min_w_0()
         .child(
             div()
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .child(text.app.element(window, cx).flex_1())
+                .child(text.app.element(window, cx).flex_1().min_w_0())
                 .child(
-                    controls::button(format!("banner-close-{}", key.id), "×", window, cx)
+                    compact_close_button(format!("banner-close-{}", key.id), window, cx)
                         .focusable(false)
                         .accessibility_label("Dismiss notification")
                         .on_click(move |_, _, cx| {
@@ -225,27 +344,59 @@ fn banner_card(
                 .child(text.title.element(window, cx))
                 .child(text.body.element(window, cx)),
         );
-    let actions_list = note.action_list();
+    if let Some(model) = progress_model(note) {
+        column = column.child(
+            progress(format!("banner-progress-{}", key.id), &model, cx)
+                .accessibility_label("Notification progress"),
+        );
+    }
+    let mut root = div()
+        .id(format!("banner-{}-{}", key.id, key.generation))
+        .debug_selector(move || format!("banner-bounds-{}", key.id))
+        .w(px(CARD_WIDTH as f32))
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .px(px(CARD_PAD_X as f32))
+        .py(px(12.))
+        .rounded(px(theme.huge_radius as f32))
+        .bg(rgba(theme.second_background))
+        .on_hover(move |v, _, cx| hover(banner_intent(frame, key, BannerOp::Hover(*v)), cx))
+        .child(
+            div()
+                .flex()
+                .items_start()
+                .gap(px(ICON_GAP as f32))
+                .child(icon)
+                .child(column),
+        );
+    let actions_list = visible_actions(note);
     if !actions_list.is_empty() {
-        let mut actions = div().flex().flex_col().gap(px(4.));
+        let width = action_button_width(actions_list.len());
+        let height = action_row_height(&actions_list, window, cx);
+        let mut actions = div()
+            .flex()
+            .w_full()
+            .gap(px(ACTION_GAP as f32))
+            .pt(px(ACTION_TOP_PAD as f32));
         for (i, action) in actions_list.into_iter().enumerate() {
             let send = dispatch.clone();
-            let action_key = action.key;
+            let exact_key = action.key;
+            let caption = action_caption(&action.label);
             actions = actions.child(
-                controls::button(
-                    format!("banner-action-{}-{i}", key.id),
-                    action_caption(&action.label),
-                    window,
-                    cx,
-                )
-                .w_full()
-                .focusable(false)
-                .on_click(move |_, _, cx| {
-                    send(
-                        banner_intent(frame, key, BannerOp::Action(action_key.clone())),
-                        cx,
-                    )
-                }),
+                controls::button(format!("banner-action-{}-{i}", key.id), caption, window, cx)
+                    .debug_selector(move || format!("banner-action-bounds-{}-{i}", key.id))
+                    .w(px(width as f32))
+                    .min_w_0()
+                    .flex_1()
+                    .h(px(height as f32))
+                    .focusable(false)
+                    .on_click(move |_, _, cx| {
+                        send(
+                            banner_intent(frame, key, BannerOp::Action(exact_key.clone())),
+                            cx,
+                        )
+                    }),
             );
         }
         root = root.child(actions);
@@ -259,7 +410,7 @@ pub fn banner_stack(
     frame: FramePin,
     notes: &[(BannerKey, Notification)],
     dispatch: Dispatch,
-    window: &Window,
+    window: &mut Window,
     cx: &App,
 ) -> Option<Div> {
     if stack.admission != frame.admission || stack.width != CARD_WIDTH {
@@ -310,10 +461,26 @@ fn centre_button(
     controls::button(id, label, window, cx)
         .on_click(move |_, _, cx| dispatch(centre_intent(frame, generation, op.clone()), cx))
 }
-pub fn centre_panel(
+fn centre_close_row_button(
+    index: usize,
     snapshot: &CentreSnapshot<'_>,
     dispatch: Dispatch,
     window: &Window,
+    cx: &App,
+) -> controls::Button {
+    let frame = snapshot.frame;
+    let generation = snapshot.generation;
+    compact_close_button(format!("history-remove-{index}"), window, cx).on_click(move |_, _, cx| {
+        dispatch(
+            centre_intent(frame, generation, CentreOp::Remove(vec![index])),
+            cx,
+        )
+    })
+}
+pub fn centre_panel(
+    snapshot: &CentreSnapshot<'_>,
+    dispatch: Dispatch,
+    window: &mut Window,
     cx: &App,
 ) -> Div {
     let theme = Theme::current(cx);
@@ -403,25 +570,25 @@ pub fn centre_panel(
                 let note = &snapshot.history[index];
                 let detail = snapshot.detailed.contains(&index);
                 let text = labels(note, detail);
-                let mut card = div()
+                let icon = div()
+                    .size(px(ICON_SIZE as f32))
+                    .flex_none()
+                    .child(app_icon(note, window, cx));
+                let column = div()
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .px(px(14.))
-                    .py(px(12.))
-                    .rounded(px(theme.huge_radius as f32))
-                    .bg(rgba(theme.second_background))
+                    .flex_1()
+                    .min_w_0()
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(6.))
-                            .child(text.app.element(window, cx).flex_1())
-                            .child(centre_button(
-                                format!("history-remove-{index}"),
-                                "×",
+                            .child(text.app.element(window, cx).flex_1().min_w_0())
+                            .child(centre_close_row_button(
+                                index,
                                 snapshot,
-                                CentreOp::Remove(vec![index]),
                                 dispatch.clone(),
                                 window,
                                 cx,
@@ -429,7 +596,40 @@ pub fn centre_panel(
                     )
                     .child(text.title.element(window, cx))
                     .child(text.body.element(window, cx));
-                if !note.body.is_empty() {
+                // History never displays live actions or progress.
+                let mut card = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .px(px(CARD_PAD_X as f32))
+                    .py(px(12.))
+                    .rounded(px(theme.huge_radius as f32))
+                    .bg(rgba(theme.second_background))
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(px(ICON_GAP as f32))
+                            .child(icon)
+                            .child(column),
+                    );
+                let available = (f64::from(window.bounds().size.width)
+                    - 24.
+                    - 2. * CARD_PAD_X
+                    - ICON_SIZE
+                    - ICON_GAP)
+                    .max(1.);
+                let expandable = !note.body.is_empty()
+                    && (project_body(&note.body, ProjectionLimits::default()).truncated
+                        || (!detail
+                            && labels(note, true)
+                                .body
+                                .height_for_width(available, window, cx)
+                                > labels(note, false)
+                                    .body
+                                    .height_for_width(available, window, cx)
+                                    + 1.));
+                if detail || expandable {
                     card = card.child(centre_button(
                         format!("history-detail-{index}"),
                         if detail { "Less" } else { "More" },
@@ -441,16 +641,23 @@ pub fn centre_panel(
                     ));
                 }
                 if hidden > 0 {
-                    let label = format!("{hidden} more notifications");
-                    card = card.child(centre_button(
-                        format!("history-expand-{index}"),
-                        &label,
-                        snapshot,
-                        CentreOp::ToggleGroup(key),
-                        dispatch.clone(),
-                        window,
-                        cx,
-                    ));
+                    let label = if hidden == 1 {
+                        "1 more notification".to_owned()
+                    } else {
+                        format!("{hidden} more notifications")
+                    };
+                    card = card.child(
+                        centre_button(
+                            format!("history-expand-{index}"),
+                            &label,
+                            snapshot,
+                            CentreOp::ToggleGroup(key),
+                            dispatch.clone(),
+                            window,
+                            cx,
+                        )
+                        .w_full(),
+                    );
                 }
                 list = list.child(card);
             }
@@ -608,6 +815,7 @@ mod native_tests {
                     summary: "Offline fixture".into(),
                     body: "Synthetic content".into(),
                     actions: vec!["launch".into(), "Do not launch".into()],
+                    value: 80,
                     ..Default::default()
                 },
                 Notification {
@@ -629,8 +837,13 @@ mod native_tests {
         assert!(named("Clear"));
         assert!(named("Close"));
         assert!(named("Do not disturb"));
-        assert!(named("1 more notifications"));
+        assert!(named("1 more notification"));
         assert!(!named("Do not launch"));
+        assert!(
+            !nodes
+                .values()
+                .any(|n| n["aria"]["role"] == "ProgressIndicator")
+        );
     }
     #[gpui::test]
     fn real_toolkit_measurement_and_stack_projection(cx: &mut TestAppContext) {
@@ -665,5 +878,200 @@ mod native_tests {
             let stack = layout(Some(lease.admission), 1200, 900, &[(key, h1)]).unwrap();
             assert!(banner_stack(&stack, lease, &[(key, b)], Rc::new(|_, _| {}), w, cx).is_some());
         });
+    }
+}
+
+#[cfg(test)]
+mod metadata_tests {
+    use super::*;
+    #[test]
+    fn icon_names_are_plain_and_budgeted() {
+        for valid in ["org.mozilla.firefox", "google-chrome", "mail_unread", "A0"] {
+            assert!(simple_theme_name(valid));
+        }
+        for invalid in [
+            "",
+            "/etc/passwd",
+            "../icon",
+            "folder/icon",
+            "file:///tmp/icon",
+            "https://x/icon",
+            "data:image/png",
+            "a\\b",
+            "a..b",
+            "x.png",
+            "x.SVG",
+            ".hidden",
+            "☃",
+            "x\0y",
+        ] {
+            assert!(!simple_theme_name(invalid), "{invalid:?}");
+        }
+        assert!(!simple_theme_name(&"a".repeat(MAX_ICON_NAME_BYTES + 1)));
+        let names = IconNames::default();
+        for n in 0..MAX_ICON_LOOKUPS {
+            assert!(names.admit(&format!("icon-{n}")));
+        }
+        assert!(names.admit("icon-0"));
+        assert!(!names.admit("new-icon"));
+        assert_eq!(names.0.borrow().len(), MAX_ICON_LOOKUPS);
+    }
+    #[test]
+    fn progress_matches_source_visibility_and_fraction() {
+        for (value, expected) in [
+            (i32::MIN, None),
+            (-1, None),
+            (0, Some(0.)),
+            (37, Some(0.37)),
+            (100, Some(1.)),
+            (i32::MAX, Some(1.)),
+        ] {
+            let n = Notification {
+                value,
+                ..Default::default()
+            };
+            let p = progress_model(&n);
+            assert_eq!(p.as_ref().map(|p| p.value()), expected);
+            if let Some(p) = p {
+                assert!(!p.is_indeterminate());
+                assert_eq!(p.size_hint().height, 6.);
+            }
+        }
+    }
+    #[test]
+    fn only_first_three_non_default_actions_render_without_mutating_model() {
+        let note = Notification {
+            actions: [
+                "default", "Open", "a", "One", "b", "Two", "c", "Three", "d", "Four",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            ..Default::default()
+        };
+        let shown = visible_actions(&note);
+        assert_eq!(
+            shown.iter().map(|a| a.key.as_str()).collect::<Vec<_>>(),
+            vec!["a", "b", "c"]
+        );
+        assert_eq!(note.action_list().len(), 4);
+        assert!(note.has_action("d"));
+        assert!(note.has_action("default"));
+        for n in 1..=3 {
+            assert!(
+                (action_button_width(n) * n as f64 + ACTION_GAP * (n - 1) as f64 - 332.).abs()
+                    < 0.001
+            );
+        }
+    }
+}
+#[cfg(all(test, feature = "ui-tests"))]
+mod native_metadata_tests {
+    use super::super::presentation::{Admission, layout};
+    use super::*;
+    use gpui::{Context, Render, TestAppContext};
+    struct Fixture {
+        note: Notification,
+    }
+    impl Render for Fixture {
+        fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let admission = Admission {
+                session_epoch: 1,
+                output_epoch: 2,
+            };
+            let frame = FramePin {
+                admission,
+                frame_epoch: 3,
+            };
+            let key = BannerKey {
+                id: self.note.id,
+                generation: 1,
+            };
+            let height = measured_banner_height(&self.note, w, cx);
+            let stack = layout(Some(admission), 1200, 900, &[(key, height)]).unwrap();
+            banner_stack(
+                &stack,
+                frame,
+                &[(key, self.note.clone())],
+                Rc::new(|_, _| {}),
+                w,
+                cx,
+            )
+            .unwrap()
+        }
+    }
+    #[gpui::test]
+    fn stock_progress_and_action_cap_render_native(cx: &mut TestAppContext) {
+        cx.update(lawn_toolkit::ui::init);
+        let mut note = Notification {
+            id: 1,
+            app_name: "Synthetic app".into(),
+            summary: "Offline".into(),
+            body: "Fixture".into(),
+            value: 250,
+            actions: vec![
+                "a".into(),
+                "One".into(),
+                "b".into(),
+                "Ж".repeat(250),
+                "c".into(),
+                "Three".into(),
+            ],
+            ..Default::default()
+        };
+        let initial = note.clone();
+        let (host, visual) = cx.add_window_view(move |_, _| Fixture { note: initial });
+        visual.update(|w, cx| {
+            let h3 = measured_banner_height(&note, w, cx);
+            note.actions.extend(["d".into(), "Four".into()]);
+            assert_eq!(h3, measured_banner_height(&note, w, cx));
+        });
+        host.update(visual, |h, cx| {
+            h.note = note.clone();
+            cx.notify();
+        });
+        visual.simulate_accessibility_activation();
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        let tree = visual.update(|w, _| w.debug_a11y_tree_json().unwrap());
+        let json: serde_json::Value = serde_json::from_str(&tree).unwrap();
+        let nodes = json["nodes"].as_object().unwrap();
+        assert_eq!(
+            nodes
+                .values()
+                .filter(|n| n["aria"]["role"] == "ProgressIndicator")
+                .count(),
+            1
+        );
+        assert!(
+            nodes
+                .values()
+                .any(|n| n["aria"]["role"] == "ProgressIndicator"
+                    && n["aria"]["numeric_value"].as_f64() == Some(100.))
+        );
+        assert!(!nodes.values().any(|n| n["aria"]["label"] == "Four"));
+        let a = visual.debug_bounds("banner-action-bounds-1-0").unwrap();
+        let b = visual.debug_bounds("banner-action-bounds-1-1").unwrap();
+        let c = visual.debug_bounds("banner-action-bounds-1-2").unwrap();
+        let card = visual.debug_bounds("banner-bounds-1").unwrap();
+        let close = |x: gpui::Pixels, y: gpui::Pixels| f32::from(x - y).abs() <= 1.;
+        assert!(close(a.top(), b.top()) && close(b.top(), c.top()));
+        assert!(close(a.size.width, b.size.width) && close(b.size.width, c.size.width));
+        assert!(close(b.left() - a.right(), px(8.)) && close(c.left() - b.right(), px(8.)));
+        assert!(a.left() >= card.left() + px(13.) && c.right() <= card.right() - px(13.));
+        let measured = visual.update(|w, cx| measured_banner_height(&note, w, cx));
+        assert!(close(card.size.height, px(measured as f32)));
+        host.update(visual, |h, cx| {
+            h.note.value = -1;
+            cx.notify();
+        });
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        let tree = visual.update(|w, _| w.debug_a11y_tree_json().unwrap());
+        let json: serde_json::Value = serde_json::from_str(&tree).unwrap();
+        assert!(
+            !json["nodes"]
+                .as_object()
+                .unwrap()
+                .values()
+                .any(|n| n["aria"]["role"] == "ProgressIndicator")
+        );
     }
 }
