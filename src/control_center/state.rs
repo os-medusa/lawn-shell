@@ -135,6 +135,18 @@ pub struct DeviceUser {
     pub microphone: bool,
     pub system_audio: bool,
 }
+/// Source UPower keyboard backlight observation for the shared OSD owner.
+/// Never a CC screen-brightness percentage or guessed firmware value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyboardBrightnessState {
+    pub value: i32,
+    pub maximum: i32,
+}
+impl KeyboardBrightnessState {
+    pub fn valid(self) -> bool {
+        self.maximum > 0 && (0..=self.maximum).contains(&self.value)
+    }
+}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BrightnessState {
     pub enabled: bool,
@@ -161,6 +173,7 @@ pub struct ServiceState {
     pub device_users: Option<Vec<DeviceUser>>,
     pub media: Option<MediaState>,
     pub brightness: Option<BrightnessState>,
+    pub keyboard: Option<KeyboardBrightnessState>,
     pub audio: Option<AudioState>,
     pub power: Option<PowerState>,
 }
@@ -296,6 +309,9 @@ impl ServiceState {
         if let Some(s) = self.brightness
             && !(0..=100).contains(&s.percent)
         {
+            return Err(ObservationError::InvalidLevel);
+        }
+        if self.keyboard.is_some_and(|level| !level.valid()) {
             return Err(ObservationError::InvalidLevel);
         }
         if let Some(s) = &self.audio {

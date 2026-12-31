@@ -22,9 +22,10 @@ pub enum Domain {
     Brightness,
     Audio,
     Power,
+    KeyboardBrightness,
 }
 impl Domain {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Network,
         Self::Bluetooth,
         Self::Appearance,
@@ -35,6 +36,7 @@ impl Domain {
         Self::Brightness,
         Self::Audio,
         Self::Power,
+        Self::KeyboardBrightness,
     ];
     fn index(self) -> usize {
         self as usize
@@ -124,6 +126,7 @@ pub enum Update {
     Brightness(BrightnessState),
     Audio(AudioState),
     Power(PowerState),
+    KeyboardBrightness(KeyboardBrightnessState),
     Unavailable(Domain),
 }
 impl Update {
@@ -139,6 +142,7 @@ impl Update {
             Self::Brightness(_) => Domain::Brightness,
             Self::Audio(_) => Domain::Audio,
             Self::Power(_) => Domain::Power,
+            Self::KeyboardBrightness(_) => Domain::KeyboardBrightness,
             Self::Unavailable(d) => *d,
         }
     }
@@ -161,6 +165,7 @@ impl Update {
             Self::Brightness(v) => state.brightness = Some(v),
             Self::Audio(v) => state.audio = Some(v),
             Self::Power(v) => state.power = Some(v),
+            Self::KeyboardBrightness(v) => state.keyboard = Some(v),
             Self::Unavailable(d) => clear(d, state),
         }
     }
@@ -180,6 +185,7 @@ fn clear(domain: Domain, state: &mut ServiceState) {
         Domain::Brightness => state.brightness = None,
         Domain::Audio => state.audio = None,
         Domain::Power => state.power = None,
+        Domain::KeyboardBrightness => state.keyboard = None,
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -218,7 +224,7 @@ pub struct ObservationBook {
     instance: Option<u64>,
     session_generation: u64,
     session: Option<SessionPin>,
-    slots: [Slot; 10],
+    slots: [Slot; Domain::ALL.len()],
     state: ServiceState,
     stopped: bool,
 }
@@ -231,7 +237,7 @@ impl Default for ObservationBook {
             instance,
             session_generation: 0,
             session: None,
-            slots: [Slot::default(); 10],
+            slots: [Slot::default(); Domain::ALL.len()],
             state: ServiceState::default(),
             stopped: instance.is_none(),
         }
@@ -259,7 +265,7 @@ impl ObservationBook {
     }
     fn reset(&mut self) {
         self.session = None;
-        self.slots = [Slot::default(); 10];
+        self.slots = [Slot::default(); Domain::ALL.len()];
         self.state = ServiceState::default();
     }
     /// Lock/session loss revokes every private display/action observation in
