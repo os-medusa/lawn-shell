@@ -4,8 +4,10 @@
 //! renderer, surface or focus owner. A real host must admit the presented
 //! frame and session before routing any UI intent to its current controller.
 use super::{
+    artwork::Glyph,
     interaction::{ControlCenter, Frame, FramePin, Intent, Page},
     layout::{Measurements, Module, center_layout},
+    privacy_view,
     projection::{Card, Detail, MediaAction, ModulesStyle, PanelState, Tile},
     state::ObservationError,
 };
@@ -16,6 +18,7 @@ use gpui::{
 };
 use lawn_toolkit::ui::{
     controls::{self, Slider, SliderEvent, SliderIndicator, SliderState, SliderThumb, SliderTrack},
+    geometry::Color,
     icon::Icon,
     label::Label,
     theme::Theme,
@@ -58,17 +61,29 @@ fn tile_detail(t: Tile) -> Option<Detail> {
         _ => None,
     }
 }
-// Only stock embedded Toolkit glyphs; no resolution of service-supplied
-// names or paths here. TODO verified theme icons for the remaining symbols.
-fn tile_icon(t: Tile, on: bool) -> &'static str {
-    match t {
-        Tile::Wireless if on => "network-wireless-connected-100",
-        Tile::Wireless => "network-wireless-disabled",
-        Tile::Ethernet => "network-wireless-connected-100",
-        Tile::DoNotDisturb => "stop",
-        Tile::Camera | Tile::Microphone => "lock",
-        _ => "info",
-    }
+// All identifiers are fixed source glyphs, not service-supplied paths.
+fn tile_icon(t: Tile, on: bool, size: f32, color: Color, cx: &App) -> gpui::AnyElement {
+    let glyph = match t {
+        Tile::Ethernet => Glyph::Ethernet,
+        Tile::Bluetooth => Glyph::Bluetooth,
+        Tile::DarkMode => Glyph::Dark,
+        Tile::DoNotDisturb => Glyph::DoNotDisturb,
+        Tile::Camera => Glyph::Camera,
+        Tile::Microphone => Glyph::Microphone,
+        Tile::Wireless => {
+            let mut icon = Icon::new(
+                if on {
+                    "network-wireless-connected-100"
+                } else {
+                    "network-wireless-disabled"
+                },
+                f64::from(size),
+            );
+            icon.set_color(Some(color.into()));
+            return icon.element(cx);
+        }
+    };
+    glyph.element(size, color)
 }
 
 struct SliderBinding {
@@ -289,10 +304,17 @@ impl CenterView {
                     } else {
                         gpui::Hsla::from(gpui::Rgba::from(theme.alternate_background))
                     })
-                    .child(
-                        Icon::new(tile_icon(tile, checked), if circle { 24. } else { 16. })
-                            .element(cx),
-                    ),
+                    .child(tile_icon(
+                        tile,
+                        checked,
+                        if circle { 24. } else { 16. },
+                        if checked {
+                            theme.highlighted_text
+                        } else {
+                            theme.text
+                        },
+                        cx,
+                    )),
             )
             .children((!circle).then(|| {
                 div()
@@ -358,22 +380,38 @@ impl CenterView {
             .gap(px(4.))
             .children(
                 [
-                    (MediaAction::Previous, "⏮"),
-                    (play, if m.playing { "Ⅱ" } else { "▶" }),
-                    (MediaAction::Next, "⏭"),
+                    (MediaAction::Previous, Glyph::Previous, "Previous"),
+                    (
+                        play,
+                        if m.playing { Glyph::Pause } else { Glyph::Play },
+                        if m.playing { "Pause" } else { "Play" },
+                    ),
+                    (MediaAction::Next, Glyph::Next, "Next"),
                 ]
                 .into_iter()
-                .map(|(action, text)| {
-                    self.control(
-                        frame,
-                        format!("cc-media-{action:?}"),
-                        (text, !m.allows(action)),
-                        Intent::Media(action),
-                        window,
-                        cx,
-                    )
-                    .w(px(30.))
-                    .h(px(25.))
+                .map(|(action, glyph, text)| {
+                    let enabled = m.allows(action);
+                    let pin = frame.pin;
+                    let dispatch = self.dispatch.clone();
+                    controls::Button::new(format!("cc-media-{action:?}"))
+                        .accessibility_label(text.to_owned())
+                        .disabled(!enabled)
+                        .w(px(30.))
+                        .h(px(25.))
+                        .rounded(px(theme.small_radius as f32))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(gpui::Rgba::from(theme.alternate_background))
+                        .child(glyph.element(
+                            16.,
+                            if enabled {
+                                theme.text
+                            } else {
+                                theme.disabled_text
+                            },
+                        ))
+                        .on_click(move |_, _, cx| dispatch(pin, Intent::Media(action), cx))
                 }),
             );
         let root = div()
@@ -419,7 +457,25 @@ impl CenterView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(title(slider.label, window, cx))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(
+                                (if volume {
+                                    if frame.view.volume_icon == "audio-volume-muted-symbolic" {
+                                        Glyph::Muted
+                                    } else {
+                                        Glyph::Volume
+                                    }
+                                } else {
+                                    Glyph::Brightness
+                                })
+                                .element(16., theme.text),
+                            )
+                            .child(title(slider.label, window, cx)),
+                    )
                     .children(volume.then(|| {
                         self.control(
                             frame,
@@ -436,9 +492,11 @@ impl CenterView {
             .child(slider.element(cx))
     }
     fn main(&self, frame: &Frame, window: &Window, cx: &App) -> Div {
+        let (privacy_width, privacy_height) =
+            privacy_view::measure(&frame.view.users, self.style, window, cx);
         let m = Measurements {
-            privacy_width: 292.,
-            privacy_height: 36.,
+            privacy_width,
+            privacy_height,
             brightness_height: 64.,
             sound_height: 64.,
         };
@@ -476,18 +534,12 @@ impl CenterView {
                     .volume
                     .as_ref()
                     .map(|s| self.slider_card(frame, s, true, window, cx)),
-                Module::Privacy => Some(
-                    div()
-                        .size_full()
-                        .rounded(px(theme.medium_radius as f32))
-                        .bg(gpui::Rgba::from(theme.second_background))
-                        .px(px(8.))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(Icon::new("info", 16.).element(cx))
-                        .child(label(&frame.view.users.names, window, cx)),
-                ),
+                Module::Privacy => Some(privacy_view::element(
+                    &frame.view.users,
+                    self.style,
+                    window,
+                    cx,
+                )),
             };
             if let Some(content) = content {
                 let module = place.module;

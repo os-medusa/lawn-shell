@@ -1,0 +1,7 @@
+<!-- Source: lawn-compositor 3b2dad0c87e13a240acd3f4da1e8bd651538a321 data/shell/controlcenter/light/media-playback-pause-symbolic.svg. Original Copyright 2026 Reion Wong, BSD-3-Clause; see LICENSES/Cutefish-BSD-3-Clause.txt. Geometry retained; static palette paint mapped to currentColor; metadata stripped. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
+  <g transform="matrix(1.0156 0 0 1.0156 -0.125 -0.125)" fill="currentColor" stroke-width="1.8257">
+    <rect x="4" y="3" width="2" height="10" rx="1" ry="1" />
+    <rect x="10" y="3" width="2" height="10" rx="1" ry="1" />
+  </g>
+</svg>

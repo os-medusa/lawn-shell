@@ -174,3 +174,11 @@ existing Toolkit DateTime/Locale services; no new clock or filesystem owner.
 Launcher folder overlay composition is adapted from lawn-launcher
 `543924e46a8a50b5faa59fe6758534d07fefe81b`, src/ui.rs folder UI, retaining
 the original source attribution and license described above.
+
+Control Center power review, privacy usage and symbolic artwork follow pinned
+Lawn Compositor 3b2dad0c87e13a240acd3f4da1e8bd651538a321
+and existing Lawn Toolkit controls. The 13 control-center symbolic SVGs are derived from the original
+light assets; their geometry is retained, metadata stripped and static
+paint mapped to currentColor. Original Copyright 2026 Reion Wong and
+Cutefish BSD-3-Clause terms retained in LICENSES/Cutefish-BSD-3-Clause.txt. No live power action or sensor service
+is authorized by these local projections or views.

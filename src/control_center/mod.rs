@@ -20,3 +20,10 @@ mod interaction_tests;
 
 #[cfg(feature = "gui")]
 pub mod view;
+
+#[cfg(feature = "gui")]
+pub mod artwork;
+#[cfg(feature = "gui")]
+pub mod power_view;
+#[cfg(feature = "gui")]
+mod privacy_view;

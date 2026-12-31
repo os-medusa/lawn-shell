@@ -348,6 +348,14 @@ pub struct PowerReviewPin {
     generation: u64,
     action: PowerAction,
 }
+impl PowerReviewPin {
+    pub fn generation(self) -> u64 {
+        self.generation
+    }
+    pub fn action(self) -> PowerAction {
+        self.action
+    }
+}
 #[derive(Debug, PartialEq, Eq)]
 pub struct ConfirmedPowerReview {
     action: PowerAction,
@@ -373,6 +381,14 @@ impl PowerReview {
         Some(PowerReviewPin {
             generation: self.generation,
             action,
+        })
+    }
+    /// Current review metadata only; a displayed pin is not permission to
+    /// execute a system action.
+    pub fn pending(&self) -> Option<PowerReviewPin> {
+        Some(PowerReviewPin {
+            generation: self.generation,
+            action: self.pending?,
         })
     }
     pub fn close(&mut self) {
