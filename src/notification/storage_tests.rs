@@ -266,3 +266,66 @@ fn committed_history_protects_generated_images_until_saved_without_reference() {
         .unwrap();
     assert!(!saved.exists());
 }
+
+#[test]
+fn history_parent_symlink_is_rejected_without_reading_target() {
+    let (directory, mut paths) = fixture();
+    let external = directory.path().join("external");
+    fs::create_dir(&external).unwrap();
+    let target = external.join("notification-history.json");
+    fs::write(&target, r#"[{"summary":"outside the selected path"}]"#).unwrap();
+    let linked = directory.path().join("linked");
+    symlink(&external, &linked).unwrap();
+    paths.history = linked.join("notification-history.json");
+    assert!(Storage::open(paths).is_err());
+    assert_eq!(
+        fs::read_to_string(target).unwrap(),
+        r#"[{"summary":"outside the selected path"}]"#
+    );
+}
+
+#[test]
+fn history_oversize_rejected_before_decoding_and_preserved() {
+    let (_directory, paths) = fixture();
+    let mut file = fs::File::create(&paths.history).unwrap();
+    file.write_all(&[0xff]).unwrap();
+    file.set_len(MAX_HISTORY_BYTES + 1).unwrap();
+    drop(file);
+    let err = Storage::open(paths.clone())
+        .err()
+        .expect("oversized history must not load");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(err.to_string(), "notification history too large");
+    assert_eq!(
+        fs::metadata(&paths.history).unwrap().len(),
+        MAX_HISTORY_BYTES + 1
+    );
+    let mut first = [0];
+    fs::File::open(&paths.history)
+        .unwrap()
+        .read_exact(&mut first)
+        .unwrap();
+    assert_eq!(first, [0xff]);
+    assert!(!paths.settings.exists());
+}
+
+#[test]
+fn history_nonregular_missing_parent_and_path_traversal() {
+    let (directory, mut paths) = fixture();
+    rustix::fs::mkfifoat(
+        rustix::fs::CWD,
+        &paths.history,
+        rustix::fs::Mode::from_raw_mode(0o600),
+    )
+    .unwrap();
+    assert!(Storage::open(paths.clone()).is_err()); // no blocked reader
+    fs::remove_file(&paths.history).unwrap();
+    fs::create_dir(&paths.history).unwrap();
+    assert!(Storage::open(paths.clone()).is_err()); // directory is not history
+    paths.history = directory.path().join("missing/subdir/history.json");
+    let (_, rows) = Storage::open(paths.clone()).unwrap();
+    assert!(rows.is_empty());
+    assert!(!paths.history.parent().unwrap().exists());
+    paths.history = directory.path().join("missing/../history.json");
+    assert!(Storage::open(paths).is_err());
+}

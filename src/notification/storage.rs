@@ -23,6 +23,7 @@ use lawn_toolkit::{
     },
     ui::bitmap::{Bitmap, Format, Scaling, scaled_size},
 };
+use rustix::{fs as rfs, io::Errno};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -349,13 +350,12 @@ fn clean(path: &Path) -> PathBuf {
 }
 
 fn load_history(path: &Path) -> io::Result<Vec<Notification>> {
-    if !regular_file(path)? {
+    let Some(file) = open_history(path)? else {
         return Ok(Vec::new());
-    }
+    };
     let mut text = String::new();
-    fs::File::open(path)?
-        .take(MAX_HISTORY_BYTES + 1)
-        .read_to_string(&mut text)?;
+    // Recheck the input bound while reading: the file may grow after fstat.
+    file.take(MAX_HISTORY_BYTES + 1).read_to_string(&mut text)?;
     if text.len() as u64 > MAX_HISTORY_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -377,6 +377,83 @@ fn load_history(path: &Path) -> io::Result<Vec<Notification>> {
         ));
     }
     Ok(rows.iter().take(HISTORY_LIMIT).map(from_json).collect())
+}
+
+/// Open the exact history file without following a symlink on any path
+/// component. In contrast to a path-based metadata check followed by open,
+/// the directory descriptors and final file identity cannot be redirected
+/// by a substituted symlink between the checks. No directories are created.
+fn open_history(path: &Path) -> io::Result<Option<fs::File>> {
+    if !path.is_absolute()
+        || path.components().count() > 64
+        || !path
+            .components()
+            .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid notification history path",
+        ));
+    }
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing history filename"))?;
+    let parent = path
+        .parent()
+        .filter(|p| *p != Path::new("/"))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing history parent"))?;
+    let dir_flags =
+        rfs::OFlags::PATH | rfs::OFlags::DIRECTORY | rfs::OFlags::NOFOLLOW | rfs::OFlags::CLOEXEC;
+    let mut directory = rfs::open("/", dir_flags, rfs::Mode::empty())?;
+    for component in parent.components() {
+        if let Component::Normal(part) = component {
+            directory = match rfs::openat(&directory, part, dir_flags, rfs::Mode::empty()) {
+                Ok(fd) => fd,
+                Err(Errno::NOENT) => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
+        }
+    }
+    let before = match rfs::statat(&directory, name, rfs::AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => stat,
+        Err(Errno::NOENT) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    // Reject a static nonregular or oversized file before opening/reading it.
+    validate_history_stat(&before)?;
+    let fd = rfs::openat(
+        &directory,
+        name,
+        rfs::OFlags::RDONLY | rfs::OFlags::NOFOLLOW | rfs::OFlags::NONBLOCK | rfs::OFlags::CLOEXEC,
+        rfs::Mode::empty(),
+    )?;
+    let opened = rfs::fstat(&fd)?;
+    // NONBLOCK prevents a FIFO substituted after stat from hanging the open;
+    // the fd check prevents reading anything except the verified regular file.
+    validate_history_stat(&opened)?;
+    if before.st_dev != opened.st_dev || before.st_ino != opened.st_ino {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "notification history changed during open",
+        ));
+    }
+    Ok(Some(fs::File::from(fd)))
+}
+
+fn validate_history_stat(stat: &rfs::Stat) -> io::Result<()> {
+    if rfs::FileType::from_raw_mode(stat.st_mode) != rfs::FileType::RegularFile {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "notification storage path is not a regular file",
+        ));
+    }
+    if stat.st_size < 0 || stat.st_size as u64 > MAX_HISTORY_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "notification history too large",
+        ));
+    }
+    Ok(())
 }
 
 fn from_json(v: &Value) -> Notification {
