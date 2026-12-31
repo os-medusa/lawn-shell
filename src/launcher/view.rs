@@ -15,14 +15,15 @@ use super::{
         Action as MenuAction, MenuPresentation, MenuTicket, Scope as MenuScope,
         Target as MenuTarget,
     },
-    metrics::{Margins, Metrics, Rect, pages_for},
+    metrics::{Direction, Margins, Metrics, Rect, pages_for},
     model::{Model, Row},
+    wheel::{Frame as WheelFrame, WheelDelta, WheelGate},
 };
 use crate::application_icons::{self, DisplayIcons};
 use gpui::{
-    App, AppContext, Bounds, Context, Div, Entity, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Pixels, Point, Render, StatefulInteractiveElement, Styled, Subscription, Window,
-    div, px,
+    App, AppContext, Bounds, Context, Div, Entity, FocusHandle, Focusable, InteractiveElement,
+    IntoElement, MouseButton, ParentElement, Pixels, Point, Render, StatefulInteractiveElement,
+    Styled, Subscription, Window, div, px,
 };
 use lawn_toolkit::ui::{
     controls,
@@ -58,6 +59,12 @@ pub enum Op {
     },
     Launch(String),
     Page(usize),
+    Navigate {
+        scope: MenuScope,
+        direction: Direction,
+        selected: Option<String>,
+    },
+    DismissLauncher,
     RequestMenu {
         target: MenuTarget,
         anchor: (i32, i32),
@@ -443,6 +450,8 @@ pub struct LauncherView {
     dispatch: Dispatch,
     _search_subscription: Subscription,
     drag_bridge: Option<DragBridge>,
+    wheel: WheelGate,
+    focus: FocusHandle,
 }
 impl LauncherView {
     pub fn new(
@@ -504,7 +513,14 @@ impl LauncherView {
             dispatch,
             _search_subscription: subscription,
             drag_bridge: None,
+            wheel: WheelGate::default(),
+            focus: cx.focus_handle(),
         }
+    }
+    /// Future verified host may focus this exact local view only after
+    /// native input/frame admission. Construction never forces focus.
+    pub fn focus_handle(&self) -> FocusHandle {
+        self.focus.clone()
     }
     /// No drag owner is installed by default. Actual native capture and
     /// frame admission remain a host requirement; fixtures may attach a
@@ -785,26 +801,23 @@ impl LauncherView {
             body = body.child(label("Menu unavailable", w, cx));
         }
         let emit = self.dispatch.clone();
-        root.child(
+        root.on_key_down(move |e, _, cx| {
+            if e.keystroke.key == "escape" && !e.keystroke.modifiers.modified() && !e.is_held {
+                cx.stop_propagation();
+                emit(
+                    Intent {
+                        pin,
+                        operation: Op::DismissMenu { ticket, opened },
+                    },
+                    cx,
+                );
+            }
+        })
+        .child(
             div()
                 .absolute()
                 .size_full()
                 .occlude()
-                .on_key_down(move |e, _, cx| {
-                    if e.keystroke.key == "escape"
-                        && !e.keystroke.modifiers.modified()
-                        && !e.is_held
-                    {
-                        cx.stop_propagation();
-                        emit(
-                            Intent {
-                                pin,
-                                operation: Op::DismissMenu { ticket, opened },
-                            },
-                            cx,
-                        );
-                    }
-                })
                 .child(backdrop)
                 .child(body),
         )
@@ -1088,15 +1101,244 @@ impl LauncherView {
         )
     }
 }
+impl LauncherView {
+    fn wheel_frame(&self, m: &Metrics, w: &Window, cx: &App) -> Option<WheelFrame> {
+        let s = &self.snapshot;
+        if !s.catalog_ready || s.menu.is_some() {
+            return None;
+        }
+        if s.folder.is_some() {
+            let (f, row) = s.folder_projection()?;
+            let g = folder_geometry(m, row.children.len(), w, cx);
+            return Some(WheelFrame {
+                pin: s.pin,
+                scope: MenuScope::Folder(f.id.clone()),
+                width: g.panel.w,
+                pages: g.pages,
+                page: f.page.min(g.pages.saturating_sub(1)),
+            });
+        }
+        let pages = pages_for(s.rows.len(), m.page_count.max(1) as usize);
+        if pages == 0 {
+            return None;
+        }
+        Some(WheelFrame {
+            pin: s.pin,
+            scope: MenuScope::Root,
+            width: f64::from(m.width),
+            pages,
+            page: s.page.min(pages - 1),
+        })
+    }
+    fn exact_visible_selection(
+        &self,
+        m: &Metrics,
+        w: &Window,
+        cx: &App,
+        scope: &MenuScope,
+    ) -> Option<String> {
+        let s = &self.snapshot;
+        match scope {
+            MenuScope::Root => s
+                .selected
+                .as_ref()
+                .filter(|id| {
+                    s.page_rows(m).iter().enumerate().any(|(i, row)| {
+                        let r = m.cell_rect(i);
+                        &row.id == *id
+                            && r.x + r.w > 0
+                            && r.x < m.width
+                            && r.y + r.h > 0
+                            && r.y < m.height
+                    })
+                })
+                .cloned(),
+            MenuScope::Folder(parent) => {
+                let (f, row) = s.folder_projection()?;
+                if &f.id != parent {
+                    return None;
+                }
+                let g = folder_geometry(m, row.children.len(), w, cx);
+                let start = f
+                    .page
+                    .min(g.pages.saturating_sub(1))
+                    .saturating_mul(g.capacity);
+                f.selected
+                    .as_ref()
+                    .filter(|id| {
+                        row.children
+                            .iter()
+                            .skip(start)
+                            .take(g.capacity)
+                            .enumerate()
+                            .any(|(i, row)| {
+                                let slot = g.cell(m, i, 0.);
+                                &row.id == *id
+                                    && slot.right() > 0.
+                                    && slot.x < f64::from(m.width)
+                                    && slot.bottom() > 0.
+                                    && slot.y < f64::from(m.height)
+                            })
+                    })
+                    .cloned()
+            }
+        }
+    }
+    fn bind_navigation(
+        &self,
+        root: Div,
+        frame: Option<WheelFrame>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let pin = self.snapshot.pin;
+        let scope = self
+            .snapshot
+            .folder
+            .as_ref()
+            .map_or(MenuScope::Root, |f| MenuScope::Folder(f.id.clone()));
+        let key_frame = frame.clone();
+        let key_scope = scope.clone();
+        let selected = self.exact_visible_selection(&self.metrics(window), window, cx, &scope);
+        let root = root.track_focus(&self.focus).on_key_down(cx.listener(
+            move |view, event: &gpui::KeyDownEvent, w, cx| {
+                if view.snapshot.pin != pin
+                    || view.snapshot.menu.is_some()
+                    || cx.has_active_drag()
+                    || view.search.read(cx).is_composing()
+                    || event.keystroke.modifiers.modified()
+                {
+                    return;
+                }
+                let current_scope = view
+                    .snapshot
+                    .folder
+                    .as_ref()
+                    .map_or(MenuScope::Root, |f| MenuScope::Folder(f.id.clone()));
+                if current_scope != key_scope {
+                    return;
+                }
+                let key = event.keystroke.key.as_str();
+                if key == "escape" && !event.is_held {
+                    let operation = match &key_scope {
+                        MenuScope::Root => Op::DismissLauncher,
+                        MenuScope::Folder(id) => Op::CloseFolder(id.clone()),
+                    };
+                    cx.stop_propagation();
+                    (view.dispatch)(Intent { pin, operation }, cx);
+                    return;
+                }
+                let Some(expected) = key_frame.as_ref() else {
+                    return;
+                };
+                let m = view.metrics(w);
+                if !view.wheel.matches_current(expected)
+                    || view.wheel_frame(&m, w, cx).as_ref() != Some(expected)
+                {
+                    view.wheel.revoke();
+                    return;
+                }
+                let dir = match key {
+                    "left" => Direction::Left,
+                    "right" => Direction::Right,
+                    "up" => Direction::Up,
+                    "down" => Direction::Down,
+                    _ => return,
+                };
+                if matches!(dir, Direction::Left | Direction::Right)
+                    && view.search.read(cx).focus_handle(cx).is_focused(w)
+                {
+                    return;
+                }
+                let current_selected = view.exact_visible_selection(&m, w, cx, &key_scope);
+                if current_selected != selected {
+                    return;
+                }
+                cx.stop_propagation();
+                (view.dispatch)(
+                    Intent {
+                        pin,
+                        operation: Op::Navigate {
+                            scope: key_scope.clone(),
+                            direction: dir,
+                            selected: current_selected,
+                        },
+                    },
+                    cx,
+                );
+            },
+        ));
+        let Some(frame) = frame else {
+            return root;
+        };
+        root.on_scroll(cx.listener(move |view, event: &gpui::ScrollEvent, w, cx| {
+            if view.snapshot.pin != pin {
+                return;
+            }
+            let now = cx.background_executor().now();
+            if view.snapshot.menu.is_some()
+                || cx.has_active_drag()
+                || view.search.read(cx).is_composing()
+            {
+                view.wheel.suspend(now);
+                cx.stop_propagation();
+                return;
+            }
+            let m = view.metrics(w);
+            if !view.wheel.matches_current(&frame)
+                || view.wheel_frame(&m, w, cx).as_ref() != Some(&frame)
+            {
+                view.wheel.revoke();
+                return;
+            }
+            let delta = match event.delta {
+                gpui::ScrollDelta::Lines(p) => WheelDelta::Lines(f64::from(p.x), f64::from(p.y)),
+                gpui::ScrollDelta::Pixels(p) => {
+                    WheelDelta::Pixels(f64::from(f32::from(p.x)), f64::from(f32::from(p.y)))
+                }
+                gpui::ScrollDelta::Pages(p) => WheelDelta::Pages(f64::from(p.x), f64::from(p.y)),
+            };
+            if let Some(target) = view.wheel.wheel(pin, &frame.scope, delta, now) {
+                let operation = match target.scope {
+                    MenuScope::Root => Op::Page(target.page),
+                    MenuScope::Folder(folder) => Op::FolderPage {
+                        folder,
+                        page: target.page,
+                    },
+                };
+                (view.dispatch)(Intent { pin, operation }, cx);
+            }
+            cx.stop_propagation();
+        }))
+    }
+}
 impl Render for LauncherView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let m = self.metrics(window);
+        let now = cx.background_executor().now();
+        let mut wheel_frame = self.wheel_frame(&m, window, cx);
+        if !self.snapshot.catalog_ready {
+            self.wheel.revoke();
+            wheel_frame = None;
+        } else if self.snapshot.menu.is_some() || cx.has_active_drag() {
+            self.wheel.suspend(now);
+            wheel_frame = None;
+        } else if let Some(frame) = wheel_frame.as_ref() {
+            if !self.wheel.observe(frame.clone(), now) {
+                self.wheel.revoke();
+                wheel_frame = None;
+            }
+        } else {
+            self.wheel.revoke();
+        }
         if self.snapshot.menu.is_some() {
-            return self.render_menu(&m, window, cx);
+            return self.render_menu(&m, window, cx).track_focus(&self.focus);
         }
         if self.snapshot.folder.is_some() {
-            return self.render_folder(&m, window, cx, true);
+            let root = self.render_folder(&m, window, cx, true);
+            return self.bind_navigation(root, wheel_frame, window, cx);
         }
+
         let s = &self.snapshot;
         let theme = Theme::current(cx);
         let mut root = div()
@@ -1339,7 +1581,8 @@ impl Render for LauncherView {
             }
             root = root.child(indicator);
         }
-        bind_drag_grid(root, drag_bridge, s.pin, MenuScope::Root, painted)
+        let root = bind_drag_grid(root, drag_bridge, s.pin, MenuScope::Root, painted);
+        self.bind_navigation(root, wheel_frame, window, cx)
     }
 }
 
@@ -2021,5 +2264,202 @@ mod tests {
         let replacement = owner.open(&next, &model, None, target).unwrap();
         assert!(!owner.close(ticket, old));
         assert!(owner.close(replacement.ticket(), current));
+    }
+    #[gpui::test]
+    fn actual_local_wheel_page_and_focused_arrow_only_emit_typed_current_intents(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(lawn_toolkit::ui::init);
+        let mut model = Model::new(Layout::default());
+        model.reconcile(
+            (0..70)
+                .map(|i| InstalledApp {
+                    id: format!("fixture-{i:02}"),
+                    name: format!("Fixture {i:02}"),
+                    ..Default::default()
+                })
+                .collect(),
+        );
+        let pin = ViewPin {
+            context: ContextPin {
+                authority: 1,
+                session: 1,
+                output: 1,
+            },
+            context_revision: 1,
+            catalog: 2,
+            frame: 3,
+        };
+        let snapshot = Snapshot::from_model(pin, Style::Classic, &model, 0, None, true);
+        let emitted = Rc::new(RefCell::new(Vec::new()));
+        let capture = emitted.clone();
+        let (host, visual) = cx.add_window_view(move |w, cx| {
+            LauncherView::new(
+                snapshot,
+                Rc::new(move |event, _| capture.borrow_mut().push(event)),
+                w,
+                cx,
+            )
+        });
+        visual.simulate_accessibility_activation();
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        let tile = visual
+            .debug_bounds("launcher-tile-bounds-fixture-00")
+            .unwrap();
+        let pos = gpui::point(
+            tile.left() + tile.size.width / 2.,
+            tile.top() + tile.size.height / 2.,
+        );
+        visual.simulate_mouse_move(pos, None, Modifiers::default());
+        for n in 0..3 {
+            visual.simulate_event(gpui::ScrollEvent {
+                position: pos,
+                delta: gpui::ScrollDelta::Lines(gpui::point(0., -1.)),
+                modifiers: Modifiers::default(),
+                touch_phase: gpui::TouchPhase::Moved,
+                source: gpui::ScrollSource::Pointer,
+            });
+            assert_eq!(emitted.borrow().len(), if n < 2 { 0 } else { 1 });
+        }
+        assert_eq!(
+            emitted.borrow().last(),
+            Some(&Intent {
+                pin,
+                operation: Op::Page(1)
+            })
+        );
+        visual.simulate_event(gpui::ScrollEvent {
+            position: pos,
+            delta: gpui::ScrollDelta::Pages(gpui::point(0., -1.)),
+            modifiers: Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+        assert_eq!(emitted.borrow().len(), 1);
+        let next = ViewPin { frame: 4, ..pin };
+        let snapshot = Snapshot::from_model(next, Style::Classic, &model, 1, None, true);
+        visual.update(|w, cx| host.update(cx, |v, cx| v.replace_snapshot(snapshot, w, cx)));
+        visual.update(|w, cx| {
+            let focus = host.read(cx).focus_handle();
+            w.focus(&focus, cx);
+            w.draw(cx).clear(cx);
+        });
+        visual.simulate_keystrokes("right");
+        assert_eq!(
+            emitted.borrow().last(),
+            Some(&Intent {
+                pin: next,
+                operation: Op::Navigate {
+                    scope: MenuScope::Root,
+                    direction: Direction::Right,
+                    selected: None
+                }
+            })
+        );
+        assert_eq!(emitted.borrow().len(), 2);
+    }
+    #[gpui::test]
+    fn unknown_catalog_focused_escape_still_emits_exact_dismiss(cx: &mut TestAppContext) {
+        cx.update(lawn_toolkit::ui::init);
+        let model = Model::new(Layout::default());
+        let pin = ViewPin {
+            context: ContextPin {
+                authority: 1,
+                session: 1,
+                output: 1,
+            },
+            context_revision: 1,
+            catalog: 2,
+            frame: 3,
+        };
+        let snapshot = Snapshot::from_model(pin, Style::Classic, &model, 0, None, false);
+        let emitted = Rc::new(RefCell::new(Vec::new()));
+        let capture = emitted.clone();
+        let (host, visual) = cx.add_window_view(move |w, cx| {
+            LauncherView::new(
+                snapshot,
+                Rc::new(move |e, _| capture.borrow_mut().push(e)),
+                w,
+                cx,
+            )
+        });
+        visual.simulate_accessibility_activation();
+        visual.update(|w, cx| {
+            let focus = host.read(cx).focus_handle();
+            w.focus(&focus, cx);
+            w.draw(cx).clear(cx);
+        });
+        visual.simulate_keystrokes("escape");
+        assert_eq!(
+            &*emitted.borrow(),
+            &[Intent {
+                pin,
+                operation: Op::DismissLauncher
+            }]
+        );
+    }
+    #[gpui::test]
+    fn contradictory_same_pin_resize_revokes_old_wheel_before_new_frame(cx: &mut TestAppContext) {
+        cx.update(lawn_toolkit::ui::init);
+        let mut model = Model::new(Layout::default());
+        model.reconcile(
+            (0..70)
+                .map(|i| InstalledApp {
+                    id: format!("fixture-{i:02}"),
+                    name: format!("Fixture {i:02}"),
+                    ..Default::default()
+                })
+                .collect(),
+        );
+        let pin = ViewPin {
+            context: ContextPin {
+                authority: 1,
+                session: 1,
+                output: 1,
+            },
+            context_revision: 1,
+            catalog: 2,
+            frame: 3,
+        };
+        let snapshot = Snapshot::from_model(pin, Style::Classic, &model, 0, None, true);
+        let emitted = Rc::new(RefCell::new(Vec::new()));
+        let capture = emitted.clone();
+        let (host, visual) = cx.add_window_view(move |w, cx| {
+            LauncherView::new(
+                snapshot,
+                Rc::new(move |e, _| capture.borrow_mut().push(e)),
+                w,
+                cx,
+            )
+        });
+        visual.simulate_accessibility_activation();
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        let pos = gpui::point(px(200.), px(200.));
+        let scroll = |delta| gpui::ScrollEvent {
+            position: pos,
+            delta,
+            modifiers: Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        };
+        visual.simulate_mouse_move(pos, None, Modifiers::default());
+        visual.simulate_event(scroll(gpui::ScrollDelta::Lines(gpui::point(0., -2.))));
+        assert!(emitted.borrow().is_empty());
+        visual.simulate_resize(gpui::size(px(500.), px(400.)));
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        visual.simulate_event(scroll(gpui::ScrollDelta::Pages(gpui::point(0., -1.))));
+        assert!(emitted.borrow().is_empty());
+        let next = ViewPin { frame: 4, ..pin };
+        let snapshot = Snapshot::from_model(next, Style::Classic, &model, 0, None, true);
+        visual.update(|w, cx| host.update(cx, |v, cx| v.replace_snapshot(snapshot, w, cx)));
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        visual.simulate_event(scroll(gpui::ScrollDelta::Pages(gpui::point(0., -1.))));
+        assert_eq!(
+            &*emitted.borrow(),
+            &[Intent {
+                pin: next,
+                operation: Op::Page(1)
+            }]
+        );
     }
 }

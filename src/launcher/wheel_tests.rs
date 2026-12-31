@@ -155,3 +155,24 @@ fn unrelated_new_frame_same_page_discards_partial_old_wheel() {
             .is_none()
     );
 }
+
+#[test]
+fn same_pin_geometry_aba_after_revoke_never_matches_old_frame() {
+    let t = Instant::now();
+    let root = Scope::Root;
+    let mut w = WheelGate::default();
+    let a = frame(1, 0, root.clone());
+    assert!(w.observe(a.clone(), t));
+    assert!(w.matches_current(&a));
+    let mut b = a.clone();
+    b.width = 400.;
+    assert!(!w.observe(b.clone(), t));
+    assert!(!w.matches_current(&b));
+    // View rejects contradictory current render and explicitly revokes.
+    w.revoke();
+    assert!(!w.matches_current(&a));
+    assert!(!w.observe(a.clone(), t));
+    let next = frame(2, 0, root);
+    assert!(w.observe(next.clone(), t));
+    assert!(w.matches_current(&next));
+}

@@ -110,6 +110,12 @@ impl WheelGate {
         });
         true
     }
+    /// Read-only exact current local frame membership for sibling focused
+    /// navigation intents. In particular, no same-pin A→B revoke→A revival.
+    /// Actual native presentation is still a separate host receipt.
+    pub fn matches_current(&self, frame: &Frame) -> bool {
+        self.high == frame.pin.frame && self.state.as_ref().is_some_and(|s| &s.frame == frame)
+    }
     /// Modal context/drag begins: lose partial wheel accumulation and any
     /// local pending proposal. Current same pin may later resume cleanly.
     /// Actual in-flight/native effects must still be revoked by host.
