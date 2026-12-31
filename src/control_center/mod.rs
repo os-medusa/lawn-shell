@@ -17,3 +17,6 @@ pub mod slider;
 #[cfg(test)]
 #[path = "interaction_tests.rs"]
 mod interaction_tests;
+
+#[cfg(feature = "gui")]
+pub mod view;

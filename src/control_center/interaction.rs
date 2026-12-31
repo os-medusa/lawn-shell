@@ -200,6 +200,9 @@ impl ControlCenter {
         }
         Ok(Dispatch::default())
     }
+    pub fn style(&self) -> ModulesStyle {
+        self.style
+    }
     pub fn frame(&self) -> Result<Option<Frame>, ObservationError> {
         let Some(page) = self.page else {
             return Ok(None);

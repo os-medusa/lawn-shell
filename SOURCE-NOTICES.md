@@ -99,3 +99,13 @@ Copyright (c) 2026 Medusa OS contributors, MIT. The exact upstream
 license is retained once in LICENSES/Medusa-MIT.txt, identical to the
 standalone Dock and Panel MIT text. No production I/O before the
 legacy writer handoff.
+
+## Control Center
+
+State, source composition and Toolkit presentation under
+src/control_center/ are adapted from pinned Lawn Compositor
+3b2dad0c87e13a240acd3f4da1e8bd651538a321, src/shell/controlcenter/
+and source service observations. Original Reion Wong copyright
+and Cutefish BSD-3-Clause conditions are retained in
+LICENSES/Cutefish-BSD-3-Clause.txt. New local interaction fencing
+and independent shell composition remain GPL-3.0-only.
