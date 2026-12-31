@@ -128,6 +128,9 @@ pub struct Storage {
     // delete paths it generated and recorded itself.
     generated_images: BTreeMap<PathBuf, GeneratedImage>,
     committed_images: BTreeSet<PathBuf>,
+    // None records observed absence, not permission to overwrite a file
+    // that appears after startup. Only a durable commit advances this witness.
+    history_revision: Option<HistoryRevision>,
 }
 
 /// Record both the directory and file inode of a completed image write.
@@ -140,6 +143,36 @@ struct GeneratedImage {
 fn stat_identity(stat: &rfs::Stat) -> (u64, u64) {
     (stat.st_dev, stat.st_ino)
 }
+/// Metadata witness of the history actually loaded or durably written.
+/// This detects ordinary external changes between operations; it is not an
+/// atomic compare-and-swap against a non-cooperating writer racing the final
+/// check and rename/unlink. Exclusive service ownership and lease remain required.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HistoryRevision {
+    identity: (u64, u64),
+    size: i128,
+    modified: (i128, i128),
+    changed: (i128, i128),
+}
+
+impl HistoryRevision {
+    fn from_stat(stat: &rfs::Stat) -> Self {
+        Self {
+            identity: stat_identity(stat),
+            size: i128::from(stat.st_size),
+            modified: (i128::from(stat.st_mtime), i128::from(stat.st_mtime_nsec)),
+            changed: (i128::from(stat.st_ctime), i128::from(stat.st_ctime_nsec)),
+        }
+    }
+}
+
+fn history_changed_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "notification history changed outside this storage owner",
+    )
+}
+
 fn valid_owned_regular_file(stat: &rfs::Stat) -> bool {
     rfs::FileType::from_raw_mode(stat.st_mode) == rfs::FileType::RegularFile
         && stat.st_uid == process::geteuid().as_raw()
@@ -151,7 +184,7 @@ impl Storage {
     /// The caller must hold both service names for production paths throughout
     /// the lifetime of this owner; test paths must be explicit private fixtures.
     pub fn open(paths: StoragePaths) -> io::Result<(Self, Vec<Notification>)> {
-        let history = load_history(&paths.history)?;
+        let (history, history_revision) = load_history(&paths.history)?;
         let settings = load_settings(&paths.settings)?;
         let committed_images = image_references(&history);
         Ok((
@@ -160,6 +193,7 @@ impl Storage {
                 settings,
                 generated_images: BTreeMap::new(),
                 committed_images,
+                history_revision,
             },
             history,
         ))
@@ -277,7 +311,8 @@ impl Storage {
                 "notification history too large",
             ));
         }
-        write_private(&self.paths.history, data.as_bytes())?;
+        let revision = write_private(&self.paths.history, data.as_bytes(), self.history_revision)?;
+        self.history_revision = Some(revision);
         self.committed_images = image_references(&rows[..rows.len().min(HISTORY_LIMIT)]);
         Ok(())
     }
@@ -402,6 +437,10 @@ impl Storage {
         candidates: &[PathBuf],
         keep: &[PathBuf],
     ) -> io::Result<()> {
+        // Even a non-history model transition may retire an image. An
+        // external restore may now reference it, so never rely on a stale
+        // committed-reference set to authorize removal.
+        self.ensure_history_revision()?;
         let Some(directory) = open_image_directory(&self.paths.images, false)? else {
             return Ok(());
         };
@@ -438,6 +477,7 @@ impl Storage {
                     // Directory-relative unlink cannot follow a substituted
                     // parent symlink. A malicious same-UID process racing the
                     // final stat/unlink is outside the cooperating ownership contract.
+                    self.ensure_history_revision()?;
                     match rfs::unlinkat(&directory, name, rfs::AtFlags::empty()) {
                         Ok(()) => deleted = true,
                         Err(Errno::NOENT) => (),
@@ -453,6 +493,14 @@ impl Storage {
         }
         if deleted {
             rfs::fsync(&directory)?;
+        }
+        Ok(())
+    }
+
+    fn ensure_history_revision(&self) -> io::Result<()> {
+        let current = open_history(&self.paths.history)?.map(|(_, revision)| revision);
+        if current != self.history_revision {
+            return Err(history_changed_error());
         }
         Ok(())
     }
@@ -486,18 +534,25 @@ fn clean(path: &Path) -> PathBuf {
     result
 }
 
-fn load_history(path: &Path) -> io::Result<Vec<Notification>> {
-    let Some(file) = open_history(path)? else {
-        return Ok(Vec::new());
+fn load_history(path: &Path) -> io::Result<(Vec<Notification>, Option<HistoryRevision>)> {
+    let Some((mut file, revision)) = open_history(path)? else {
+        return Ok((Vec::new(), None));
     };
     let mut text = String::new();
     // Recheck the input bound while reading: the file may grow after fstat.
-    file.take(MAX_HISTORY_BYTES + 1).read_to_string(&mut text)?;
+    (&mut file)
+        .take(MAX_HISTORY_BYTES + 1)
+        .read_to_string(&mut text)?;
     if text.len() as u64 > MAX_HISTORY_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "notification history too large",
         ));
+    }
+    let after = rfs::fstat(&file)?;
+    validate_history_stat(&after)?;
+    if HistoryRevision::from_stat(&after) != revision || text.len() as i128 != revision.size {
+        return Err(history_changed_error());
     }
     let Some(Value::Array(rows)) = Value::parse(&text) else {
         return Err(io::Error::new(
@@ -513,14 +568,17 @@ fn load_history(path: &Path) -> io::Result<Vec<Notification>> {
             "malformed notification history row",
         ));
     }
-    Ok(rows.iter().take(HISTORY_LIMIT).map(from_json).collect())
+    Ok((
+        rows.iter().take(HISTORY_LIMIT).map(from_json).collect(),
+        Some(revision),
+    ))
 }
 
 /// Open the exact history file without following a symlink on any path
 /// component. In contrast to a path-based metadata check followed by open,
 /// the directory descriptors and final file identity cannot be redirected
 /// by a substituted symlink between the checks. No directories are created.
-fn open_history(path: &Path) -> io::Result<Option<fs::File>> {
+fn open_history(path: &Path) -> io::Result<Option<(fs::File, HistoryRevision)>> {
     if !path.is_absolute()
         || path.components().count() > 64
         || !path
@@ -568,13 +626,11 @@ fn open_history(path: &Path) -> io::Result<Option<fs::File>> {
     // NONBLOCK prevents a FIFO substituted after stat from hanging the open;
     // the fd check prevents reading anything except the verified regular file.
     validate_history_stat(&opened)?;
-    if before.st_dev != opened.st_dev || before.st_ino != opened.st_ino {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "notification history changed during open",
-        ));
+    let revision = HistoryRevision::from_stat(&opened);
+    if HistoryRevision::from_stat(&before) != revision {
+        return Err(history_changed_error());
     }
-    Ok(Some(fs::File::from(fd)))
+    Ok(Some((fs::File::from(fd), revision)))
 }
 
 fn validate_history_stat(stat: &rfs::Stat) -> io::Result<()> {
@@ -651,7 +707,11 @@ fn regular_file(path: &Path) -> io::Result<bool> {
 /// unique temporary creation, rename and directory sync. The caller cannot
 /// treat the history as committed until this barrier succeeds; cache cleanup
 /// must never race a rename that is not durable after process/power loss.
-fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
+fn write_private(
+    path: &Path,
+    data: &[u8],
+    expected: Option<HistoryRevision>,
+) -> io::Result<HistoryRevision> {
     if !path.is_absolute()
         || path.components().count() > 64
         || !path
@@ -670,7 +730,7 @@ fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing history filename"))?;
-    let directory = open_storage_directory(parent, true)?.ok_or_else(|| {
+    let directory = open_storage_directory(parent, expected.is_none())?.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
             "notification history parent missing",
@@ -703,17 +763,19 @@ fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
         }
         Ok(())
     };
-    let current_target = || -> io::Result<Option<(u64, u64)>> {
+    let current_target = || -> io::Result<Option<HistoryRevision>> {
         match rfs::statat(&directory, name, rfs::AtFlags::SYMLINK_NOFOLLOW) {
             Ok(stat) => {
                 validate_history_stat(&stat)?;
-                Ok(Some(stat_identity(&stat)))
+                Ok(Some(HistoryRevision::from_stat(&stat)))
             }
             Err(Errno::NOENT) => Ok(None),
             Err(error) => Err(error.into()),
         }
     };
-    let target = current_target()?;
+    if current_target()? != expected {
+        return Err(history_changed_error());
+    }
     let temporary = format!(".notification-history-{}.tmp", Uuid::generate());
     let mode = rfs::Mode::from_raw_mode(0o600);
     let fd = rfs::openat(
@@ -728,7 +790,7 @@ fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
     )?;
     let before = rfs::fstat(&fd)?;
     let temp_identity = stat_identity(&before);
-    let write = || -> io::Result<()> {
+    let write = || -> io::Result<HistoryRevision> {
         rfs::fchmod(&fd, mode)?;
         let mut file = fs::File::from(fd);
         file.write_all(data)?;
@@ -742,7 +804,7 @@ fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
         if !valid_owned_regular_file(&written)
             || !valid_owned_regular_file(&named)
             || stat_identity(&written) != temp_identity
-            || stat_identity(&named) != temp_identity
+            || HistoryRevision::from_stat(&written) != HistoryRevision::from_stat(&named)
             || written.st_size < 0
             || written.st_size as usize != data.len()
         {
@@ -752,23 +814,29 @@ fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
             ));
         }
         verify_parent()?;
-        if current_target()? != target {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "notification history target changed",
-            ));
+        if current_target()? != expected {
+            return Err(history_changed_error());
         }
         rfs::renameat(&directory, temporary.as_str(), &directory, name)?;
         rfs::fsync(&directory)?;
         verify_parent()?;
         let committed = rfs::statat(&directory, name, rfs::AtFlags::SYMLINK_NOFOLLOW)?;
-        if !valid_owned_regular_file(&committed) || stat_identity(&committed) != temp_identity {
+        let committed_fd = rfs::fstat(&file)?;
+        let revision = HistoryRevision::from_stat(&committed);
+        let written_revision = HistoryRevision::from_stat(&written);
+        if !valid_owned_regular_file(&committed)
+            || !valid_owned_regular_file(&committed_fd)
+            || revision.identity != temp_identity
+            || revision.size != written_revision.size
+            || revision.modified != written_revision.modified
+            || revision != HistoryRevision::from_stat(&committed_fd)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "notification history commit changed",
             ));
         }
-        Ok(())
+        Ok(revision)
     };
     let result = write();
     // A failed pre-rename write can leave a temporary file. Remove only

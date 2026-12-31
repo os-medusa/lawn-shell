@@ -428,3 +428,102 @@ fn history_atomic_replacement_preserves_controlled_0755_parent_and_no_temporary_
     assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
     assert_eq!(Storage::open(paths).unwrap().1[0].summary, "Second");
 }
+
+#[test]
+fn review46_history_external_replacement_after_load_not_overwritten() {
+    let (directory, paths) = fixture();
+    fs::write(&paths.history, r#"[{"summary":"Before"}]"#).unwrap();
+    let (mut storage, rows) = Storage::open(paths.clone()).unwrap();
+    assert_eq!(rows[0].summary, "Before");
+    let replacement = directory.path().join("replacement-history.json");
+    let replacement_bytes = br#"[{"summary":"Newer external restore"}]"#;
+    fs::write(&replacement, replacement_bytes).unwrap();
+    fs::rename(&replacement, &paths.history).unwrap();
+    let result = storage.save_history(&[Notification {
+        summary: "Stale local".into(),
+        ..Notification::default()
+    }]);
+    assert!(result.is_err());
+    assert_eq!(fs::read(&paths.history).unwrap(), replacement_bytes);
+}
+
+#[test]
+fn review46_history_absent_then_external_create_not_overwritten() {
+    let (_directory, paths) = fixture();
+    let (mut storage, rows) = Storage::open(paths.clone()).unwrap();
+    assert!(rows.is_empty());
+    let external = br#"[{"summary":"Created externally"}]"#;
+    fs::write(&paths.history, external).unwrap();
+    assert!(storage.save_history(&[Notification::default()]).is_err());
+    assert_eq!(fs::read(&paths.history).unwrap(), external);
+}
+
+#[test]
+fn review46_history_deleted_after_load_not_recreated() {
+    let (_directory, paths) = fixture();
+    fs::write(&paths.history, br#"[{"summary":"Deleted externally"}]"#).unwrap();
+    let (mut storage, rows) = Storage::open(paths.clone()).unwrap();
+    fs::remove_file(&paths.history).unwrap();
+    assert!(storage.save_history(&rows).is_err());
+    assert!(!paths.history.exists());
+}
+
+#[test]
+fn review46_history_in_place_external_edit_after_commit_keeps_external_bytes_and_cache() {
+    use std::{
+        os::unix::fs::MetadataExt,
+        time::{Duration, SystemTime},
+    };
+    let (_directory, paths) = fixture();
+    let (mut storage, _) = Storage::open(paths.clone()).unwrap();
+    let hint = ImageHint::from_data((1, 1, 3, false, 8, 3, vec![5, 10, 20])).unwrap();
+    let saved_image = storage.save_image(&hint).unwrap();
+    let row = Notification {
+        summary: "First".into(),
+        image: saved_image.to_string_lossy().into_owned(),
+        ..Notification::default()
+    };
+    storage.save_history(&[row]).unwrap();
+    let original = fs::metadata(&paths.history).unwrap();
+    let mut external = fs::read(&paths.history).unwrap();
+    let index = external.windows(5).position(|w| w == b"First").unwrap();
+    external[index..index + 5].copy_from_slice(b"Other");
+    fs::write(&paths.history, &external).unwrap();
+    fs::File::open(&paths.history)
+        .unwrap()
+        .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(946_684_800))
+        .unwrap();
+    let edited = fs::metadata(&paths.history).unwrap();
+    assert_eq!(
+        (original.dev(), original.ino(), original.len()),
+        (edited.dev(), edited.ino(), edited.len())
+    );
+    assert_ne!(original.modified().unwrap(), edited.modified().unwrap());
+    assert!(storage.save_history(&[]).is_err());
+    assert_eq!(fs::read(&paths.history).unwrap(), external);
+    assert!(saved_image.exists());
+    // A stale history must also block cleanup, even if invoked directly.
+    assert!(storage.cleanup_generated_images(&[]).is_err());
+    assert!(saved_image.exists());
+}
+
+#[test]
+fn review46_history_external_new_reference_blocks_nonhistory_cleanup() {
+    let (_directory, paths) = fixture();
+    let (mut storage, _) = Storage::open(paths.clone()).unwrap();
+    let hint = ImageHint::from_data((1, 1, 3, false, 8, 3, vec![5, 10, 20])).unwrap();
+    let saved = storage.save_image(&hint).unwrap();
+    // Simulate an external restore while a live-only image is owned by Shell.
+    let row = Notification {
+        summary: "Restored externally".into(),
+        image: saved.to_string_lossy().into_owned(),
+        ..Notification::default()
+    };
+    let external = Value::Array(vec![to_json(&row)]).serialize(true);
+    fs::write(&paths.history, external.as_bytes()).unwrap();
+    // A non-history transition (e.g. closing a live banner) must not delete
+    // a file that the external history now references.
+    assert!(storage.cleanup_generated_images(&[]).is_err());
+    assert!(saved.exists());
+    assert_eq!(fs::read_to_string(&paths.history).unwrap(), external);
+}
