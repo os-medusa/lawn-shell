@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Internal clipboard history data and picker state. The compositor remains
+//! the authority for the current selection, session and delivery. No live
+//! clipboard, D-Bus, Wayland connection or synthetic input is owned here.
+pub mod content;
+pub mod picker;

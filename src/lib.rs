@@ -11,3 +11,5 @@ pub mod shell_app;
 pub mod control_center;
 
 pub mod launcher;
+
+pub mod clipboard_history;

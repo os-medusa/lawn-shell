@@ -3180,6 +3180,7 @@ dependencies = [
  "futures-lite",
  "gpui-fast",
  "gpui-fast-platform",
+ "icu_casemap",
  "lawn-toolkit",
  "libc",
  "png",

@@ -44,3 +44,13 @@ windowed `b9331feaf41b332672d4f0d4302056552a5a8323`, FullScreen
 `86927660c7290623300d660774ddb15ef24648cd`. The folder geometry source
 retains its original Copyright 2026 Sacha Grandcolas and Medusa OS
 contributors. New local launch-request fencing remains GPL-3.0-only.
+
+## Clipboard history
+
+The pure clipboard history codec/picker and subsequent local-store modules
+under `src/clipboard_history/` are adapted from the pinned compositor
+`3b2dad0c87e13a240acd3f4da1e8bd651538a321`, specifically
+`src/shell/clipboard/{clipboard_store,clipboard_monitor,clipboard_history,clipboard_picker_view}.rs`.
+Original Copyright 2026 Reion Wong and the BSD-3-Clause terms retained in
+`LICENSES/Cutefish-BSD-3-Clause.txt` apply to their original contributions.
+New local validation and model fencing remain GPL-3.0-only.
