@@ -21,7 +21,7 @@ use std::sync::Once;
 const ICON_SIZE: f64 = 14.;
 const TRACK_WIDTH: u32 = WIDTH - 2 * PADDING;
 
-fn glyph_name(icon: LevelIcon) -> &'static str {
+pub(super) fn glyph_name(icon: LevelIcon) -> &'static str {
     match icon {
         LevelIcon::VolumeMuted => "lawn-osd-volume-muted",
         LevelIcon::VolumeLow => "lawn-osd-volume-low",
@@ -35,7 +35,7 @@ fn glyph_name(icon: LevelIcon) -> &'static str {
 }
 // Fixed embedded original SVGs only, registered under names local to this
 // component through the existing Toolkit glyph cache, never from device paths.
-fn init_glyphs() {
+pub(super) fn init_glyphs() {
     static INIT: Once = Once::new();
     INIT.call_once(|| {
         for (icon, bytes) in [
