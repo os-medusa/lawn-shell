@@ -168,6 +168,49 @@ impl<W: Clone + Eq, N: Clone + Eq> ContentGate<W, N> {
         });
         Ok(ticket)
     }
+    /// Read the exact active pending ticket from independently observed live
+    /// facts. Native Toolkit for_current must receive this ticket, never the
+    /// captured callback's ticket merely echoed back as current.
+    pub(super) fn pending_ticket(
+        &self,
+        controller: &Controller,
+        role: Role,
+        window: &W,
+        native: &N,
+        configure: &ConfigureContent,
+    ) -> Option<&ContentTicket<W, N>> {
+        let slot = self.slots[index(role)].as_ref()?;
+        (!slot.observed
+            && controller.is_prepared(slot.ticket.owner, &slot.ticket.frame)
+            && slot.ticket.window == *window
+            && slot.ticket.native == *native
+            && slot.ticket.configure == *configure
+            && configure.matches(&slot.ticket.frame))
+        .then_some(&slot.ticket)
+    }
+    /// Missing actual current native/configure identity or an inapplicable
+    /// feedback result may only retire this exact still-pending attempt.
+    /// A duplicate callback cannot revoke already-observed exact content.
+    pub(super) fn reject_pending(
+        &mut self,
+        controller: &mut Controller,
+        ticket: &ContentTicket<W, N>,
+    ) -> Outcome {
+        let i = index(ticket.frame.role);
+        if self.slots[i]
+            .as_ref()
+            .is_none_or(|s| s.observed || s.ticket != *ticket)
+        {
+            return Outcome::Ignored;
+        }
+        self.slots[i] = None;
+        if controller.is_prepared(ticket.owner, &ticket.frame)
+            || controller.is_current(ticket.owner, &ticket.frame)
+        {
+            controller.withdraw(ticket.frame.pin);
+        }
+        Outcome::RetireExact
+    }
     /// Consume one exact terminal native result at the current window update.
     /// Actual native WindowId/PresentationSurface/configure/visible root data
     /// must be freshly captured by the caller, not echoed from the ticket.
@@ -199,16 +242,7 @@ impl<W: Clone + Eq, N: Clone + Eq> ContentGate<W, N> {
                     display: Some(ticket.frame.output.display),
                 });
         if !valid {
-            self.slots[i] = None;
-            if controller.is_prepared(ticket.owner, &ticket.frame)
-                || controller.is_current(ticket.owner, &ticket.frame)
-            {
-                // An independently admitted exact frame before its content
-                // result is a host-ordering contradiction. Revoke it too;
-                // never leave actions live after a negative or premature ack.
-                controller.withdraw(ticket.frame.pin);
-            }
-            return Outcome::RetireExact;
+            return self.reject_pending(controller, ticket);
         }
         self.slots[i]
             .as_mut()

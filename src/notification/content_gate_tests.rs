@@ -315,3 +315,38 @@ fn premature_external_admission_is_withdrawn_on_terminal_or_reconcile() {
     );
     assert!(c.is_prepared(o, &successor));
 }
+
+#[test]
+fn current_ticket_read_and_reject_are_exact_and_never_retire_observed_content() {
+    let (mut c, o, _) = active();
+    let mut g = Gate::default();
+    let f = frame(&mut c, 1, Role::Centre);
+    let old = begin(&mut g, &mut c, o, &f, 11, 101);
+    assert_eq!(
+        g.pending_ticket(&c, Role::Centre, &11, &101, &config(&f, 1)),
+        Some(&old)
+    );
+    assert!(
+        g.pending_ticket(&c, Role::Centre, &11, &102, &config(&f, 1))
+            .is_none()
+    );
+    let next = frame(&mut c, 1, Role::Centre);
+    assert_eq!(g.reconcile(&mut c), vec![old.clone()]);
+    let current = begin(&mut g, &mut c, o, &next, 11, 101);
+    assert_eq!(g.reject_pending(&mut c, &old), Outcome::Ignored);
+    assert_eq!(
+        g.pending_ticket(&c, Role::Centre, &11, &101, &config(&next, 1)),
+        Some(&current)
+    );
+    assert_eq!(
+        g.receive(&mut c, &current, &11, &101, &config(&next, 1), presented()),
+        Outcome::ContentOnly
+    );
+    assert!(
+        g.pending_ticket(&c, Role::Centre, &11, &101, &config(&next, 1))
+            .is_none()
+    );
+    assert_eq!(g.reject_pending(&mut c, &current), Outcome::Ignored);
+    assert!(g.content_current(&c, &current, &11, &101, &config(&next, 1)));
+    assert!(!c.is_current(o, &next));
+}
