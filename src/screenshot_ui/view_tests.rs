@@ -395,6 +395,209 @@ fn actual_partial_shift_drag_locks_previous_axis_and_resets_on_release(cx: &mut 
     });
 }
 
+#[gpui::test]
+fn active_partial_space_drag_translates_and_resumes_only_with_local_focus(cx: &mut TestAppContext) {
+    cx.update(lawn_toolkit::ui::init);
+    let emitted = Rc::new(RefCell::new(Vec::new()));
+    let capture = emitted.clone();
+    let mut ui = CaptureUi::default();
+    assert!(ui.observe_host(synthetic_host([false, false, true, false, false, false])));
+    assert!(ui.start_partial(false));
+    let (host, visual) = cx.add_window_view(move |_, _| fixture(ui, capture, true));
+    visual.update(|w, cx| w.draw(cx).clear(cx));
+    let preview = visual.debug_bounds("capture-selection-preview").unwrap();
+    let position = |x: f32, y: f32| {
+        point(
+            preview.left() + preview.size.width * (x / 1000.),
+            preview.top() + preview.size.height * (y / 800.),
+        )
+    };
+    let space = gpui::Keystroke::parse("space").unwrap();
+    let key_down = |is_held| gpui::KeyDownEvent {
+        keystroke: space.clone(),
+        is_held,
+        prefer_character_input: false,
+    };
+    visual.simulate_mouse_down(
+        position(400., 300.),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    visual.simulate_mouse_move(
+        position(500., 350.),
+        Some(MouseButton::Left),
+        Modifiers::default(),
+    );
+    visual.update(|w, cx| w.draw(cx).clear(cx));
+
+    // A held/repeated key is not a new Space press.
+    visual.simulate_event(key_down(true));
+    host.update(visual, |h, _| {
+        assert!(
+            !h.preview
+                .borrow()
+                .gesture
+                .unwrap()
+                .partial
+                .unwrap()
+                .space_held()
+        );
+    });
+    visual.simulate_event(key_down(false));
+    host.update(visual, |h, _| {
+        assert!(
+            h.preview
+                .borrow()
+                .gesture
+                .unwrap()
+                .partial
+                .unwrap()
+                .space_held()
+        );
+    });
+    visual.simulate_mouse_move(
+        position(530., 370.),
+        Some(MouseButton::Left),
+        Modifiers {
+            alt: true,
+            shift: true,
+            ..Modifiers::default()
+        },
+    );
+    visual.update(|w, cx| w.draw(cx).clear(cx));
+    host.update(visual, |h, _| {
+        assert_eq!(
+            h.preview.borrow().gesture.unwrap().draft,
+            Some(Rect {
+                x: 430,
+                y: 320,
+                width: 100,
+                height: 50,
+            })
+        );
+    });
+    visual.simulate_event(gpui::KeyUpEvent {
+        keystroke: space.clone(),
+    });
+    visual.simulate_mouse_move(
+        position(580., 410.),
+        Some(MouseButton::Left),
+        Modifiers::default(),
+    );
+    assert!(emitted.borrow().is_empty());
+    visual.simulate_mouse_up(
+        position(580., 410.),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    let action = {
+        let mut actions = emitted.borrow_mut();
+        assert_eq!(actions.len(), 1);
+        actions.pop().unwrap()
+    };
+    assert_eq!(
+        action.op,
+        UiOp::FinishRegion(Rect {
+            x: 430,
+            y: 320,
+            width: 150,
+            height: 90,
+        })
+    );
+    host.update(visual, |h, _| {
+        assert!(action.matches(&h.ui));
+        assert!(h.preview.borrow().gesture.is_none());
+    });
+
+    // Idle Space does not synthesize a native surface pick. A later focus
+    // loss after Space key-up still cancels the active Partial gesture.
+    visual.simulate_event(key_down(false));
+    visual.simulate_event(gpui::KeyUpEvent {
+        keystroke: space.clone(),
+    });
+    assert!(emitted.borrow().is_empty());
+    visual.simulate_mouse_down(
+        position(400., 300.),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    visual.simulate_mouse_move(
+        position(500., 350.),
+        Some(MouseButton::Left),
+        Modifiers::default(),
+    );
+    visual.update(|w, cx| w.draw(cx).clear(cx));
+    visual.simulate_event(key_down(false));
+    host.update(visual, |h, _| {
+        assert!(
+            h.preview
+                .borrow()
+                .gesture
+                .unwrap()
+                .partial
+                .unwrap()
+                .space_held()
+        );
+    });
+    visual.simulate_event(gpui::KeyUpEvent {
+        keystroke: space.clone(),
+    });
+    let (context, old_focus) = host.update(visual, |h, _| {
+        let state = h.preview.borrow();
+        assert!(!state.gesture.unwrap().partial.unwrap().space_held());
+        (state.context.unwrap(), state.focus.clone().unwrap())
+    });
+    visual.update(|w, cx| {
+        w.blur(cx);
+        w.draw(cx).clear(cx);
+    });
+    visual.simulate_mouse_up(
+        position(500., 350.),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    assert!(emitted.borrow().is_empty());
+    host.update(visual, |h, _| assert!(h.preview.borrow().gesture.is_none()));
+
+    // A new explicit pointer press re-focuses the same semantic context. A
+    // delayed old focus-out transition must not consume this new gesture.
+    visual.simulate_mouse_down(
+        position(400., 300.),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    visual.simulate_mouse_move(
+        position(500., 350.),
+        Some(MouseButton::Left),
+        Modifiers::default(),
+    );
+    visual.update(|w, cx| {
+        w.draw(cx).clear(cx);
+        let mut state = host.read(cx).preview.borrow_mut();
+        assert!(old_focus.is_focused(w));
+        assert!(!state.retire_unfocused(context, &old_focus, w));
+        assert!(state.gesture.is_some());
+    });
+
+    // Ordinary Partial drag without Space is also invalid after focus loss.
+    visual.update(|w, cx| {
+        w.blur(cx);
+        w.draw(cx).clear(cx);
+    });
+    visual.simulate_mouse_move(
+        position(520., 370.),
+        Some(MouseButton::Left),
+        Modifiers::default(),
+    );
+    visual.simulate_mouse_up(
+        position(520., 370.),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    assert!(emitted.borrow().is_empty());
+    host.update(visual, |h, _| assert!(h.preview.borrow().gesture.is_none()));
+}
+
 #[test]
 fn source_safe_result_status_never_displays_saved_locator_or_name() {
     let mut saved = CaptureUi::default();

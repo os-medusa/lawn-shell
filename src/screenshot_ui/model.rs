@@ -273,6 +273,9 @@ pub(super) struct PartialDrag {
     anchor: Point,
     draft: Rect,
     shift_lock: Option<(Point, Rect)>,
+    last: Point,
+    space_held: bool,
+    live: bool,
 }
 
 impl PartialDrag {
@@ -294,10 +297,54 @@ impl PartialDrag {
                 height: 0,
             },
             shift_lock: None,
+            last: anchor,
+            space_held: false,
+            live: true,
         })
     }
 
+    #[cfg(any(feature = "gui", test))]
+    pub(super) fn set_space(&mut self, held: bool) {
+        self.space_held = held && self.live;
+    }
+
+    #[cfg(test)]
+    pub(super) fn space_held(self) -> bool {
+        self.space_held
+    }
+
     pub(super) fn update(&mut self, p: Point, alt: bool, shift: bool) -> Option<Rect> {
+        if !self.live {
+            return None;
+        }
+        let last = std::mem::replace(&mut self.last, p);
+        if self.space_held {
+            // Space translates both the last draft and the anchor, without
+            // modifying the Shift lock or clamping to the output. The view
+            // clips display only; the selection model checks the final target.
+            let dx = i64::from(p.x) - i64::from(last.x);
+            let dy = i64::from(p.y) - i64::from(last.y);
+            let translate = |x: i32, y: i32| {
+                Some(Point {
+                    x: i32::try_from(i64::from(x) + dx).ok()?,
+                    y: i32::try_from(i64::from(y) + dy).ok()?,
+                })
+            };
+            let moved =
+                translate(self.anchor.x, self.anchor.y).zip(translate(self.draft.x, self.draft.y));
+            if let Some((anchor, origin)) = moved
+                && i64::from(origin.x) + i64::from(self.draft.width) <= i64::from(i32::MAX)
+                && i64::from(origin.y) + i64::from(self.draft.height) <= i64::from(i32::MAX)
+            {
+                self.anchor = anchor;
+                self.draft.x = origin.x;
+                self.draft.y = origin.y;
+                return self.draft.valid().then_some(self.draft);
+            }
+            self.live = false;
+            self.space_held = false;
+            return None;
+        }
         let (x, y) = (i64::from(self.anchor.x), i64::from(self.anchor.y));
         let (px, py) = (i64::from(p.x), i64::from(p.y));
         let (mut left, mut top, mut right, mut bottom) = if alt {
