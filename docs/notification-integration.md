@@ -7,8 +7,10 @@ No compositor, Dock, Panel or Lawn Auth changes are proposed in this repository.
 Compositor reference: `3b2dad0c87e13a240acd3f4da1e8bd651538a321`;
 Toolkit `6ba55a86d25c2b543159d9a282ab04f44f428304`, stock GPUI Fast 0.1.24.
 The optional [native frame feedback adapter](native-frame-presentation.md)
-is disabled by default and has no production host. Its content result alone
-is not a complete configure, input or secure-presentation receipt.
+is disabled by default and has no production host. Its content-only consumer
+passed a disposable [hosted Sway probe](https://github.com/os-medusa/lawn-shell/actions/runs/52999248489/job/164101002658)
+with real Wayland feedback and synthetic host facts. That result is not a
+complete authenticated configure, input or secure-presentation receipt.
 
 ## 1. Notification service and storage ownership
 
@@ -119,9 +121,10 @@ state. No new privileged API, authentication scheme or wire names are assumed.
 | Evidence | Required outcome |
 | --- | --- |
 | Pure model / fake clock | Sender isolation, actions, DND/Off, urgency, replacement, expiry, grouped history and stale generations. |
-| Isolated D-Bus | Both-name arbitration/rollback and restart, sender ownership, disconnect; private Channel fixtures pass. The fixture-owned `dbus-daemon` migration test passed [1/1 on hosted Linux](https://github.com/os-medusa/lawn-shell/actions/runs/52976778998/job/164025873896) at `303b6f2` (synthetic data only). Local sandbox still blocked; deployed legacy-writer handoff and native presentation remain unverified. |
+| Isolated D-Bus | Both-name arbitration/rollback and restart, sender ownership, disconnect; private Channel fixtures pass. The fixture-owned `dbus-daemon` migration test passed [1/1 on hosted Linux](https://github.com/os-medusa/lawn-shell/actions/runs/52976778998/job/164025873896) at `303b6f2` (synthetic data only). Local sandbox still blocked; deployed legacy-writer handoff and native Lawn presentation remain unverified. |
 | Synthetic storage | Legacy fields, durable rename and parent sync before cleanup, lease across epochs, bounded images, stale revisions and no legacy prune. |
 | GPUI fixtures / offscreen rendering | Actual measured stack, themed widgets and controls, inert markup/peeks, thumbnails and exact local asset lifecycle; not live presentation. |
+| Hosted headless Wayland content-feedback fixture | Exact real output/committed frame presentation, content-only adapter result and stale native-surface isolation passed [on disposable Sway](https://github.com/os-medusa/lawn-shell/actions/runs/52999248489/job/164101002658). Host owner/session/configure epochs remain synthetic; no notification surface, input or action admission. |
 | Authorized desktop acceptance on a supported installed session | Legacy writer absence or handoff, authenticated lock/output transitions, valid configure/present/input/teardown receipts, real hotplug and closure, no focus theft, shell restart preserving compositor and applications. |
 
 The final gate is outstanding. The executable must not claim production

@@ -75,11 +75,45 @@ cargo clippy --config "$trial/overlay/patch.toml" --locked --offline \
 
 Do not commit the generated patch directories, absolute paths, overlay config
 or disposable lock. Keep the canonical lock and ordinary feature graph unchanged.
-The tests use synthetic state and GPUI TestPlatform: positive content-only
-reducer correlation, rejected stale/negative results, actual SDK type mapping,
-unsupported TestPlatform feedback and registration outside drawing. A positive
-native observation requires a real, independently authenticated current root
-configure, opaque surface/window identity, output and rendered membership.
-An actual secure session, role grant, input installation and exact teardown /
-asset release remain separate requirements; this opt-in code does not establish
-any of them. See the [notification contract](notification-integration.md).
+The library tests above use synthetic state and GPUI TestPlatform: positive
+content-only reducer correlation, rejected stale/negative results, actual SDK
+type mapping, unsupported TestPlatform feedback and registration outside drawing.
+
+## Actual hosted content-feedback qualification
+
+The separate disposable [validation commit `9f875c0`](https://github.com/os-medusa/lawn-shell/commit/9f875c0f0db7edf3e953420716014d9ddfef06a2)
+passed [the hosted software Wayland probe](https://github.com/os-medusa/lawn-shell/actions/runs/52999248489/job/164101002658)
+on December 31, 2026. It compiled the actual Shell adapter with the exact pinned
+overlays and ran against a fresh inputless Sway compositor with one 800 × 600
+software output, not an installed Lawn session. The temporary probe binary
+and workflow stay on the validation branch; there is no production caller.
+
+- The actual output was selected before feedback (`DisplayId(4)`, bound
+  `wl_output@4`, scale 1, normal transform). Three distinct 96 × 96 native
+  LayerShell roots were created. Each initial registration was cancelled during
+  configure; a new scene and exact local frame were authored on the same root.
+- All three second draws received actual `wp_presentation.presented`, tied
+  to a new buffer commit, current acknowledged LayerShell configure and
+  `sync_output(wl_output@4)`. The first and successor receipts were consumed
+  by the Shell adapter as `ContentOnly`: prepared true, current false, no
+  admitted action. The held middle receipt was ignored after its actual native
+  surface was destroyed, without disturbing the successor's pending frame.
+- The independent wire checker verified the empty input region, no keyboard
+  interactivity and no exclusive reservation on every mapped commit, including
+  commits retaining a buffer. Its eight synthetic checker regressions also
+  passed; those regressions are not native feedback evidence.
+
+The trace [artifact](https://github.com/os-medusa/lawn-shell/actions/runs/52999248489/artifacts/18344555875)
+ZIP SHA-256 is `c26c0baefc56a57076246186d33656ec60f8b525e3067c7801bf99b4b221ce26`;
+`shell.trace` SHA-256 is `93786dbe8f9c69217f23d29ffae13f8e59fc91788d1d135a1395b952e1577bdf`.
+Artifact availability follows the validation job's retention policy.
+
+This qualifies real native content feedback through the adapter, not authenticated
+Lawn presentation. The fixture's owner/session, local output incarnation, role
+and configure epochs are synthetic; the current window geometry, opaque native
+surface, output binding, configure/ack and presentation events are real. No
+notification data, production D-Bus ownership, input grant, focus, timer or
+action was activated. Actual Lawn lock/session authority, usable output geometry,
+per-surface role grant, input-install and exact teardown/asset release proofs
+remain separate requirements. Production mounting stays disabled. See the
+[notification contract](notification-integration.md).
