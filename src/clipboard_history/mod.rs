@@ -10,3 +10,5 @@ pub mod store;
 pub mod view;
 
 pub mod image_preview;
+
+pub mod preview_queue;
