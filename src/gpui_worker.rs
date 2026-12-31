@@ -132,8 +132,8 @@ impl NotificationLoop {
     ) -> Result<Self, ServiceError> {
         // Exhaustion fails before claiming names or touching storage. A
         // failed open burns its local identity; it is never reused.
-        let owner = WakeOwner::allocate(&NEXT_WAKE_OWNER)
-            .ok_or(ServiceError::WakeOwnerExhausted)?;
+        let owner =
+            WakeOwner::allocate(&NEXT_WAKE_OWNER).ok_or(ServiceError::WakeOwnerExhausted)?;
         let service = NotificationService::open(worker, capabilities).await?;
         Ok(Self::from_service(owner, worker, clock, service))
     }
@@ -193,18 +193,16 @@ impl NotificationLoop {
         };
         let (wall, mono) = self.clock.now_ms();
         match kind {
-            WakeKind::Command(command) => {
-                self.service
-                    .dispatch(&self.worker, command, wall, mono)
-                    .await
-                    .map(Some)
-            }
-            WakeKind::Expiry => {
-                self.service
-                    .mutate(&self.worker, move |c| c.tick(mono))
-                    .await
-                    .map(Some)
-            }
+            WakeKind::Command(command) => self
+                .service
+                .dispatch(&self.worker, command, wall, mono)
+                .await
+                .map(Some),
+            WakeKind::Expiry => self
+                .service
+                .mutate(&self.worker, move |c| c.tick(mono))
+                .await
+                .map(Some),
             WakeKind::Disconnected => {
                 let _ = self.service.shutdown().await;
                 Err(ServiceError::Disconnected)
@@ -269,8 +267,10 @@ mod tests {
             current_receive.try_recv(),
             Err(async_channel::TryRecvError::Empty)
         ));
-        let Some(WakeKind::Command(Command::SetDoNotDisturb { enabled: false, reply })) =
-            replacement.take(current)
+        let Some(WakeKind::Command(Command::SetDoNotDisturb {
+            enabled: false,
+            reply,
+        })) = replacement.take(current)
         else {
             panic!("exact current command was lost")
         };
@@ -341,7 +341,11 @@ mod tests {
             service,
         );
         assert!(current.coordinator().is_some());
-        assert!(block_on(current.apply(delayed_disconnect)).unwrap().is_none());
+        assert!(
+            block_on(current.apply(delayed_disconnect))
+                .unwrap()
+                .is_none()
+        );
         assert!(current.coordinator().is_some());
         // Real private Channel method remains usable; no actual capture,
         // notification emission, current write or user session.
@@ -349,7 +353,12 @@ mod tests {
             let proxy = zbus::Proxy::new(&peer, ":1.60", PATH, SERVICE)
                 .await
                 .unwrap();
-            assert!(proxy.call::<_, _, Vec<String>>("GetCapabilities", &()).await.is_ok());
+            assert!(
+                proxy
+                    .call::<_, _, Vec<String>>("GetCapabilities", &())
+                    .await
+                    .is_ok()
+            );
         });
         block_on(current.shutdown()).unwrap();
         assert!(current.coordinator().is_none());
