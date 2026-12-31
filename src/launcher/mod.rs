@@ -14,3 +14,5 @@ pub mod model;
 pub mod navigation;
 #[cfg(feature = "gui")]
 pub mod view;
+
+pub mod menu;

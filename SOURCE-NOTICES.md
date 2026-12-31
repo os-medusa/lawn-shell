@@ -137,3 +137,8 @@ The eight exact SVG files in src/osd/assets/ retain the original
 Copyright 2026 Reion Wong and Cutefish BSD-3-Clause terms in
 LICENSES/Cutefish-BSD-3-Clause.txt. No external image, device or
 screen content is loaded by the view.
+
+Launcher local typed menu is adapted from lawn-launcher
+`543924e46a8a50b5faa59fe6758534d07fefe81b`, `src/ui.rs::menu_rows/menu_action`.
+Original Cutefish BSD-3-Clause notice and Lawn adaptations retained as above.
+No desktop link, native launch, Dock or filesystem authority is introduced.
