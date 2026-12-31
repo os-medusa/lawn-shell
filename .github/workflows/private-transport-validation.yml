@@ -1,0 +1,121 @@
+name: Isolated private transport validation
+
+on:
+  push:
+    branches:
+      - 'validation/lawn-private-*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  private-fixtures:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust and fixture dependencies
+        shell: bash
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal
+          rustc +1.100.1 --version
+          cargo +1.100.1 --version
+          apt_options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=45 -o Acquire::https::Timeout=45)
+          sudo apt-get "${apt_options[@]}" update
+          sudo apt-get "${apt_options[@]}" install -y --no-install-recommends build-essential pkg-config libfontconfig1 dbus-daemon
+          command -v dbus-daemon
+      - name: Build and run each ignored private fixture in its own process
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LC_ALL=C TZ=UTC
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git show -s --format='Validation source: %H' HEAD
+          scratch="$(mktemp -d "$RUNNER_TEMP/lawn-private.XXXXXXXX")"
+          trap 'rm -rf -- "$scratch"' EXIT
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+          export HOME="$scratch/home" XDG_RUNTIME_DIR="$scratch/runtime" XDG_CONFIG_HOME="$scratch/config" XDG_DATA_HOME="$scratch/data" XDG_CACHE_HOME="$scratch/cache" XDG_STATE_HOME="$scratch/state" TMPDIR="$scratch/tmp"
+          mkdir -m 700 "$HOME" "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$TMPDIR"
+          unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET XDG_ACTIVATION_TOKEN XAUTHORITY DBUS_STARTER_ADDRESS DBUS_STARTER_BUS_TYPE
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/no-session-bus"
+          export DBUS_SYSTEM_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/no-system-bus"
+          export CARGO_TARGET_DIR="$scratch/target"
+          cargo +1.100.1 test --locked --no-default-features --features dbus-tests --lib --no-run 2>&1 | tee "$scratch/build.log"
+          grep -F 'Compiling lawn-shell v0.1.0' "$scratch/build.log"
+          cat > "$scratch/approved.list" <<'FIXTURES'
+          control_center::bluetooth_wire::tests::channel::actual_source_snapshot_signal_stale_owner_and_pending_read_revocation
+          control_center::brightness_wire::tests::channel::owner_loss_before_io_and_session_revocation_while_getall_pending
+          control_center::brightness_wire::tests::channel::source_screen_getall_signal_and_setvalue_exact_private_channel
+          control_center::keyboard_wire::tests::channel::source_keyboard_getmax_get_signal_internal_external_exact_private_channel
+          control_center::mpris_wire::tests::channel::source_mpris_current_player_two_getall_and_no_reply_play_private_channel
+          control_center::network_wire::tests::channel::actual_five_get_only_source_projection_signal_owner_aba_and_pending_revocation
+          control_center::osd_level_wire::tests::channel::actual_osd_fifo_ticket_screen_zero_keyboard_step_and_revoked_owner_no_send
+          control_center::osd_level_wire::tests::channel::actual_osd_possible_send_lock_revokes_and_returns_explicit_unknown_receipt
+          control_center::osd_level_wire::tests::channel::dropped_osd_run_retains_dispatch_and_drop_emits_exact_terminal_unknown
+          control_center::osd_level_wire::tests::channel::same_lane_explicit_abort_before_send_keeps_prior_unobserved_effect
+          control_center::osd_level_wire::tests::channel::screen_cc_lease_blocks_same_domain_osd_then_fresh_observation_and_exact_rejected_receipt
+          control_center::wire_client::tests::channel::reviewed_write_revokes_before_send_and_after_remote_entry_without_retry
+          control_center::wire_client::tests::channel::source_bool_calls_use_exact_private_channel_and_never_confirm_readback
+          notification::service::tests::isolated_private_daemon_migration_acceptance
+          osd::dbus::tests::channel_exact_eight_methods_share_connection_and_object_removal_preserves_it
+          FIXTURES
+          # Fail closed if the ignored inventory changes. The normal suite
+          # remains unchanged; this lane never silently skips a renamed test.
+          timeout -k 5s 30s cargo +1.100.1 test --locked --offline --no-default-features --features dbus-tests --lib -- --ignored --list | tee "$scratch/inventory.log"
+          grep -E ': test$' "$scratch/inventory.log" | sed 's/: test$//' | sort > "$scratch/actual.list"
+          sort "$scratch/approved.list" > "$scratch/expected.list"
+          diff -u "$scratch/expected.list" "$scratch/actual.list"
+          test "$(wc -l < "$scratch/expected.list")" -eq 15
+
+          # Fourteen private in-memory zbus Channels and one fixture-owned
+          # AF_UNIX daemon. No real desktop/system bus, no retries. Continue
+          # collecting independent results, while a timeout or any failure
+          # fails the entire acceptance job.
+          passed=0
+          failed=0
+          while IFS= read -r test_name; do
+            index=$((passed + failed + 1))
+            printf '\nIsolated fixture %s/15: %s\n' "$index" "$test_name"
+            case_dir="$scratch/case-$index"
+            mkdir -m 700 "$case_dir"
+            log="$case_dir/result.log"
+            if (
+              export HOME="$case_dir/home" XDG_RUNTIME_DIR="$case_dir/runtime" XDG_CONFIG_HOME="$case_dir/config" XDG_DATA_HOME="$case_dir/data" XDG_CACHE_HOME="$case_dir/cache" XDG_STATE_HOME="$case_dir/state" TMPDIR="$case_dir/tmp"
+              mkdir -m 700 "$HOME" "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$TMPDIR" || exit 1
+              export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/no-session-bus"
+              export DBUS_SYSTEM_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/no-system-bus"
+              timeout -k 5s 90s cargo +1.100.1 test --locked --offline --no-default-features --features dbus-tests --lib "$test_name" -- --ignored --exact --test-threads=1 < /dev/null
+            ) | tee "$log"; then
+              status=0
+            else
+              status=$?
+            fi
+            if test "$status" -eq 0 &&
+               test "$(grep -cFx 'running 1 test' "$log")" -eq 1 &&
+               test "$(grep -cFx "test $test_name ... ok" "$log")" -eq 1 &&
+               test "$(grep -cE '^test result: ok[.] 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9.]+s$' "$log")" -eq 1; then
+              passed=$((passed + 1))
+            else
+              printf 'FAILED isolated fixture (status %s): %s\n' "$status" "$test_name" >&2
+              failed=$((failed + 1))
+            fi
+          done < "$scratch/approved.list"
+          printf 'Private fixture acceptance: %s/15 passed, %s failed or timed out\n' "$passed" "$failed"
+          test "$passed" -eq 15
+          test "$failed" -eq 0
+          git diff --exit-code -- Cargo.toml Cargo.lock
