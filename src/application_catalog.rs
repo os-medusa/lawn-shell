@@ -252,6 +252,21 @@ impl Catalog {
             None => launcher.catalog_lost(self.generation),
         }
     }
+    /// Optional source-exact explicit session collation. Same catalog and
+    /// generation; caller chooses this path before projecting the generation.
+    pub fn apply_launcher_by(
+        &self,
+        launcher: &mut Launcher,
+        compare: impl Fn(&str, &str) -> Ordering,
+    ) -> bool {
+        if self.exhausted || self.generation == 0 {
+            return false;
+        }
+        match self.current.as_ref() {
+            Some(snapshot) => launcher.reconcile_by(self.generation, snapshot.launcher(), compare),
+            None => launcher.catalog_lost(self.generation),
+        }
+    }
     /// Existing notification settings adapter consumes an empty registry on
     /// loss (never fallback to old names or accept new keys). Persistent
     /// settings themselves are not changed by loss.

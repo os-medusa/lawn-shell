@@ -197,3 +197,9 @@ and Lawn Rust port 86927660 as noted upstream). Original BSD-3-Clause
 notice retained. Pure measured-coordinate/monotonic caller animation only;
 high-rate sample count bounded, backward input rejected. No native capture,
 global input, activation or process authority.
+
+Launcher search uses the same scalar ICU CaseMapper.simple_fold and explicit
+Toolkit Locale/Collator semantics as lawn-launcher
+`543924e46a8a50b5faa59fe6758534d07fefe81b` `src/catalog.rs::{contains,locale}`.
+The host supplies language explicitly; no environment reads or new registry
+owner or dependency.

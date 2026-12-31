@@ -200,27 +200,21 @@ impl Layout {
     }
 }
 
-/// Dependency-free default for standalone model tests. Native hosts can use
-/// the actual locale collator via reconcile_by()/visible_rows_by().
+/// Fallback ordering when no explicit verified session collation was supplied.
+/// Host can use the exact Toolkit collator via reconcile_by()/visible_rows_by().
 fn default_compare(a: &str, b: &str) -> Ordering {
     a.to_lowercase().cmp(&b.to_lowercase())
 }
 
-/// Unicode-aware lowercase fallback, not a claim of exact ICU simple folding
-/// for every scalar. The GUI host can supply its native casefold matcher.
-fn fold_fallback(text: &str) -> String {
-    text.chars()
-        .flat_map(char::to_lowercase)
-        .map(|c| match c {
-            '\u{03c2}' => '\u{03c3}',
-            '\u{017f}' => 's',
-            _ => c,
-        })
-        .collect()
+/// Exact upstream catalog.rs uses ICU simple *scalar* folding, not full
+/// casefold or lowercase expansion. Pure compiled ICU data; no locale or
+/// environment lookup is needed for matching.
+pub(crate) fn source_fold(text: &str) -> String {
+    let mapper = icu_casemap::CaseMapper::new();
+    text.chars().map(|c| mapper.simple_fold(c)).collect()
 }
-
 fn default_contains(text: &str, needle: &str) -> bool {
-    fold_fallback(text).contains(&fold_fallback(needle))
+    source_fold(text).contains(&source_fold(needle))
 }
 
 #[derive(Clone, Debug)]

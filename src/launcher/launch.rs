@@ -13,6 +13,7 @@ use std::{
 };
 const MAX_APPS: usize = 4096;
 const MAX_LABEL: usize = 4096;
+type EntryCompare<'a> = dyn Fn(&str, &str) -> std::cmp::Ordering + 'a;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EntryKind {
@@ -213,6 +214,24 @@ impl Launcher {
     }
     /// Complete verified registry snapshot; failed scans call catalog_lost.
     pub fn reconcile(&mut self, revision: u64, entries: Vec<VerifiedEntry>) -> bool {
+        self.reconcile_inner(revision, entries, None)
+    }
+    /// Same exact revision/catalog gate, with source host-supplied collation.
+    /// No separate registry or launch state.
+    pub fn reconcile_by(
+        &mut self,
+        revision: u64,
+        entries: Vec<VerifiedEntry>,
+        compare: impl Fn(&str, &str) -> std::cmp::Ordering,
+    ) -> bool {
+        self.reconcile_inner(revision, entries, Some(&compare))
+    }
+    fn reconcile_inner(
+        &mut self,
+        revision: u64,
+        entries: Vec<VerifiedEntry>,
+        compare: Option<&EntryCompare<'_>>,
+    ) -> bool {
         if revision <= self.catalog_high {
             return false;
         }
@@ -231,7 +250,11 @@ impl Launcher {
             apps.push(entry.app.clone());
             map.insert(entry.app.id.clone(), entry);
         }
-        self.model.reconcile(apps);
+        if let Some(compare) = compare {
+            self.model.reconcile_by(apps, compare);
+        } else {
+            self.model.reconcile(apps);
+        }
         self.catalog = Some((revision, map));
         true
     }
