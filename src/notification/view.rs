@@ -279,7 +279,7 @@ pub fn centre_panel(
     dispatch: Dispatch,
     window: &Window,
     cx: &App,
-) -> impl IntoElement {
+) -> Div {
     let theme = Theme::current(cx);
     let frame = snapshot.frame;
     let generation = snapshot.generation;
@@ -486,5 +486,112 @@ mod tests {
         assert!(!i.admitted(Some(frame(3)), &[], None, 9, true));
         assert!(!i.admitted(Some(frame(3)), &[], None, 10, false));
         assert!(!i.admitted(None, &[], None, 9, false));
+    }
+}
+
+#[cfg(all(test, feature = "ui-tests"))]
+mod native_tests {
+    use super::super::presentation::{Admission, layout};
+    use super::*;
+    use gpui::{Context, Render, TestAppContext};
+    struct Fixture {
+        notes: Vec<Notification>,
+        expanded: BTreeSet<String>,
+        detail: BTreeSet<usize>,
+        frame: FramePin,
+    }
+    impl Render for Fixture {
+        fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            centre_panel(
+                &CentreSnapshot {
+                    frame: self.frame,
+                    generation: 1,
+                    dnd: false,
+                    history: &self.notes,
+                    expanded: &self.expanded,
+                    detailed: &self.detail,
+                },
+                Rc::new(|_, _| {}),
+                w,
+                cx,
+            )
+        }
+    }
+    fn frame() -> FramePin {
+        FramePin {
+            admission: Admission {
+                session_epoch: 1,
+                output_epoch: 2,
+            },
+            frame_epoch: 3,
+        }
+    }
+    #[gpui::test]
+    fn centre_native_controls_and_history_actions_are_inert(cx: &mut TestAppContext) {
+        cx.update(lawn_toolkit::ui::init);
+        let (_, visual) = cx.add_window_view(|_, _| Fixture {
+            notes: vec![
+                Notification {
+                    app_name: "Fixture mail".into(),
+                    summary: "Offline fixture".into(),
+                    body: "Synthetic content".into(),
+                    actions: vec!["launch".into(), "Do not launch".into()],
+                    ..Default::default()
+                },
+                Notification {
+                    app_name: "Fixture mail".into(),
+                    summary: "Older fixture".into(),
+                    ..Default::default()
+                },
+            ],
+            expanded: BTreeSet::new(),
+            detail: BTreeSet::new(),
+            frame: frame(),
+        });
+        visual.simulate_accessibility_activation();
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        let tree = visual.update(|w, _| w.debug_a11y_tree_json().unwrap());
+        let json: serde_json::Value = serde_json::from_str(&tree).unwrap();
+        let nodes = json["nodes"].as_object().unwrap();
+        let named = |name: &str| nodes.values().any(|n| n["aria"]["label"] == name);
+        assert!(named("Clear"));
+        assert!(named("Close"));
+        assert!(named("Do not disturb"));
+        assert!(named("1 more notifications"));
+        assert!(!named("Do not launch"));
+    }
+    #[gpui::test]
+    fn real_toolkit_measurement_and_stack_projection(cx: &mut TestAppContext) {
+        cx.update(lawn_toolkit::ui::init);
+        let (_, visual) = cx.add_window_view(|_, _| Fixture {
+            notes: vec![],
+            expanded: BTreeSet::new(),
+            detail: BTreeSet::new(),
+            frame: frame(),
+        });
+        visual.update(|w, cx| {
+            let a = Notification {
+                id: 1,
+                summary: "Synthetic message".into(),
+                body: "Short body".into(),
+                ..Default::default()
+            };
+            let b = Notification {
+                id: 1,
+                body: "First line\nSecond line\nThird line\nFourth line".into(),
+                actions: vec!["a".into(), "Synthetic action".into()],
+                ..a.clone()
+            };
+            let h0 = measured_banner_height(&a, w, cx);
+            let h1 = measured_banner_height(&b, w, cx);
+            assert!(h1 > h0);
+            let key = BannerKey {
+                id: 1,
+                generation: 2,
+            };
+            let lease = frame();
+            let stack = layout(Some(lease.admission), 1200, 900, &[(key, h1)]).unwrap();
+            assert!(banner_stack(&stack, lease, &[(key, b)], Rc::new(|_, _| {}), w, cx).is_some());
+        });
     }
 }
