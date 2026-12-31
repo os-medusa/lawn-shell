@@ -181,3 +181,44 @@ fn stale_clear_overlay_cancelled_when_new_copy_arrives() {
         PickerAction::Clear(_)
     ));
 }
+
+#[test]
+fn malformed_raw_snapshot_and_mouse_selection_revoke_local_clear_pin() {
+    let mut picker = PickerState::default();
+    let valid = ClipboardEntry {
+        key: "abc".into(),
+        kind: Kind::Text,
+        text: "fixture".into(),
+        ..Default::default()
+    };
+    picker.refresh(std::slice::from_ref(&valid), 1);
+    picker.handle_key(
+        PickerKey::Delete { shift: true },
+        std::slice::from_ref(&valid),
+        1,
+    );
+    let PickerAction::Clear(clear) = picker.handle_key(
+        PickerKey::Enter { shift: false },
+        std::slice::from_ref(&valid),
+        1,
+    ) else {
+        panic!()
+    };
+    picker.select(0);
+    assert!(!picker.take_clear_pin(&clear, 1));
+    let malformed = ClipboardEntry {
+        key: "abc".into(),
+        text: "x".repeat(32769),
+        ..Default::default()
+    };
+    picker.refresh(std::slice::from_ref(&malformed), 2);
+    assert!(picker.rows().is_empty());
+    assert!(
+        picker
+            .pin_current(std::slice::from_ref(&malformed), 2)
+            .is_none()
+    );
+    assert!(detail(&malformed).is_none());
+    picker.refresh(&[valid.clone(), valid], 3);
+    assert!(picker.rows().is_empty());
+}

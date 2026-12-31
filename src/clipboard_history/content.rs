@@ -241,8 +241,9 @@ pub fn hash_key(key: &str) -> bool {
     key.len() == 64 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn validate_entry(entry: &ClipboardEntry) -> io::Result<()> {
+pub(crate) fn validate_entry(entry: &ClipboardEntry) -> io::Result<()> {
     if !valid_key(&entry.key)
+        || entry.text.len() > INDEXED_TEXT_LENGTH * 4
         || entry.text.encode_utf16().count() > INDEXED_TEXT_LENGTH
         || entry.files.len() > MAX_FILES
         || entry.image_type.len() > MAX_MIME_BYTES * 3

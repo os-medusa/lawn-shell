@@ -10,6 +10,34 @@
 use super::content::{ClipboardEntry, DEFAULT_LIMIT, INDEXED_TEXT_LENGTH, Kind};
 use icu_casemap::CaseMapper;
 use lawn_toolkit::base::{i18n, locale::Locale, strings};
+use std::collections::BTreeSet;
+
+/// Raw external projection input must be bounded before fold/clone.
+pub fn valid_snapshot(entries: &[ClipboardEntry]) -> bool {
+    if entries.len() > DEFAULT_LIMIT {
+        return false;
+    }
+    let mut total = 0usize;
+    let mut seen = BTreeSet::new();
+    for entry in entries {
+        if super::content::validate_entry(entry).is_err() || !seen.insert(entry.key.as_str()) {
+            return false;
+        }
+        for x in [&entry.key, &entry.text, &entry.image_type]
+            .into_iter()
+            .chain(entry.files.iter())
+        {
+            let Some(next) = total.checked_add(x.len().saturating_add(3)) else {
+                return false;
+            };
+            total = next;
+            if total > super::content::MAX_INDEX_BYTES {
+                return false;
+            }
+        }
+    }
+    true
+}
 
 pub const TITLE_LENGTH: usize = 300;
 pub const PAGE_ROWS: i32 = 6;
@@ -65,6 +93,9 @@ pub fn title(
     translate: impl FnOnce(TitleMessage) -> String,
     short_time: impl FnOnce(i64, &Locale) -> String,
 ) -> String {
+    if super::content::validate_entry(entry).is_err() {
+        return String::new();
+    }
     match entry.kind {
         Kind::Text => {
             let units: Vec<_> = entry.text.encode_utf16().take(TITLE_LENGTH).collect();
@@ -90,7 +121,8 @@ pub fn title(
 /// use a separately authorized future preview reader. File icons are not
 /// resolved by dereferencing client-supplied local file paths.
 pub fn detail(entry: &ClipboardEntry) -> Option<&str> {
-    (entry.kind != Kind::Image).then_some(entry.text.as_str())
+    (entry.kind != Kind::Image && super::content::validate_entry(entry).is_ok())
+        .then_some(entry.text.as_str())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -195,6 +227,12 @@ impl PickerState {
         self.projection = self.projection.saturating_add(1);
         self.store_generation = store_generation;
         self.history_empty = entries.is_empty();
+        if !valid_snapshot(entries) {
+            self.rows.clear();
+            self.current = 0;
+            self.history_empty = true;
+            return;
+        }
         let folded = fold(&self.filter);
         self.rows = entries
             .iter()
@@ -227,6 +265,7 @@ impl PickerState {
     }
 
     pub fn select(&mut self, index: i32) {
+        self.pending_clear = None;
         if !self.rows.is_empty() && !self.confirming {
             self.current = index.clamp(0, self.rows.len() as i32 - 1) as usize;
         }
@@ -245,6 +284,7 @@ impl PickerState {
             return None;
         }
         let item = entries.get(*self.rows.get(index)?)?;
+        super::content::validate_entry(item).ok()?;
         Some(RowPin {
             projection: self.projection,
             store_generation,
