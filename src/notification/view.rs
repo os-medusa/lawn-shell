@@ -2,6 +2,7 @@
 //! Source-informed composition: lawn-compositor 3b2dad0c87e13a240acd3f4da1e8bd651538a321,
 //! src/shell/notification/{notification_card,centre_card_content,notification_centre}.rs.
 use super::{
+    markup::{ProjectionLimits, project_body},
     model::Notification,
     presentation::{BannerKey, CARD_WIDTH, CentreEntry, FramePin, GAP, Stack, centre_entries},
 };
@@ -9,7 +10,12 @@ use gpui::{
     App, Div, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
     Window, div, px,
 };
-use lawn_toolkit::ui::{button, controls, geometry::Color, label::Label, theme::Theme};
+use lawn_toolkit::ui::{
+    button, controls,
+    geometry::Color,
+    label::{Label, Span},
+    theme::Theme,
+};
 use std::{collections::BTreeSet, rc::Rc};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -95,7 +101,37 @@ fn labels(note: &Notification, detail: bool) -> Text {
     app.set_weight(500);
     let mut title = Label::new(preview(&note.summary, 4096, 1));
     title.set_weight(600);
-    let mut body = Label::new(preview(&note.body, 65536, if detail { 1000 } else { 4 }));
+    let projection = project_body(
+        &note.body,
+        if detail {
+            ProjectionLimits::details()
+        } else {
+            ProjectionLimits::default()
+        },
+    );
+    let mut body = Label::default();
+    if let [span] = projection.spans.as_slice()
+        && !span.bold
+        && !span.italic
+        && !span.underline
+    {
+        body.set_text(&span.text);
+    } else {
+        body.set_spans(
+            projection
+                .spans
+                .into_iter()
+                .map(|span| Span {
+                    text: span.text,
+                    weight: if span.bold { 700 } else { 0 },
+                    italic: span.italic,
+                    underline: span.underline,
+                    // No link, source-derived color, URI or clickable element.
+                    ..Default::default()
+                })
+                .collect(),
+        );
+    }
     body.set_wrap(true);
     body.set_maximum_line_count(if detail { 1000 } else { 4 });
     Text { app, title, body }
@@ -454,6 +490,42 @@ mod tests {
             frame_epoch: n,
         }
     }
+    #[test]
+    fn body_markup_maps_to_inert_native_label_spans_without_mutating_note() {
+        let note = Notification {
+            body: "<b>Bold</b> <i>Italic</i> <a href='file:///private'>Link</a> &amp; <u>Under</u>"
+                .into(),
+            ..Default::default()
+        };
+        let text = labels(&note, false);
+        assert_eq!(text.body.text(), "Bold Italic Link & Under");
+        assert!(
+            text.body
+                .spans()
+                .iter()
+                .any(|s| s.text == "Bold" && s.weight == 700)
+        );
+        assert!(
+            text.body
+                .spans()
+                .iter()
+                .any(|s| s.text == "Italic" && s.italic)
+        );
+        assert!(
+            text.body
+                .spans()
+                .iter()
+                .any(|s| s.text == "Under" && s.underline)
+        );
+        assert!(
+            text.body
+                .spans()
+                .iter()
+                .all(|s| s.link.is_empty() && s.color.is_none())
+        );
+        assert!(note.body.contains("file:///private"));
+    }
+
     #[test]
     fn preview_preserves_utf8_and_bounds_lines() {
         assert_eq!(preview("aЖб", 2, 1), "a…");
