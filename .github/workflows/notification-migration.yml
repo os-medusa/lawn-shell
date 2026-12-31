@@ -1,0 +1,64 @@
+name: Notification migration acceptance
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/notification-migration.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  private-daemon:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust and fixture dependencies
+        shell: bash
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal
+          rustc +1.100.1 --version
+          cargo +1.100.1 --version
+          apt_options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=45 -o Acquire::https::Timeout=45)
+          sudo apt-get "${apt_options[@]}" update
+          sudo apt-get "${apt_options[@]}" install -y --no-install-recommends dbus-daemon libfontconfig1 build-essential pkg-config
+          command -v dbus-daemon
+      - name: Build locked core fixture (without GUI)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.100.1 test --locked --no-default-features --features dbus-tests --lib --no-run
+          git diff --exit-code -- Cargo.lock
+      - name: Run exactly one fixture-owned daemon acceptance test
+        shell: bash
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS DBUS_SYSTEM_BUS_ADDRESS DBUS_STARTER_ADDRESS DBUS_STARTER_BUS_TYPE
+          scratch="$(mktemp -d "$RUNNER_TEMP/lawn-notification-migration.XXXXXXXX")"
+          trap 'rm -rf -- "$scratch"' EXIT
+          chmod 700 "$scratch"
+          export XDG_RUNTIME_DIR="$scratch/runtime" XDG_CONFIG_HOME="$scratch/config" XDG_DATA_HOME="$scratch/data" XDG_CACHE_HOME="$scratch/cache"
+          mkdir -m 700 "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME"
+          test_name=notification::service::tests::isolated_private_daemon_migration_acceptance
+          # The fixture starts its own daemon at a private AF_UNIX address.
+          # No real desktop bus, dbus-run-session, activation or GUI.
+          timeout -k 5s 90s cargo +1.100.1 test --offline --locked --no-default-features --features dbus-tests --lib "$test_name" -- --ignored --exact --test-threads=1 --nocapture | tee "$scratch/result.log"
+          # A mistyped or renamed test name can otherwise report success with
+          # zero tests. Require this one exact test and its one-test summary.
+          test "$(grep -Fc "test $test_name ... ok" "$scratch/result.log")" -eq 1
+          test "$(grep -cE '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9.]+s$' "$scratch/result.log")" -eq 1
+          git diff --exit-code -- Cargo.lock
