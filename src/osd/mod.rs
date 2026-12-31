@@ -10,3 +10,5 @@ pub mod view;
 pub mod attached_input;
 #[cfg(feature = "gui")]
 pub mod attached_view;
+
+pub mod position;
