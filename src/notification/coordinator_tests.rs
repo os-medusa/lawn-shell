@@ -175,7 +175,12 @@ fn existing_app_policy_remains_applied_but_only_verified_registry_is_listed_or_e
     assert_eq!(c.state().history().len(), 1);
     let (apps, _) = request(&mut c, |reply| Command::Applications { reply }, 1);
     assert!(apps.unwrap().is_empty());
-    let batch = c.set_verified_installed_keys(["org.example.App".to_owned()].into_iter().collect());
+    let batch = c.set_verified_installed_applications(vec![Application {
+        key: "org.example.App".into(),
+        name: "Installed metadata".into(),
+        icon: "fresh-icon".into(),
+        mode: ApplicationMode::Off, // stale resolver snapshot, ignored
+    }]);
     assert!(matches!(
         &batch.settings_signals[..],
         [SettingsSignal::Applications]
@@ -183,6 +188,8 @@ fn existing_app_policy_remains_applied_but_only_verified_registry_is_listed_or_e
     let (apps, _) = request(&mut c, |reply| Command::Applications { reply }, 2);
     let apps = apps.unwrap();
     assert_eq!((apps.len(), apps[0].mode), (1, 1));
+    assert_eq!(apps[0].name, "Installed metadata");
+    assert_eq!(apps[0].icon, "fresh-icon");
     let (bad, batch) = request(
         &mut c,
         |reply| Command::SetApplicationMode {
@@ -398,4 +405,133 @@ fn center_open_suppression_is_independent_and_never_reopens_after_lock() {
     assert!(!c.state().banners_suppressed());
     notify(&mut c, ":1.1", "New banner", 2).0.unwrap();
     assert_eq!(c.state().banners().count(), 1);
+}
+
+#[test]
+fn verified_registry_preserves_resolver_order_current_metadata_and_live_modes() {
+    let (_directory, paths) = fixture();
+    let mut settings = Settings::new(paths.settings.clone());
+    for (key, name, mode) in [("org.example.A", "Old A", 0), ("org.example.B", "Old B", 1)] {
+        let base = format!("Notifications/Applications/{key}");
+        settings.set_value(&format!("{base}/Name"), name);
+        settings.set_value(&format!("{base}/Icon"), "old-icon");
+        settings.set_int(&format!("{base}/Mode"), mode);
+    }
+    settings.sync().unwrap();
+    let mut c = NotificationCoordinator::open(paths.clone()).unwrap();
+    let a = Application {
+        key: "org.example.A".into(),
+        name: "Zulu A".into(),
+        icon: "new-a".into(),
+        mode: ApplicationMode::Off,
+    };
+    let b = Application {
+        key: "org.example.B".into(),
+        name: "Alpha B".into(),
+        icon: "new-b".into(),
+        mode: ApplicationMode::Off,
+    };
+    let unknown = Application {
+        key: "org.example.Unknown".into(),
+        name: "Not stored".into(),
+        ..Application::default()
+    };
+    let duplicate = Application {
+        name: "Ignore second duplicate".into(),
+        ..b.clone()
+    };
+    let batch = c.set_verified_installed_applications(vec![
+        b.clone(),
+        unknown.clone(),
+        duplicate,
+        a.clone(),
+    ]);
+    assert!(matches!(
+        &batch.settings_signals[..],
+        [SettingsSignal::Applications]
+    ));
+    let (apps, _) = request(&mut c, |reply| Command::Applications { reply }, 0);
+    assert_eq!(
+        apps.unwrap()
+            .iter()
+            .map(|a| (a.key.as_str(), a.name.as_str(), a.icon.as_str(), a.mode))
+            .collect::<Vec<_>>(),
+        [
+            ("org.example.B", "Alpha B", "new-b", 1),
+            ("org.example.A", "Zulu A", "new-a", 0)
+        ]
+    );
+    let (ok, batch) = request(
+        &mut c,
+        |reply| Command::SetApplicationMode {
+            key: a.key.clone(),
+            mode: 2,
+            reply,
+        },
+        1,
+    );
+    ok.unwrap();
+    assert!(matches!(
+        &batch.settings_signals[..],
+        [SettingsSignal::Applications]
+    ));
+    let (apps, _) = request(&mut c, |reply| Command::Applications { reply }, 2);
+    assert_eq!(apps.unwrap()[1].mode, 2);
+    // Metadata rescan with stale modes should not emit a duplicate signal.
+    assert!(
+        c.set_verified_installed_applications(vec![b.clone(), a.clone()])
+            .settings_signals
+            .is_empty()
+    );
+    let batch = c.set_verified_installed_applications(vec![b.clone()]);
+    assert!(matches!(
+        &batch.settings_signals[..],
+        [SettingsSignal::Applications]
+    ));
+    let (bad, _) = request(
+        &mut c,
+        |reply| Command::SetApplicationMode {
+            key: a.key.clone(),
+            mode: 0,
+            reply,
+        },
+        3,
+    );
+    assert!(matches!(bad, Err(Error::InvalidArgs(_))));
+    let (bad, _) = request(
+        &mut c,
+        |reply| Command::SetApplicationMode {
+            key: unknown.key.clone(),
+            mode: 0,
+            reply,
+        },
+        4,
+    );
+    assert!(matches!(bad, Err(Error::InvalidArgs(_))));
+    // Resolver failure must be represented by an empty registry; no stale
+    // verified row or write authority survives the failed rescan.
+    assert!(matches!(
+        &c.set_verified_installed_applications(Vec::new())
+            .settings_signals[..],
+        [SettingsSignal::Applications]
+    ));
+    let (apps, _) = request(&mut c, |reply| Command::Applications { reply }, 5);
+    assert!(apps.unwrap().is_empty());
+    let (bad, _) = request(
+        &mut c,
+        |reply| Command::SetApplicationMode {
+            key: b.key.clone(),
+            mode: 0,
+            reply,
+        },
+        6,
+    );
+    assert!(matches!(bad, Err(Error::InvalidArgs(_))));
+    let saved = Storage::open(paths).unwrap().0;
+    assert_eq!(saved.settings().applications.len(), 2);
+    assert_eq!(saved.settings().applications[&a.key].name, "Old A");
+    assert_eq!(
+        saved.settings().application_mode(&a.key),
+        ApplicationMode::Off
+    );
 }

@@ -8,7 +8,7 @@
 use super::{
     dbus::{ApplicationInfo, Command, Reply, SettingsSignal},
     model::{ApplicationMode, Event, Notification, NotificationState, NotifyError, Policy},
-    storage::{NotificationSettings, Storage, StoragePaths},
+    storage::{Application, NotificationSettings, Storage, StoragePaths},
 };
 use std::{collections::BTreeSet, io};
 use zbus::fdo::Error;
@@ -35,8 +35,15 @@ pub struct Batch {
     pub failure: Option<io::Error>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct VerifiedApplication {
+    key: String,
+    name: String,
+    icon: String,
+}
+
 /// The current application registry is intentionally empty until a trusted
-/// local resolver supplies exact visible installed keys. A notification's
+/// local resolver supplies exact visible installed metadata. A notification's
 /// desktop-entry hint is never sufficient to add a settings entry or verify
 /// registry membership. Legacy policy values still apply to matching keys.
 pub struct NotificationCoordinator {
@@ -44,7 +51,7 @@ pub struct NotificationCoordinator {
     storage: Storage,
     session: SessionState,
     center_open: bool,
-    verified_installed_keys: BTreeSet<String>,
+    verified_installed_apps: Vec<VerifiedApplication>,
     faulted: bool,
 }
 
@@ -62,7 +69,7 @@ impl NotificationCoordinator {
             storage,
             session: SessionState::Unknown,
             center_open: false,
-            verified_installed_keys: BTreeSet::new(),
+            verified_installed_apps: Vec::new(),
             faulted: false,
         })
     }
@@ -142,36 +149,54 @@ impl NotificationCoordinator {
         }
     }
     fn public_applications(&self) -> Vec<ApplicationInfo> {
-        self.storage
-            .settings()
-            .applications
-            .values()
-            .filter(|app| self.verified_installed_keys.contains(&app.key))
-            .map(|app| ApplicationInfo {
-                key: app.key.clone(),
-                name: if app.name.is_empty() {
-                    app.key.clone()
-                } else {
-                    app.name.clone()
-                },
-                icon: app.icon.clone(),
-                mode: app.mode as i32,
+        self.verified_installed_apps
+            .iter()
+            .filter_map(|app| {
+                // The resolver's mode is its read-time snapshot, not authority
+                // for current persisted state. Merge exact current mode every read.
+                let stored = self.storage.settings().applications.get(&app.key)?;
+                Some(ApplicationInfo {
+                    key: app.key.clone(),
+                    name: app.name.clone(),
+                    icon: app.icon.clone(),
+                    mode: stored.mode as i32,
+                })
             })
             .collect()
     }
-    /// Trusted local installed registry only. No D-Bus command can supply this
-    /// set; replacing it neither registers apps nor rewrites legacy settings.
-    pub fn set_verified_installed_keys(&mut self, mut keys: BTreeSet<String>) -> Batch {
+    /// Trusted local installed resolver only, preserving its canonical locale
+    /// ordering. No D-Bus command can supply this list; replacing it neither
+    /// registers apps nor rewrites legacy settings. On rescan error the caller
+    /// passes an empty list, immediately removing stale presentation/edit rights.
+    pub fn set_verified_installed_applications(&mut self, applications: Vec<Application>) -> Batch {
         if self.faulted {
             return Batch::default();
         }
-        keys.retain(|key| {
-            self.storage.settings().applications.contains_key(key) && !key.is_empty()
-        });
-        if self.verified_installed_keys == keys {
+        let mut seen = BTreeSet::new();
+        let apps: Vec<_> = applications
+            .into_iter()
+            .filter_map(|app| {
+                if app.key.is_empty()
+                    || !self.storage.settings().applications.contains_key(&app.key)
+                    || !seen.insert(app.key.clone())
+                {
+                    return None;
+                }
+                Some(VerifiedApplication {
+                    name: if app.name.is_empty() {
+                        app.key.clone()
+                    } else {
+                        app.name
+                    },
+                    key: app.key,
+                    icon: app.icon,
+                })
+            })
+            .collect();
+        if self.verified_installed_apps == apps {
             return Batch::default();
         }
-        self.verified_installed_keys = keys;
+        self.verified_installed_apps = apps;
         Batch {
             settings_signals: vec![SettingsSignal::Applications],
             ..Batch::default()
@@ -282,7 +307,12 @@ impl NotificationCoordinator {
                         return Batch::default();
                     }
                 };
-                if !self.verified_installed_keys.contains(&key) {
+                if !self
+                    .verified_installed_apps
+                    .iter()
+                    .any(|app| app.key == key)
+                    || !self.storage.settings().applications.contains_key(&key)
+                {
                     let _ = reply.try_send(Err(Error::InvalidArgs(
                         "Application is not in the verified installed notification registry".into(),
                     )));
