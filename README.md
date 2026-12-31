@@ -41,6 +41,8 @@ cargo test --locked
 cargo run --locked -- --version
 ```
 
+For the optional original native short-date formatter, install ICU4C development files and pkg-config (Debian/Ubuntu: `libicu-dev`, `pkg-config`), then run `cargo build --locked --features native-locale`. Its deterministic native tests use `TZ=UTC LC_ALL=C cargo test --locked --no-default-features --features native-locale`.
+
 The executable currently exposes help and version only. The module service
 can be exercised with isolated fixtures; normal startup is deliberately not
 enabled until the presentation authority contract below is available and

@@ -17,6 +17,7 @@ default = ["gui", "dbus"]
 gui = ["dep:gpui", "dep:gpui_platform", "lawn-toolkit/gpui-fast"]
 dbus = ["dep:zbus", "dep:async-channel", "dep:futures-lite"]
 dbus-tests = ["dbus", "zbus/p2p", "zbus/bus-impl"]
+native-locale = ["lawn-toolkit/native-locale"]
 ui-tests = ["gui", "gpui/test-support", "lawn-toolkit/gpui-test-support"]
 
 [dependencies]

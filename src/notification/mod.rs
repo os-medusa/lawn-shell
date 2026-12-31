@@ -32,3 +32,6 @@ pub mod friendly_time;
 
 #[cfg(feature = "gui")]
 pub mod surface_host;
+
+#[cfg(feature = "native-locale")]
+pub mod friendly_time_native;
