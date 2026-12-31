@@ -86,3 +86,7 @@ notice is retained in `LICENSES/Medusa-MIT.txt`. Historical
 `panel_strip.rs` and `application_menu.rs` source attribution:
 Copyright 2026 Reion Wong <reionwong@gmail.com>, BSD-3-Clause; original
 terms in `LICENSES/Cutefish-BSD-3-Clause.txt`.
+
+## Panel calendar and clock
+
+The standalone Lawn Panel MonthCalendar model and tests (src/calendar_model.rs, MIT) are ported from prior source snapshot 0df756f44a76d6649207ac0d00cee4740ded09c2; retained MIT notice in LICENSES/Medusa-MIT.txt. Clock fallback pattern from src/clock_format.rs, original source notice: Copyright 2026 Reion Wong <reionwong@gmail.com>, BSD-style terms retained in LICENSES/Cutefish-BSD-3-Clause.txt.

@@ -5,3 +5,8 @@ pub mod model;
 pub mod popup;
 #[cfg(feature = "gui")]
 pub mod view;
+
+pub mod calendar;
+#[cfg(feature = "gui")]
+pub mod calendar_view;
+pub mod clock;

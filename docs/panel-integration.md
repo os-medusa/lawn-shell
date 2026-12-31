@@ -25,8 +25,9 @@ Bluetooth, clock, Control Center, user-power, notifications. Shared App
 verified icon and thumbnail resources with exact presentation/teardown
 ownership, compositor-supplied appearance/glass, real lock/restart and
 multi-output acceptance. No guessed application state, wallpaper sampling,
-ordinary-window fallback or synthetic receipt. Calendar and clock formatting
-remain subsequent stages in this initial source snapshot.
+ordinary-window fallback or synthetic receipt. Calendar and clock formatting are implemented as local synthetic-tested
+modules; see panel-calendar.md. Native popup, clock service and locale-
+specific ICU skeleton integration remain unverified.
 
 Sources: standalone Lawn Panel 0df756f44a76d6649207ac0d00cee4740ded09c2 and
 pinned Lawn Compositor 3b2dad0c87e13a240acd3f4da1e8bd651538a321.

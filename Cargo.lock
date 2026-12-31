@@ -3181,6 +3181,7 @@ dependencies = [
  "gpui-fast",
  "gpui-fast-platform",
  "icu_casemap",
+ "jiff",
  "lawn-toolkit",
  "libc",
  "png",
