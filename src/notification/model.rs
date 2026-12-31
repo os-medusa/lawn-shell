@@ -19,6 +19,32 @@ pub const DEFAULT_TIMEOUT_MS: u64 = 7000;
 pub const MINIMUM_TIMEOUT_MS: u64 = 3000;
 const REPEAT_WINDOW_MS: u64 = 1000;
 
+// A symbolic icon name is not a path. Both wire fallback and view lookup
+// use the same conservative policy; validation grants no file authority.
+#[cfg(any(feature = "dbus", feature = "gui"))]
+pub(super) const MAX_ICON_NAME_BYTES: usize = 128;
+#[cfg(any(feature = "dbus", feature = "gui"))]
+pub(super) fn simple_theme_name(name: &str) -> bool {
+    let b = name.as_bytes();
+    if b.is_empty()
+        || b.len() > MAX_ICON_NAME_BYTES
+        || !b[0].is_ascii_alphanumeric()
+        || !b
+            .iter()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(*c, b'.' | b'_' | b'-'))
+        || name.contains("..")
+        || name.ends_with('.')
+    {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    ![
+        ".png", ".svg", ".svgz", ".jpeg", ".jpg", ".bmp", ".ico", ".icns", ".webp", ".gif",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notification {
     pub id: u32,

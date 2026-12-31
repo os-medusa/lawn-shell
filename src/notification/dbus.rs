@@ -5,8 +5,8 @@
 //! notification_server.rs and notifications.rs (3b2dad0c). The foreground
 //! shell owns all mutable application state; no UI objects cross D-Bus threads.
 use super::{
-    image_wire::take_inline_image,
-    model::{Event, Notification},
+    image_wire::{has_inline_image_hint, take_inline_image},
+    model::{Event, Notification, simple_theme_name},
     storage::ImageHint,
 };
 use async_channel::{Receiver, Sender, TrySendError};
@@ -145,6 +145,22 @@ fn string_hint(hints: &Hints, key: &str) -> String {
         .unwrap_or_default()
         .into()
 }
+// Source notification_server.rs uses a non-path image hint as the app icon
+// only when no inline image alias was supplied and appIcon is empty. Retain
+// plain theme names only; a malformed present primary hint never selects an
+// alternate nonempty name, and no path is read or decoded.
+fn theme_icon_hint(hints: &Hints) -> Option<&str> {
+    let name = match hints.get("image-path") {
+        Some(value) => <&str>::try_from(value).ok()?,
+        None => "",
+    };
+    let name = if name.is_empty() {
+        <&str>::try_from(hints.get("image_path")?).ok()?
+    } else {
+        name
+    };
+    simple_theme_name(name).then_some(name)
+}
 fn int_hint(hints: &Hints, key: &str, fallback: i32) -> i32 {
     let Some(v) = hints.get(key) else {
         return fallback;
@@ -195,8 +211,9 @@ impl WireRequest {
         let desktop_entry = string_hint(&self.hints, "desktop-entry");
         // Never treat client app-icon or image-path hints as local file paths.
         // Inline tuples are bounded data only, not read or saved by this bridge.
-        let app_icon = if self.app_icon.contains(['/', '\\']) || self.app_icon.starts_with("file:")
-        {
+        let app_icon = if self.app_icon.is_empty() && !has_inline_image_hint(&self.hints) {
+            theme_icon_hint(&self.hints).unwrap_or_default().to_owned()
+        } else if self.app_icon.contains(['/', '\\']) || self.app_icon.starts_with("file:") {
             String::new()
         } else {
             self.app_icon
