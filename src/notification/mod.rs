@@ -35,3 +35,6 @@ pub mod surface_host;
 
 #[cfg(feature = "native-locale")]
 pub mod friendly_time_native;
+
+#[cfg(feature = "dbus")]
+pub mod image_wire;
