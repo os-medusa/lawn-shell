@@ -25,3 +25,5 @@ pub mod motion;
 pub mod locale;
 
 pub mod wheel;
+
+pub mod rename;
