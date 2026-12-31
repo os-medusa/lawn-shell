@@ -659,3 +659,38 @@ fn prepared_notify_center_history_and_exhaustion_error_retry_have_exact_image() 
         matches!(&events[..],[Event::Replaced(v),Event::HistoryChanged] if v.image=="center-new.png")
     );
 }
+
+#[test]
+fn cache_reference_projection_includes_live_banner_center_and_inert_history_icons() {
+    use std::collections::BTreeSet;
+    let mut s = NotificationState::default();
+    let mut archived = n(":1.1", "A", "old");
+    archived.image = "archive-image.png".into();
+    archived.app_icon = "archive-icon".into();
+    let (archived, _) = submit(&mut s, archived, 0, Policy::default(), 0);
+    let generation = s.banner_generation(archived).unwrap();
+    s.set_banner_visible(archived, generation, true, 0);
+    assert!(closed(&s.tick(7000), archived, CloseReason::Expired));
+    let mut banner = n(":1.1", "A", "new");
+    banner.image = "banner-image.png".into();
+    banner.app_icon = "banner-icon".into();
+    submit(&mut s, banner, 0, Policy::default(), 7001);
+    let mut live_center = n(":1.2", "B", "center");
+    live_center.image = "center-image.png".into();
+    live_center.app_icon = "center-icon".into();
+    submit(&mut s, live_center, 0, center(), 7002);
+    let refs: BTreeSet<_> = s.image_references().collect();
+    assert_eq!(
+        refs,
+        [
+            "archive-image.png",
+            "archive-icon",
+            "banner-image.png",
+            "banner-icon",
+            "center-image.png",
+            "center-icon",
+        ]
+        .into_iter()
+        .collect()
+    );
+}

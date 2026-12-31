@@ -880,3 +880,73 @@ fn isolated_private_daemon_migration_acceptance() {
         wait_name_unowned(&observer, SETTINGS_SERVICE).await;
     });
 }
+
+#[test]
+fn channel_inline_notify_commits_verified_cache_and_history_before_reply() {
+    use crate::notification::cache_image::load_cache_image;
+    use zbus::zvariant::{OwnedValue, Value};
+    block_on(async {
+        let (_directory, paths) = paths();
+        let (bus, client, _queue) = NotificationBus::test_fixture(Capabilities {
+            body: true,
+            ..Default::default()
+        })
+        .await;
+        let proxy = wire_proxy(&client).await;
+        let p = paths.clone();
+        let mut service = NotificationService::open_reserved(&Inline, bus, move || p)
+            .await
+            .unwrap();
+        let pixels = OwnedValue::try_from(Value::from((
+            1i32,
+            1i32,
+            3i32,
+            false,
+            8i32,
+            3i32,
+            vec![11u8, 22, 33],
+        )))
+        .unwrap();
+        let body = (
+            "Fixture",
+            0u32,
+            "",
+            "Inline",
+            "body",
+            Vec::<String>::new(),
+            Hints::from([("image-data".into(), pixels)]),
+            -1i32,
+        );
+        let call = proxy.call::<_, _, u32>("Notify", &body);
+        let dispatch = async {
+            let command = service.recv_command().await.unwrap();
+            service.dispatch(&Inline, command, 1, 1).await.unwrap()
+        };
+        let (id, batch) = zip(call, dispatch).await;
+        let id = id.unwrap();
+        assert!(batch.events.contains(&Event::HistoryChanged));
+        let note = service.coordinator().unwrap().state().open(id).unwrap();
+        assert_eq!(note.service, ":1.61");
+        assert!(note.app_icon.is_empty());
+        let image = std::path::PathBuf::from(&note.image);
+        let verified = load_cache_image(&paths.images, &image).unwrap().unwrap();
+        assert_eq!(verified.bitmap().pixel(0, 0), 0xff0b1621);
+        assert_eq!(Storage::open(paths.clone()).unwrap().1[0].image, note.image);
+        assert!(
+            service
+                .mutate(&Inline, |c| c.set_session(SessionState::Unlocked))
+                .await
+                .unwrap()
+                .failure
+                .is_none()
+        );
+        let generation = service.coordinator().unwrap().state().history_generation();
+        let cleared = service
+            .mutate(&Inline, move |c| c.clear_history(generation))
+            .await
+            .unwrap();
+        assert!(cleared.events.contains(&Event::HistoryChanged));
+        assert!(!image.exists());
+        service.shutdown().await.unwrap();
+    });
+}

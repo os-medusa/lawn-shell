@@ -13,7 +13,6 @@
 use super::model::{ApplicationMode, HISTORY_LIMIT, Notification};
 use lawn_toolkit::{
     base::{
-        file::TemporaryFile,
         geometry::{Rect, Size},
         json::Value,
         paths,
@@ -23,12 +22,11 @@ use lawn_toolkit::{
     },
     ui::bitmap::{Bitmap, Format, Scaling, scaled_size},
 };
-use rustix::{fs as rfs, io::Errno};
+use rustix::{fd::OwnedFd, fs as rfs, io::Errno, process};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Read, Write},
-    os::unix::fs::PermissionsExt,
     path::{Component, Path, PathBuf},
 };
 
@@ -126,8 +124,25 @@ pub struct Storage {
     settings: NotificationSettings,
     // Legacy paths are not proof of ownership, so only this instance may
     // delete paths it generated and recorded itself.
-    generated_images: BTreeSet<PathBuf>,
+    generated_images: BTreeMap<PathBuf, GeneratedImage>,
     committed_images: BTreeSet<PathBuf>,
+}
+
+/// Record both the directory and file inode of a completed image write.
+/// A filename alone is not proof of current ownership.
+#[derive(Clone, Copy)]
+struct GeneratedImage {
+    directory: (u64, u64),
+    file: (u64, u64),
+}
+fn stat_identity(stat: &rfs::Stat) -> (u64, u64) {
+    (stat.st_dev, stat.st_ino)
+}
+fn valid_owned_regular_file(stat: &rfs::Stat) -> bool {
+    rfs::FileType::from_raw_mode(stat.st_mode) == rfs::FileType::RegularFile
+        && stat.st_uid == process::geteuid().as_raw()
+        && stat.st_nlink == 1
+        && stat.st_mode & 0o7777 == 0o600
 }
 
 impl Storage {
@@ -141,7 +156,7 @@ impl Storage {
             Self {
                 paths,
                 settings,
-                generated_images: BTreeSet::new(),
+                generated_images: BTreeMap::new(),
                 committed_images,
             },
             history,
@@ -269,31 +284,113 @@ impl Storage {
                 "notification image encoding failed",
             )
         })?;
-        private_image_dir(&self.paths.images, true)?;
-        let path = self.paths.images.join(format!("{}.png", Uuid::generate()));
-        write_private(&path, &bytes)?;
-        self.generated_images.insert(path.clone());
+        let directory = open_image_directory(&self.paths.images, true)?.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "notification image cache missing")
+        })?;
+        let directory_identity = stat_identity(&rfs::fstat(&directory)?);
+        let name = format!("{}.png", Uuid::generate());
+        let path = self.paths.images.join(&name);
+        // Unique new filename, descriptor-relative and non-following. Unlike
+        // replacing an existing path, this cannot overwrite a legacy image.
+        // The name is never published until its complete content is synced.
+        let mode = rfs::Mode::from_raw_mode(0o600);
+        let fd = rfs::openat(
+            &directory,
+            name.as_str(),
+            rfs::OFlags::WRONLY
+                | rfs::OFlags::CREATE
+                | rfs::OFlags::EXCL
+                | rfs::OFlags::NOFOLLOW
+                | rfs::OFlags::CLOEXEC,
+            mode,
+        )?;
+        rfs::fchmod(&fd, mode)?;
+        let before = rfs::fstat(&fd)?;
+        if !valid_owned_regular_file(&before) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unsafe new notification image file",
+            ));
+        }
+        let mut file = fs::File::from(fd);
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        let after = rfs::fstat(&file)?;
+        let named = rfs::statat(&directory, name.as_str(), rfs::AtFlags::SYMLINK_NOFOLLOW)?;
+        if !valid_owned_regular_file(&after)
+            || !valid_owned_regular_file(&named)
+            || stat_identity(&before) != stat_identity(&after)
+            || stat_identity(&after) != stat_identity(&named)
+            || after.st_size < 0
+            || after.st_size as usize != bytes.len()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "notification image changed during write",
+            ));
+        }
+        rfs::fsync(&directory)?;
+        // Confirm the configured path still points to the very same directory
+        // before exposing a path reference. On uncertainty, leave an orphan;
+        // no record is added and nothing is advertised or automatically replayed.
+        let current = open_image_directory(&self.paths.images, false)?.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "notification image cache changed")
+        })?;
+        if stat_identity(&rfs::fstat(&current)?) != directory_identity {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "notification image cache changed during write",
+            ));
+        }
+        self.generated_images.insert(
+            path.clone(),
+            GeneratedImage {
+                directory: directory_identity,
+                file: stat_identity(&after),
+            },
+        );
         Ok(path)
     }
 
+    /// Clean only files generated by this instance, after a successful
+    /// nonempty model transition and any required history commit. Never scan
+    /// the cache or consider a loaded/legacy path proof of ownership.
+    pub fn cleanup_generated_images(&mut self, keep: &[PathBuf]) -> io::Result<()> {
+        if self.generated_images.is_empty() {
+            return Ok(());
+        }
+        let candidates: Vec<_> = self.generated_images.keys().cloned().collect();
+        self.remove_unreferenced_images(&candidates, keep)
+    }
+
     /// Explicit deletion only after the corresponding history save succeeds,
-    /// with *all* current history and live banner images/icons in `keep`.
+    /// with *all* current history and live banner/center images/icons in `keep`.
     /// Do not call on startup, malformed history, or uncertain ownership.
+    /// No path component is followed as a symlink. A replaced file or
+    /// directory inode is no longer ours, so leave it strictly untouched.
     pub fn remove_unreferenced_images(
         &mut self,
         candidates: &[PathBuf],
         keep: &[PathBuf],
     ) -> io::Result<()> {
-        if !private_image_dir(&self.paths.images, false)? {
+        let Some(directory) = open_image_directory(&self.paths.images, false)? else {
             return Ok(());
-        }
+        };
+        let directory_identity = stat_identity(&rfs::fstat(&directory)?);
         let keep: BTreeSet<_> = keep.iter().map(|p| clean(p)).collect();
+        let mut deleted = false;
         for candidate in candidates {
-            if !self.generated_images.contains(candidate)
-                || keep.contains(&clean(candidate))
+            let Some(owned) = self.generated_images.get(candidate).copied() else {
+                continue;
+            };
+            if keep.contains(&clean(candidate))
                 || self.committed_images.contains(&clean(candidate))
                 || candidate.parent() != Some(&self.paths.images)
             {
+                continue;
+            }
+            if owned.directory != directory_identity {
+                self.generated_images.remove(candidate);
                 continue;
             }
             let Some(name) = candidate.file_name().and_then(|x| x.to_str()) else {
@@ -305,17 +402,28 @@ impl Storage {
             {
                 continue;
             }
-            match fs::symlink_metadata(candidate) {
-                Ok(m) if m.file_type().is_file() => {
-                    fs::remove_file(candidate)?;
+            match rfs::statat(&directory, name, rfs::AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat)
+                    if valid_owned_regular_file(&stat) && stat_identity(&stat) == owned.file =>
+                {
+                    // Directory-relative unlink cannot follow a substituted
+                    // parent symlink. A malicious same-UID process racing the
+                    // final stat/unlink is outside the cooperating ownership contract.
+                    match rfs::unlinkat(&directory, name, rfs::AtFlags::empty()) {
+                        Ok(()) => deleted = true,
+                        Err(Errno::NOENT) => (),
+                        Err(error) => return Err(error.into()),
+                    }
                     self.generated_images.remove(candidate);
                 }
-                Ok(_) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                Ok(_) | Err(Errno::NOENT) => {
                     self.generated_images.remove(candidate);
                 }
-                Err(e) => return Err(e),
+                Err(error) => return Err(error.into()),
             }
+        }
+        if deleted {
+            rfs::fsync(&directory)?;
         }
         Ok(())
     }
@@ -510,40 +618,202 @@ fn regular_file(path: &Path) -> io::Result<bool> {
     }
 }
 
+/// History-only atomic write. Keep the same parent descriptor across
+/// unique temporary creation, rename and directory sync. The caller cannot
+/// treat the history as committed until this barrier succeeds; cache cleanup
+/// must never race a rename that is not durable after process/power loss.
 fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
-    regular_file(path)?;
+    if !path.is_absolute()
+        || path.components().count() > 64
+        || !path
+            .components()
+            .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid notification history write path",
+        ));
+    }
     let parent = path
         .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing storage parent"))?;
-    fs::create_dir_all(parent)?;
-    let mut tmp = TemporaryFile::new_in(parent)?;
-    tmp.as_file()
-        .set_permissions(fs::Permissions::from_mode(0o600))?;
-    tmp.write_all(data)?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(path).map_err(|e| e.error)?;
-    Ok(())
+        .filter(|p| *p != Path::new("/"))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing history parent"))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing history filename"))?;
+    let directory = open_storage_directory(parent, true)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "notification history parent missing",
+        )
+    })?;
+    let directory_stat = rfs::fstat(&directory)?;
+    if directory_stat.st_uid != process::geteuid().as_raw() || directory_stat.st_mode & 0o022 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "notification history parent is not controlled",
+        ));
+    }
+    let identity = stat_identity(&directory_stat);
+    let verify_parent = || -> io::Result<()> {
+        let current = open_storage_directory(parent, false)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "notification history parent changed",
+            )
+        })?;
+        let stat = rfs::fstat(&current)?;
+        if stat_identity(&stat) != identity
+            || stat.st_uid != process::geteuid().as_raw()
+            || stat.st_mode & 0o022 != 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "notification history parent changed",
+            ));
+        }
+        Ok(())
+    };
+    let current_target = || -> io::Result<Option<(u64, u64)>> {
+        match rfs::statat(&directory, name, rfs::AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => {
+                validate_history_stat(&stat)?;
+                Ok(Some(stat_identity(&stat)))
+            }
+            Err(Errno::NOENT) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    };
+    let target = current_target()?;
+    let temporary = format!(".notification-history-{}.tmp", Uuid::generate());
+    let mode = rfs::Mode::from_raw_mode(0o600);
+    let fd = rfs::openat(
+        &directory,
+        temporary.as_str(),
+        rfs::OFlags::WRONLY
+            | rfs::OFlags::CREATE
+            | rfs::OFlags::EXCL
+            | rfs::OFlags::NOFOLLOW
+            | rfs::OFlags::CLOEXEC,
+        mode,
+    )?;
+    let before = rfs::fstat(&fd)?;
+    let temp_identity = stat_identity(&before);
+    let write = || -> io::Result<()> {
+        rfs::fchmod(&fd, mode)?;
+        let mut file = fs::File::from(fd);
+        file.write_all(data)?;
+        file.sync_all()?;
+        let written = rfs::fstat(&file)?;
+        let named = rfs::statat(
+            &directory,
+            temporary.as_str(),
+            rfs::AtFlags::SYMLINK_NOFOLLOW,
+        )?;
+        if !valid_owned_regular_file(&written)
+            || !valid_owned_regular_file(&named)
+            || stat_identity(&written) != temp_identity
+            || stat_identity(&named) != temp_identity
+            || written.st_size < 0
+            || written.st_size as usize != data.len()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "notification history temporary changed",
+            ));
+        }
+        verify_parent()?;
+        if current_target()? != target {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "notification history target changed",
+            ));
+        }
+        rfs::renameat(&directory, temporary.as_str(), &directory, name)?;
+        rfs::fsync(&directory)?;
+        verify_parent()?;
+        let committed = rfs::statat(&directory, name, rfs::AtFlags::SYMLINK_NOFOLLOW)?;
+        if !valid_owned_regular_file(&committed) || stat_identity(&committed) != temp_identity {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "notification history commit changed",
+            ));
+        }
+        Ok(())
+    };
+    let result = write();
+    // A failed pre-rename write can leave a temporary file. Remove only
+    // that exact owned inode if it still occupies the temporary name.
+    // After rename the name is absent; never touch the history target.
+    if result.is_err()
+        && rfs::statat(
+            &directory,
+            temporary.as_str(),
+            rfs::AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .is_ok_and(|stat| valid_owned_regular_file(&stat) && stat_identity(&stat) == temp_identity)
+    {
+        let _ = rfs::unlinkat(&directory, temporary.as_str(), rfs::AtFlags::empty());
+    }
+    result
 }
 
-fn private_image_dir(path: &Path, create: bool) -> io::Result<bool> {
-    if create && !path.exists() {
-        fs::create_dir_all(path)?;
-    }
-    match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_dir() => {
-            if create {
-                fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-            }
-            Ok(true)
-        }
-        Ok(_) => Err(io::Error::new(
+/// Open or create the configured cache by walking exact directory descriptors.
+/// Never follow intermediate or final symlinks, chmod an existing directory,
+/// or accept a non-private cache. Missing parents are created with owner-only
+/// permissions. This is scoped to the image cache, not settings/history.
+fn open_image_directory(path: &Path, create: bool) -> io::Result<Option<OwnedFd>> {
+    let Some(directory) = open_storage_directory(path, create)? else {
+        return Ok(None);
+    };
+    let stat = rfs::fstat(&directory)?;
+    if stat.st_uid != process::geteuid().as_raw() || stat.st_mode & 0o7777 != 0o700 {
+        return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "notification image cache is not a directory",
-        )),
-        Err(e) if !create && e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e),
+            "notification image cache is not a private 0700 directory",
+        ));
     }
+    Ok(Some(directory))
+}
+
+/// Shared bounded no-follow directory traversal for history and image writes.
+/// Newly created components are owner-only and their parent entries synced.
+fn open_storage_directory(path: &Path, create: bool) -> io::Result<Option<OwnedFd>> {
+    if !path.is_absolute()
+        || path == Path::new("/")
+        || path.components().count() > 64
+        || !path
+            .components()
+            .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid notification storage directory path",
+        ));
+    }
+    let flags =
+        rfs::OFlags::RDONLY | rfs::OFlags::DIRECTORY | rfs::OFlags::NOFOLLOW | rfs::OFlags::CLOEXEC;
+    let mut directory = rfs::open("/", flags, rfs::Mode::empty())?;
+    for component in path.components() {
+        if let Component::Normal(name) = component {
+            directory = match rfs::openat(&directory, name, flags, rfs::Mode::empty()) {
+                Ok(fd) => fd,
+                Err(Errno::NOENT) if create => {
+                    match rfs::mkdirat(&directory, name, rfs::Mode::from_raw_mode(0o700)) {
+                        Ok(()) => {
+                            rfs::fsync(&directory)?;
+                        }
+                        Err(Errno::EXIST) => (),
+                        Err(error) => return Err(error.into()),
+                    }
+                    rfs::openat(&directory, name, flags, rfs::Mode::empty())?
+                }
+                Err(Errno::NOENT) => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
+        }
+    }
+    Ok(Some(directory))
 }
 
 /// freedesktop image-data tuple, wire parsing is owned by the D-Bus adapter.

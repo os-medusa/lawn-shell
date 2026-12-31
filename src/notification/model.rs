@@ -270,6 +270,16 @@ impl NotificationState {
     pub fn history(&self) -> &[Notification] {
         &self.history
     }
+    /// Complete current reference set for the sole image-cache owner. Include
+    /// all live center notifications, banners, and inert history, not merely
+    /// the currently displayed rows. Paths are presentation metadata only.
+    pub fn image_references(&self) -> impl Iterator<Item = &str> {
+        self.banners()
+            .chain(self.center.values())
+            .chain(self.history.iter())
+            .flat_map(|n| [n.image.as_str(), n.app_icon.as_str()])
+            .filter(|path| !path.is_empty())
+    }
     pub fn history_generation(&self) -> u64 {
         self.history_generation
     }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::*;
-use crate::notification::model::CloseReason;
+use crate::notification::{cache_image::load_cache_image, model::CloseReason, storage::ImageHint};
 use lawn_toolkit::base::{file::TemporaryDirectory, settings::Settings};
 use std::{fs, os::unix::fs::symlink};
 
@@ -40,6 +40,7 @@ fn notify(
                 summary: title.into(),
                 ..Notification::default()
             }),
+            inline_image: None,
             replaces_id: 0,
             reply,
         },
@@ -337,6 +338,7 @@ fn banner_action_and_expiry_use_current_generation_and_write_history_once() {
                 actions: vec!["open".into(), "Open".into()],
                 ..Notification::default()
             }),
+            inline_image: None,
             replaces_id: 0,
             reply,
         },
@@ -534,4 +536,302 @@ fn verified_registry_preserves_resolver_order_current_metadata_and_live_modes() 
         saved.settings().application_mode(&a.key),
         ApplicationMode::Off
     );
+}
+
+fn inline_hint() -> Box<ImageHint> {
+    Box::new(ImageHint::from_data((2, 2, 6, false, 8, 3, [11u8, 22, 33].repeat(4))).unwrap())
+}
+fn submit_image(
+    c: &mut NotificationCoordinator,
+    sender: &str,
+    title: &str,
+    replaces_id: u32,
+    ms: u64,
+) -> (zbus::fdo::Result<u32>, Batch) {
+    request(
+        c,
+        |reply| Command::Notify {
+            notification: Box::new(Notification {
+                service: sender.into(),
+                app_name: "App".into(),
+                desktop_entry: "org.example.App".into(),
+                summary: title.into(),
+                ..Notification::default()
+            }),
+            inline_image: Some(inline_hint()),
+            replaces_id,
+            reply,
+        },
+        ms,
+    )
+}
+fn cache_count(paths: &StoragePaths) -> usize {
+    fs::read_dir(&paths.images).map_or(0, |dir| dir.count())
+}
+
+#[test]
+fn accepted_inline_png_roundtrip_expires_into_history_and_cleans_on_explicit_removal() {
+    let (_directory, paths) = fixture();
+    let mut c = NotificationCoordinator::open(paths.clone()).unwrap();
+    assert!(c.set_session(SessionState::Unlocked).failure.is_none());
+    let (id, batch) = submit_image(&mut c, ":1.1", "Pixels", 0, 0);
+    let id = id.unwrap();
+    assert!(batch.failure.is_none());
+    let note = c.state().open(id).unwrap();
+    let generated = std::path::PathBuf::from(&note.image);
+    assert!(note.app_icon.is_empty());
+    assert_eq!(cache_count(&paths), 1);
+    let verified = load_cache_image(&paths.images, &generated)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (verified.bitmap().width(), verified.bitmap().height()),
+        (2, 2)
+    );
+    assert_eq!(verified.bitmap().pixel(0, 0), 0xff0b1621);
+    assert!(matches!(&batch.events[..],[Event::Added(v)] if v.image==note.image));
+    let legacy = paths.images.join("legacy-owned.png");
+    fs::write(&legacy, b"unowned fixture").unwrap();
+    let token = c.state().banner_generation(id).unwrap();
+    c.set_banner_visible(id, token, true, 0);
+    let expiry = c.tick(7000);
+    assert!(expiry.failure.is_none());
+    assert!(expiry.events.contains(&Event::HistoryChanged));
+    assert!(generated.exists());
+    assert_eq!(c.state().history()[0].image, generated.to_str().unwrap());
+    assert_eq!(
+        Storage::open(paths.clone()).unwrap().1[0].image,
+        generated.to_str().unwrap()
+    );
+    let generation = c.state().history_generation();
+    let removed = c.clear_history(generation);
+    assert!(removed.failure.is_none());
+    assert!(!generated.exists());
+    assert_eq!(fs::read(legacy).unwrap(), b"unowned fixture");
+}
+
+#[test]
+fn off_dedup_and_cancel_do_not_prepare_inline_images_or_touch_cache() {
+    let (_directory, paths) = fixture();
+    let mut settings = Settings::new(paths.settings.clone());
+    settings.set_value("Notifications/Applications/org.example.App/Name", "App");
+    settings.set_int("Notifications/Applications/org.example.App/Mode", 2);
+    settings.sync().unwrap();
+    let mut c = NotificationCoordinator::open(paths.clone()).unwrap();
+    assert!(c.set_session(SessionState::Unlocked).failure.is_none());
+    let (id, batch) = submit_image(&mut c, ":1.1", "Off", 0, 0);
+    assert!(batch.events.is_empty());
+    assert!(c.state().open(id.unwrap()).is_none());
+    assert!(!paths.images.exists());
+    let batch = c.set_verified_installed_applications(vec![Application {
+        key: "org.example.App".into(),
+        name: "App".into(),
+        icon: String::new(),
+        mode: ApplicationMode::Off,
+    }]);
+    assert!(batch.failure.is_none());
+    request(
+        &mut c,
+        |reply| Command::SetApplicationMode {
+            key: "org.example.App".into(),
+            mode: 0,
+            reply,
+        },
+        1,
+    )
+    .0
+    .unwrap();
+    let id = notify(&mut c, ":1.1", "Repeat", 2).0.unwrap();
+    let (same, batch) = submit_image(&mut c, ":1.1", "Repeat", 0, 3);
+    assert_eq!(same.unwrap(), id);
+    assert!(batch.events.is_empty());
+    assert!(!paths.images.exists());
+    let (reply, receiver) = async_channel::bounded(1);
+    drop(receiver);
+    let canceled = c.dispatch(
+        Command::Notify {
+            notification: Box::new(Notification {
+                service: ":1.1".into(),
+                summary: "Cancelled".into(),
+                ..Notification::default()
+            }),
+            inline_image: Some(inline_hint()),
+            replaces_id: 0,
+            reply,
+        },
+        4,
+        4,
+    );
+    assert!(canceled.events.is_empty());
+    assert!(!paths.images.exists());
+}
+
+#[test]
+fn replacement_and_revoke_remove_only_unreferenced_owned_cache_files() {
+    let (_directory, paths) = fixture();
+    let mut c = NotificationCoordinator::open(paths.clone()).unwrap();
+    assert!(c.set_session(SessionState::Unlocked).failure.is_none());
+    let id = submit_image(&mut c, ":1.1", "First", 0, 0).0.unwrap();
+    let old = std::path::PathBuf::from(&c.state().open(id).unwrap().image);
+    let (same, batch) = submit_image(&mut c, ":1.1", "Replace", id, 1);
+    assert_eq!(same.unwrap(), id);
+    assert!(batch.failure.is_none());
+    let replacement = std::path::PathBuf::from(&c.state().open(id).unwrap().image);
+    assert_ne!(old, replacement);
+    assert!(!old.exists());
+    assert!(replacement.exists());
+    let other = request(
+        &mut c,
+        |reply| Command::Notify {
+            notification: Box::new(Notification {
+                service: ":1.2".into(),
+                summary: "Still referenced as icon".into(),
+                app_icon: replacement.to_str().unwrap().into(),
+                ..Notification::default()
+            }),
+            inline_image: None,
+            replaces_id: 0,
+            reply,
+        },
+        2,
+    )
+    .0
+    .unwrap();
+    let (foreign, batch) = request(
+        &mut c,
+        |reply| Command::Close {
+            sender: ":1.2".into(),
+            id,
+            reply,
+        },
+        3,
+    );
+    assert!(foreign.is_err());
+    assert!(batch.events.is_empty());
+    assert!(replacement.exists());
+    let (closed, batch) = request(
+        &mut c,
+        |reply| Command::Close {
+            sender: ":1.1".into(),
+            id,
+            reply,
+        },
+        4,
+    );
+    closed.unwrap();
+    assert!(batch.failure.is_none());
+    assert!(replacement.exists()); // current icon ref
+    let generation = c.state().banner_generation(other).unwrap();
+    c.set_banner_visible(other, generation, true, 4);
+    assert!(c.tick(7004).failure.is_none());
+    assert!(replacement.exists()); // committed history icon ref
+    let history = c.state().history_generation();
+    assert!(c.clear_history(history).failure.is_none());
+    assert!(!replacement.exists());
+}
+
+#[test]
+fn preparation_failure_is_terminal_without_mutating_previous_model_or_writing_external_path() {
+    let (directory, mut paths) = fixture();
+    let parent = directory.path().join("cache-parent");
+    paths.images = parent.join("notification-images");
+    let external = directory.path().join("external-dir");
+    fs::create_dir(&external).unwrap();
+    symlink(&external, &parent).unwrap();
+    let mut c = NotificationCoordinator::open(paths.clone()).unwrap();
+    assert!(c.set_session(SessionState::Unlocked).failure.is_none());
+    let id = notify(&mut c, ":1.1", "Old", 0).0.unwrap();
+    let old = c.state().open(id).unwrap().clone();
+    let generation = c.state().banner_generation(id);
+    let history_generation = c.state().history_generation();
+    let (reply, batch) = submit_image(&mut c, ":1.1", "Failed replace", id, 1);
+    assert!(matches!(reply,Err(Error::Failed(ref text)) if text.contains("not admitted")));
+    assert!(batch.failure.is_some());
+    assert!(batch.events.is_empty());
+    assert!(batch.settings_signals.is_empty());
+    assert!(c.is_faulted());
+    assert_eq!(c.state().open(id), Some(&old));
+    assert_eq!(c.state().banner_generation(id), generation);
+    assert_eq!(c.state().history_generation(), history_generation);
+    assert!(c.state().open(id + 1).is_none());
+    assert_eq!(fs::read_dir(&external).unwrap().count(), 0);
+}
+
+#[test]
+fn non_utf8_generated_path_is_not_published_and_orphan_is_not_pruned_on_fault() {
+    use std::os::unix::ffi::OsStringExt;
+    let (directory, mut paths) = fixture();
+    paths.images = directory
+        .path()
+        .join(std::ffi::OsString::from_vec(b"cache-\xff".to_vec()));
+    let mut c = NotificationCoordinator::open(paths.clone()).unwrap();
+    let (reply, batch) = submit_image(&mut c, ":1.1", "Invalid path projection", 0, 0);
+    assert!(reply.is_err());
+    assert!(batch.failure.is_some());
+    assert!(batch.events.is_empty());
+    assert!(c.is_faulted());
+    assert!(c.state().history().is_empty());
+    assert!(c.state().open(1).is_none());
+    assert_eq!(cache_count(&paths), 1); // uncertain orphan is deliberately retained
+    assert!(c.tick(10000).events.is_empty());
+    assert_eq!(cache_count(&paths), 1);
+}
+
+#[test]
+fn history_failure_keeps_prepared_png_orphan_and_never_emits_success() {
+    let (directory, paths) = fixture();
+    let mut c = NotificationCoordinator::open(paths.clone()).unwrap();
+    let external = directory.path().join("external-history");
+    fs::write(&external, b"[]").unwrap();
+    symlink(&external, &paths.history).unwrap();
+    let (reply, batch) = submit_image(&mut c, ":1.1", "History failure", 0, 0);
+    assert!(reply.is_err());
+    assert!(batch.failure.is_some());
+    assert!(batch.events.is_empty());
+    assert!(batch.settings_signals.is_empty());
+    assert!(c.is_faulted());
+    assert_eq!(c.state().history().len(), 1); // model changed, no success claimed
+    assert_eq!(cache_count(&paths), 1); // do not cleanup on failed history commit
+    assert_eq!(fs::read(external).unwrap(), b"[]");
+    let image = std::path::PathBuf::from(&c.state().history()[0].image);
+    assert!(image.exists());
+    assert!(
+        c.clear_history(c.state().history_generation())
+            .events
+            .is_empty()
+    );
+    assert!(image.exists());
+}
+
+#[test]
+fn cleanup_failure_stops_service_without_publishing_close_or_touching_external_file() {
+    let (directory, paths) = fixture();
+    let mut c = NotificationCoordinator::open(paths.clone()).unwrap();
+    assert!(c.set_session(SessionState::Unlocked).failure.is_none());
+    let id = submit_image(&mut c, ":1.1", "Live", 0, 0).0.unwrap();
+    let image = std::path::PathBuf::from(&c.state().open(id).unwrap().image);
+    let moved = directory.path().join("old-cache");
+    fs::rename(&paths.images, &moved).unwrap();
+    let outside = directory.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    let external = outside.join(image.file_name().unwrap());
+    fs::write(&external, b"unowned").unwrap();
+    symlink(&outside, &paths.images).unwrap();
+    let (reply, batch) = request(
+        &mut c,
+        |reply| Command::Close {
+            sender: ":1.1".into(),
+            id,
+            reply,
+        },
+        1,
+    );
+    assert!(reply.is_err());
+    assert!(batch.failure.is_some());
+    assert!(batch.events.is_empty());
+    assert!(batch.settings_signals.is_empty());
+    assert!(c.is_faulted());
+    assert!(c.state().open(id).is_none());
+    assert_eq!(fs::read(external).unwrap(), b"unowned");
+    assert!(moved.join(image.file_name().unwrap()).exists());
 }

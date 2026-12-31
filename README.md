@@ -87,9 +87,15 @@ No X11/XWayland, DRM/KMS, window manager, or compositor renderer is implemented 
   against installed desktop entries. It does not authenticate the sender
   from app-name or desktop-entry hints; symlink-exported entries and new
   per-app registration are not yet supported.
-- Rich markup, hyperlink activation, image delivery and icon-path loading
-  are not advertised as supported. Historical records never acquire live
-  action authority from persisted IDs or sender strings.
+- Notification text supports a bounded visual markup subset, without link
+  activation or source-path loading. Inline image hints are accepted only as
+  validated raw pixel tuples (at most 1 MiB retained per queued notification),
+  normalized into private PNG thumbnails. Cache reads and new writes are
+  bounded and descriptor-scoped; only exact current-instance files can be
+  cleaned after durable history commit. Ambiguous writes may leave orphans.
+  Native image presentation and optional image/link capabilities are not
+  advertised until verified. Historical records never acquire live action
+  authority from persisted IDs or sender strings.
 
 ### Presentation authority required for migration
 

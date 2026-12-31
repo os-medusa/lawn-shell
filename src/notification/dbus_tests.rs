@@ -26,7 +26,8 @@ fn trusted_header_not_desktop_hint_controls_service() {
         "sender".into(),
         OwnedValue::from(zbus::zvariant::Str::from(":1.99")),
     );
-    let (n, replaces) = r.parse(":1.4".into()).unwrap();
+    let (n, replaces, inline_image) = r.parse(":1.4".into()).unwrap();
+    assert!(inline_image.is_none());
     assert_eq!(n.service, ":1.4");
     assert_eq!(n.desktop_entry, "org.example.Trusted");
     assert_eq!(replaces, 0);
@@ -36,7 +37,8 @@ fn trusted_header_not_desktop_hint_controls_service() {
         OwnedValue::from(zbus::zvariant::Str::from("not-an-int")),
     );
     malformed.app_icon = "../private-file".into();
-    let (n, _) = malformed.parse(":1.4".into()).unwrap();
+    let (n, _, inline_image) = malformed.parse(":1.4".into()).unwrap();
+    assert!(inline_image.is_none());
     assert_eq!(n.urgency, 1);
     assert!(n.app_icon.is_empty());
     assert!(request("summary").parse(String::new()).is_err());
@@ -46,7 +48,8 @@ fn trusted_header_not_desktop_hint_controls_service() {
 fn malformed_actions_do_not_become_invokable_from_labels() {
     let mut r = request("summary");
     r.actions.extend(["x".into(), "X".into(), "orphan".into()]);
-    let (n, _) = r.parse(":1.4".into()).unwrap();
+    let (n, _, inline_image) = r.parse(":1.4".into()).unwrap();
+    assert!(inline_image.is_none());
     assert_eq!(n.actions, ["default", "Open", "x", "X"]);
 }
 
@@ -180,6 +183,7 @@ fn isolated_channel_wire_methods_and_sender() {
         let consumer = async {
             let Command::Notify {
                 notification,
+                inline_image,
                 replaces_id,
                 reply,
             } = inbox.receiver.recv().await.unwrap()
@@ -187,6 +191,7 @@ fn isolated_channel_wire_methods_and_sender() {
                 panic!("expected Notify")
             };
             assert_eq!(notification.service, ":1.61");
+            assert!(inline_image.is_none());
             assert_eq!(replaces_id, 0);
             assert_eq!(notification.summary, "example");
             reply.try_send(Ok(42)).unwrap();
@@ -430,5 +435,134 @@ fn async_recv_rejects_deactivation_and_connection_close() {
             })
             .is_err()
         );
+    });
+}
+
+fn owned_inline_rgb() -> OwnedValue {
+    OwnedValue::try_from(zbus::zvariant::Value::from((
+        1i32,
+        1i32,
+        3i32,
+        false,
+        8i32,
+        3i32,
+        vec![11u8, 22, 33],
+    )))
+    .unwrap()
+}
+
+#[test]
+fn parse_inline_data_is_bounded_and_never_assigns_paths() {
+    let mut r = request("inline fixture");
+    r.app_icon = "file:///fixture/not-read".into();
+    r.hints = Hints::from([
+        ("image-data".into(), owned_inline_rgb()),
+        ("image_data".into(), OwnedValue::from(false)),
+        (
+            "image-path".into(),
+            OwnedValue::from(Str::from("/fixture/not-read")),
+        ),
+    ]);
+    let (n, replaces, image) = r.parse(":1.4".into()).unwrap();
+    assert_eq!(replaces, 0);
+    assert_eq!(n.summary, "inline fixture");
+    assert!(n.image.is_empty());
+    assert!(n.app_icon.is_empty());
+    assert_eq!(image.unwrap().to_bitmap().pixel(0, 0), 0xff0b1621);
+    let mut r = request("invalid fixture");
+    r.hints = Hints::from([
+        ("image-data".into(), OwnedValue::from(false)),
+        ("icon_data".into(), owned_inline_rgb()),
+        (
+            "image_path".into(),
+            OwnedValue::from(Str::from("/fixture/not-read")),
+        ),
+    ]);
+    let (n, _, image) = r.parse(":1.4".into()).unwrap();
+    assert!(n.image.is_empty());
+    assert!(image.is_none());
+    // Removing recognized aliases must not bypass the original hint limit.
+    let mut excessive = request("too many hints");
+    for i in 0..MAX_HINTS {
+        excessive
+            .hints
+            .insert(format!("fixture-{i}"), OwnedValue::from(false));
+    }
+    excessive
+        .hints
+        .insert("image-data".into(), owned_inline_rgb());
+    assert!(matches!(
+        excessive.parse(":1.4".into()),
+        Err(zbus::fdo::Error::LimitsExceeded(_))
+    ));
+}
+
+#[cfg(feature = "dbus-tests")]
+#[test]
+fn isolated_channel_moves_only_valid_inline_image_to_command() {
+    block_on(async {
+        let (bus, _wire, client) = isolated_bridge().await;
+        let proxy = zbus::Proxy::new(&client, ":1.60", PATH, SERVICE)
+            .await
+            .unwrap();
+        let make_body = |valid: bool| {
+            let (official, alias) = if valid {
+                (owned_inline_rgb(), OwnedValue::from(false))
+            } else {
+                (OwnedValue::from(false), owned_inline_rgb())
+            };
+            (
+                "fixture",
+                0u32,
+                "file:///fixture/not-read",
+                "summary",
+                "body",
+                Vec::<String>::new(),
+                Hints::from([
+                    ("image-data".into(), official),
+                    ("image_data".into(), alias),
+                    (
+                        "image-path".into(),
+                        OwnedValue::from(Str::from("/fixture/not-read")),
+                    ),
+                ]),
+                -1i32,
+            )
+        };
+        let preactive = make_body(true);
+        assert!(proxy.call::<_, _, u32>("Notify", &preactive).await.is_err());
+        assert!(bus.try_command().is_none());
+        bus.activate().unwrap();
+        for (id, valid) in [(41u32, true), (42u32, false)] {
+            let body = make_body(valid);
+            let call = proxy.call::<_, _, u32>("Notify", &body);
+            let consume = async {
+                let Some(Command::Notify {
+                    notification,
+                    inline_image,
+                    replaces_id,
+                    reply,
+                }) = bus.recv_command().await
+                else {
+                    panic!("expected Notify")
+                };
+                assert_eq!(notification.service, ":1.61");
+                assert_eq!(notification.summary, "summary");
+                assert_eq!(replaces_id, 0);
+                assert!(notification.image.is_empty());
+                assert!(notification.app_icon.is_empty());
+                if valid {
+                    let image = inline_image.unwrap().to_bitmap();
+                    assert_eq!((image.width(), image.height()), (1, 1));
+                    assert_eq!(image.pixel(0, 0), 0xff0b1621);
+                } else {
+                    assert!(inline_image.is_none());
+                }
+                reply.try_send(Ok(id)).unwrap();
+            };
+            let (returned, _) = futures_lite::future::zip(call, consume).await;
+            assert_eq!(returned.unwrap(), id);
+        }
+        assert!(bus.try_command().is_none());
     });
 }

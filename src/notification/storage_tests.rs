@@ -329,3 +329,102 @@ fn history_nonregular_missing_parent_and_path_traversal() {
     paths.history = directory.path().join("missing/../history.json");
     assert!(Storage::open(paths).is_err());
 }
+
+#[test]
+fn generated_cleanup_skips_same_name_replaced_regular_file() {
+    let (directory, paths) = fixture();
+    let (mut storage, _) = Storage::open(paths.clone()).unwrap();
+    let hint = ImageHint::from_data((1, 1, 3, false, 8, 3, vec![1, 2, 3])).unwrap();
+    let saved = storage.save_image(&hint).unwrap();
+    let moved = directory.path().join("original");
+    fs::rename(&saved, &moved).unwrap();
+    fs::write(&saved, b"replacement not generated").unwrap();
+    storage.cleanup_generated_images(&[]).unwrap();
+    assert!(moved.exists());
+    assert_eq!(fs::read(saved).unwrap(), b"replacement not generated");
+}
+
+#[test]
+fn intermediate_symlink_cache_creation_refused_without_external_mutation() {
+    let (directory, mut paths) = fixture();
+    let parent = directory.path().join("cache-parent");
+    paths.images = parent.join("images");
+    let external = directory.path().join("external");
+    fs::create_dir(&external).unwrap();
+    symlink(&external, &parent).unwrap();
+    let (mut storage, _) = Storage::open(paths).unwrap();
+    let hint = ImageHint::from_data((1, 1, 3, false, 8, 3, vec![1, 2, 3])).unwrap();
+    assert!(storage.save_image(&hint).is_err());
+    assert_eq!(fs::read_dir(external).unwrap().count(), 0);
+}
+
+#[test]
+fn existing_unprivate_cache_directory_is_not_chmodded_or_written() {
+    let (_directory, paths) = fixture();
+    fs::create_dir(&paths.images).unwrap();
+    fs::set_permissions(&paths.images, fs::Permissions::from_mode(0o755)).unwrap();
+    let (mut storage, _) = Storage::open(paths.clone()).unwrap();
+    let hint = ImageHint::from_data((1, 1, 3, false, 8, 3, vec![1, 2, 3])).unwrap();
+    assert!(storage.save_image(&hint).is_err());
+    assert_eq!(
+        fs::metadata(&paths.images).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    assert_eq!(fs::read_dir(paths.images).unwrap().count(), 0);
+}
+
+#[test]
+fn history_write_refuses_intermediate_symlink_introduced_after_open() {
+    let (directory, mut paths) = fixture();
+    let parent = directory.path().join("history-parent");
+    paths.history = parent.join("notification-history.json");
+    let (mut storage, _) = Storage::open(paths.clone()).unwrap();
+    let external = directory.path().join("external-history-dir");
+    fs::create_dir(&external).unwrap();
+    let outside = external.join("notification-history.json");
+    fs::write(&outside, b"[]").unwrap();
+    symlink(&external, &parent).unwrap();
+    assert!(
+        storage
+            .save_history(&[Notification {
+                summary: "Not written".into(),
+                ..Notification::default()
+            }])
+            .is_err()
+    );
+    assert_eq!(fs::read(outside).unwrap(), b"[]");
+    assert_eq!(fs::read_dir(external).unwrap().count(), 1);
+}
+
+#[test]
+fn history_atomic_replacement_preserves_controlled_0755_parent_and_no_temporary_files() {
+    use std::os::unix::fs::MetadataExt;
+    let (directory, mut paths) = fixture();
+    let parent = directory.path().join("history-parent");
+    fs::create_dir(&parent).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+    paths.history = parent.join("notification-history.json");
+    let (mut storage, _) = Storage::open(paths.clone()).unwrap();
+    storage
+        .save_history(&[Notification {
+            summary: "First".into(),
+            ..Notification::default()
+        }])
+        .unwrap();
+    let first = fs::metadata(&paths.history).unwrap();
+    storage
+        .save_history(&[Notification {
+            summary: "Second".into(),
+            ..Notification::default()
+        }])
+        .unwrap();
+    let second = fs::metadata(&paths.history).unwrap();
+    assert_ne!(first.ino(), second.ino());
+    assert_eq!(second.permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        fs::metadata(&parent).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
+    assert_eq!(Storage::open(paths).unwrap().1[0].summary, "Second");
+}

@@ -7,10 +7,13 @@
 //! the shared legacy storage and must stop admission/presentation on fault.
 use super::{
     dbus::{ApplicationInfo, Command, Reply, SettingsSignal},
-    model::{ApplicationMode, Event, Notification, NotificationState, NotifyError, Policy},
+    model::{
+        ApplicationMode, Event, Notification, NotificationState, NotifyError, Policy,
+        PreparedNotifyError,
+    },
     storage::{Application, NotificationSettings, Storage, StoragePaths},
 };
-use std::{collections::BTreeSet, io};
+use std::{collections::BTreeSet, io, path::PathBuf};
 use zbus::fdo::Error;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -90,10 +93,20 @@ impl NotificationCoordinator {
         !self.faulted && self.session == SessionState::Unlocked
     }
     fn apply_events(&mut self, events: Vec<Event>) -> Batch {
-        let failure = if events.contains(&Event::HistoryChanged) {
-            self.storage.save_history(self.state.history()).err()
-        } else {
+        // Dedup/Off/cancel/no-op never scan or clean the cache. On actual
+        // transitions commit history first, then consider only current-owner
+        // generated files against the complete model and committed references.
+        let failure = if events.is_empty() {
             None
+        } else {
+            (|| {
+                if events.contains(&Event::HistoryChanged) {
+                    self.storage.save_history(self.state.history())?;
+                }
+                let keep: Vec<PathBuf> = self.state.image_references().map(PathBuf::from).collect();
+                self.storage.cleanup_generated_images(&keep)
+            })()
+            .err()
         };
         if failure.is_some() {
             self.faulted = true;
@@ -209,6 +222,7 @@ impl NotificationCoordinator {
         match command {
             Command::Notify {
                 notification,
+                inline_image,
                 replaces_id,
                 reply,
             } => {
@@ -220,16 +234,34 @@ impl NotificationCoordinator {
                     return Batch::default();
                 }
                 let policy = self.policy(&notification);
-                match self
-                    .state
-                    .notify(*notification, replaces_id, policy, wall_ms, monotonic_ms)
-                {
+                let storage = &mut self.storage;
+                match self.state.notify_prepared(
+                    *notification,
+                    replaces_id,
+                    policy,
+                    wall_ms,
+                    monotonic_ms,
+                    || {
+                        inline_image
+                            .as_deref()
+                            .map(|hint| {
+                                let path = storage.save_image(hint)?;
+                                path.into_os_string().into_string().map_err(|_| {
+                                    io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        "notification image path is not UTF-8",
+                                    )
+                                })
+                            })
+                            .transpose()
+                    },
+                ) {
                     Ok((id, events)) => {
                         let batch = self.apply_events(events);
                         Self::finish(reply, Ok(id), &batch);
                         batch
                     }
-                    Err(error) => {
+                    Err(PreparedNotifyError::Admission(error)) => {
                         let wire_error = match error {
                             NotifyError::MissingSender => Error::AccessDenied(error.to_string()),
                             NotifyError::IdExhausted | NotifyError::GenerationExhausted => {
@@ -238,6 +270,19 @@ impl NotificationCoordinator {
                         };
                         let _ = reply.try_send(Err(wire_error));
                         Batch::default()
+                    }
+                    Err(PreparedNotifyError::Preparation(error)) => {
+                        // Model admission did not mutate anything. The image
+                        // writer may have left an uncertain orphan; do not
+                        // cleanup/replay or advertise a successful notification.
+                        self.faulted = true;
+                        let _ = reply.try_send(Err(Error::Failed(
+                            "Notification image preparation failed; notification was not admitted. Service stopped; no automatic retry.".into()
+                        )));
+                        Batch {
+                            failure: Some(error),
+                            ..Batch::default()
+                        }
                     }
                 }
             }

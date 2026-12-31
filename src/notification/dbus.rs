@@ -4,7 +4,11 @@
 //! Internal notification wire adapter, source-derived from Lawn Compositor
 //! notification_server.rs and notifications.rs (3b2dad0c). The foreground
 //! shell owns all mutable application state; no UI objects cross D-Bus threads.
-use super::model::{Event, Notification};
+use super::{
+    image_wire::take_inline_image,
+    model::{Event, Notification},
+    storage::ImageHint,
+};
 use async_channel::{Receiver, Sender, TrySendError};
 use std::{
     collections::HashMap,
@@ -85,6 +89,8 @@ impl ApplicationInfo {
 pub enum Command {
     Notify {
         notification: Box<Notification>,
+        /// Decoded once, at most 1 MiB of retained pixels; no path access.
+        inline_image: Option<Box<ImageHint>>,
         replaces_id: u32,
         reply: Reply<u32>,
     },
@@ -160,39 +166,44 @@ fn int_hint(hints: &Hints, key: &str, fallback: i32) -> i32 {
     fallback
 }
 impl WireRequest {
-    fn parse(mut self, sender: String) -> Result<(Notification, u32)> {
+    fn parse(mut self, sender: String) -> Result<(Notification, u32, Option<Box<ImageHint>>)> {
         // The service sender is obtained from D-Bus's authenticated message
         // header only. No application-supplied hint can override it.
         if !sender.starts_with(':') {
             return Err(Error::AccessDenied("Missing unique sender".into()));
         }
+        // Count all input hints/actions before removing any inline aliases.
+        if self.hints.len() > MAX_HINTS || self.actions.len() > MAX_ACTION_STRINGS {
+            return Err(too_large());
+        }
         let desktop_entry = string_hint(&self.hints, "desktop-entry");
-        // Unverified client paths and image bytes are never read by this bridge.
-        // A future bounded image resolver may normalize them with exact provenance.
+        // Never treat client app-icon or image-path hints as local file paths.
+        // Inline tuples are bounded data only, not read or saved by this bridge.
         let app_icon = if self.app_icon.contains(['/', '\\']) || self.app_icon.starts_with("file:")
         {
             String::new()
         } else {
             self.app_icon
         };
-        if self.hints.len() > MAX_HINTS
-            || self.actions.len() > MAX_ACTION_STRINGS
-            || [
-                &self.app_name,
-                &app_icon,
-                &self.summary,
-                &self.body,
-                &desktop_entry,
-            ]
-            .into_iter()
-            .map(String::len)
-            .chain(self.actions.iter().map(String::len))
-            .try_fold(0usize, usize::checked_add)
-            .is_none_or(|n| n > MAX_TEXT_BYTES)
+        if [
+            &self.app_name,
+            &app_icon,
+            &self.summary,
+            &self.body,
+            &desktop_entry,
+        ]
+        .into_iter()
+        .map(String::len)
+        .chain(self.actions.iter().map(String::len))
+        .try_fold(0usize, usize::checked_add)
+        .is_none_or(|n| n > MAX_TEXT_BYTES)
         {
             return Err(too_large());
         }
         self.actions.truncate(self.actions.len() / 2 * 2);
+        // Consumes all aliases and drops malformed/oversized tuples. No raw
+        // values or alternate image hints are retained by the bounded queue.
+        let inline_image = take_inline_image(&mut self.hints).map(Box::new);
         Ok((
             Notification {
                 service: sender,
@@ -211,6 +222,7 @@ impl WireRequest {
                 ..Default::default()
             },
             self.replaces_id,
+            inline_image,
         ))
     }
 }
@@ -258,7 +270,10 @@ impl WireServer {
         hints: Hints,
         expire_timeout: i32,
     ) -> Result<u32> {
-        let (notification, replaces_id) = WireRequest {
+        // Avoid image extraction before readiness; enqueue checks again in
+        // case the service stops while parsing the already-decoded message.
+        self.require_ready()?;
+        let (notification, replaces_id, inline_image) = WireRequest {
             app_name,
             replaces_id,
             app_icon,
@@ -271,6 +286,7 @@ impl WireServer {
         .parse(trusted_sender(&header)?)?;
         self.call(|reply| Command::Notify {
             notification: Box::new(notification),
+            inline_image,
             replaces_id,
             reply,
         })
