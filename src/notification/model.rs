@@ -483,6 +483,14 @@ impl NotificationState {
                     && old.summary == n.summary
                     && old.body == n.body
                     && old.actions == n.actions
+                    // The pinned source suppresses identical text/actions in
+                    // its repeat window. Deliberate correction: urgency,
+                    // progress and expiry changes convey new semantics even
+                    // with unchanged text (e.g. a DND-hidden note escalates).
+                    // Keep unchanged repeats, including inline image policy.
+                    && old.urgency == n.urgency
+                    && old.value == n.value
+                    && old.timeout == n.timeout
             })
         {
             return Ok((id, Vec::new()));

@@ -694,3 +694,82 @@ fn cache_reference_projection_includes_live_banner_center_and_inert_history_icon
         .collect()
     );
 }
+
+#[test]
+fn repeat_critical_escalation_under_dnd_is_new_visible_notification() {
+    let mut s = NotificationState::default();
+    let dnd = Policy {
+        do_not_disturb: true,
+        ..Policy::default()
+    };
+    let normal = n(":1.1", "App", "Same text");
+    let (normal_id, _) = submit(&mut s, normal.clone(), 0, dnd, 0);
+    assert!(s.banners().next().is_none());
+    assert_eq!(s.history()[0].id, normal_id);
+    let mut critical = normal;
+    critical.urgency = 2;
+    let (critical_id, events) = submit(&mut s, critical.clone(), 0, dnd, 10);
+    assert_ne!(critical_id, normal_id);
+    assert!(
+        matches!(&events[..], [Event::Added(note)] if note.id == critical_id && note.urgency == 2)
+    );
+    assert_eq!(
+        s.banners().map(|note| note.id).collect::<Vec<_>>(),
+        [critical_id]
+    );
+    assert_eq!(s.history()[0].id, normal_id);
+    assert_eq!(s.open(normal_id).unwrap().urgency, 1);
+    assert_eq!(s.open(critical_id).unwrap().urgency, 2);
+    assert_eq!(s.revoke(":1.2", critical_id), None);
+    // An exact critical repeat is still collapsed in the source repeat window.
+    let (again, events) = submit(&mut s, critical, 0, dnd, 11);
+    assert_eq!(again, critical_id);
+    assert!(events.is_empty());
+    assert_eq!(s.banners().count(), 1);
+}
+
+#[test]
+fn repeat_progress_change_is_not_discarded_but_exact_repeat_is() {
+    let mut s = NotificationState::default();
+    let mut note = n(":1.1", "App", "Same text");
+    note.value = 10;
+    note.timeout = 3000;
+    let policy = Policy::default();
+    let (first, _) = submit(&mut s, note.clone(), 0, policy, 0);
+    note.value = 20;
+    let (progress, events) = submit(&mut s, note.clone(), 0, policy, 10);
+    assert_ne!(progress, first);
+    assert!(matches!(&events[..], [Event::Added(n)] if n.id == progress && n.value == 20));
+    assert_eq!(s.open(first).unwrap().value, 10);
+    let (repeat, events) = submit(&mut s, note.clone(), 0, policy, 11);
+    assert_eq!(repeat, progress);
+    assert!(events.is_empty());
+    assert_eq!(ids(&s), [first, progress]);
+}
+
+#[test]
+fn repeat_timeout_only_change_is_not_discarded_and_new_banner_is_persistent() {
+    let mut s = NotificationState::default();
+    let mut note = n(":1.1", "App", "Same text");
+    note.timeout = 3000;
+    let policy = Policy::default();
+    let (first, _) = submit(&mut s, note.clone(), 0, policy, 0);
+    let old_generation = s.banner_generation(first).unwrap();
+    s.set_banner_visible(first, old_generation, true, 0);
+    note.timeout = 0;
+    let (persistent, events) = submit(&mut s, note.clone(), 0, policy, 10);
+    assert_ne!(persistent, first);
+    assert!(matches!(&events[..], [Event::Added(n)] if n.id == persistent && n.timeout == 0));
+    assert_eq!(s.open(first).unwrap().timeout, 3000);
+    assert!(s.open(persistent).unwrap().banner_timeout_ms().is_none());
+    let generation = s.banner_generation(persistent).unwrap();
+    s.set_banner_visible(persistent, generation, true, 10);
+    let (repeat, events) = submit(&mut s, note, 0, policy, 11);
+    assert_eq!(repeat, persistent);
+    assert!(events.is_empty());
+    assert_eq!(ids(&s), [first, persistent]);
+    assert!(s.tick(2999).is_empty());
+    assert!(closed(&s.tick(3000), first, CloseReason::Expired));
+    assert!(s.tick(u64::MAX).is_empty());
+    assert_eq!(ids(&s), [persistent]);
+}
