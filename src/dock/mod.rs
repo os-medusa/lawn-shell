@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Internal Dock. A complete authoritative adapter snapshot is required; this
+//! module neither discovers windows via processes nor invokes WM operations.
+pub mod model;
+pub mod presentation;
+#[cfg(feature = "gui")]
+pub mod view;

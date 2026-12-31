@@ -64,3 +64,15 @@ and original Cutefish corresponding C++ sources. License notice: Copyright
 2026 Reion Wong; use of this source code is governed by the BSD-style
 license in `LICENSES/Cutefish-BSD-3-Clause.txt`. Combined Lawn Shell code
 GPL-3.0-only.
+
+## Dock
+
+Dock models and presentation were developed from the standalone Lawn Dock
+snapshot `34de19fb2ebd624425cd6beec36a603be149350d` and pinned Lawn
+Compositor `3b2dad0c87e13a240acd3f4da1e8bd651538a321`.
+The existing standalone Dock `src/presentation.rs` is ported with algorithm
+and tests retained and original source notice preserved (BSD-3-Clause,
+Copyright 2026 Reion Wong <reionwong@gmail.com>).
+The independent Dock repository's MIT notice is retained in
+`LICENSES/Medusa-MIT.txt`.
+

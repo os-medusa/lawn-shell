@@ -17,3 +17,5 @@ pub mod clipboard_history;
 pub mod screenshot_ui;
 
 pub mod osd;
+
+pub mod dock;

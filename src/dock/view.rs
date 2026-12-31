@@ -1,0 +1,350 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! One App-owned Toolkit view; no process/window creation, registration or
+//! actual task dispatch. Source strip order: Apps, pinned, running, minimized,
+//! Trash. The native host must gate input on genuine configure/presentation.
+use super::{
+    model::{Intent, Operation, Projection},
+    presentation::{Direction, DockMetrics, DockOptions, Visibility, fixed_reservation},
+};
+use gpui::{
+    App, Bounds, DisplayId, Div, InteractiveElement, ParentElement, Styled, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div,
+    layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions},
+    point, px, size,
+};
+use lawn_toolkit::ui::{controls, theme::Theme};
+use std::rc::Rc;
+
+pub type Dispatch = Rc<dyn Fn(Intent, &mut App)>;
+
+/// Real LayerShell options, not a native receipt. Dynamic hide remains a
+/// compositor policy: do not reserve hidden space or watch global pointers.
+pub fn options(
+    display: DisplayId,
+    settings: DockOptions,
+    width: u32,
+    height: u32,
+    metrics: DockMetrics,
+) -> Option<WindowOptions> {
+    if width == 0
+        || height == 0
+        || width > 32_768
+        || height > 32_768
+        || !(1..=128).contains(&metrics.icon_size)
+        || metrics != DockMetrics::for_icon_size(metrics.icon_size)
+        || !(0..=128).contains(&settings.edge_margins)
+    {
+        return None;
+    }
+    let anchor = match settings.direction {
+        Direction::Left => Anchor::LEFT,
+        Direction::Right => Anchor::RIGHT,
+        Direction::Bottom => Anchor::BOTTOM,
+    };
+    let reserve = if settings.visibility == Visibility::AlwaysShow {
+        fixed_reservation(settings, metrics)
+    } else {
+        0
+    };
+    Some(WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds {
+            origin: point(px(0.), px(0.)),
+            size: size(px(width as f32), px(height as f32)),
+        })),
+        kind: WindowKind::LayerShell(LayerShellOptions {
+            namespace: "lawn-shell-dock".into(),
+            layer: Layer::Top,
+            anchor,
+            exclusive_zone: Some(px(reserve as f32)),
+            exclusive_edge: None,
+            margin: None,
+            keyboard_interactivity: KeyboardInteractivity::None,
+        }),
+        display_id: Some(display),
+        titlebar: None,
+        focus: false,
+        show: true,
+        is_movable: false,
+        is_resizable: false,
+        is_minimizable: false,
+        window_background: WindowBackgroundAppearance::Transparent,
+        app_id: Some("lawn-shell".into()),
+        ..Default::default()
+    })
+}
+/// Bounded resting layout using source metrics and transparent root; stock
+/// semantic palette and actual Toolkit button semantics. In this migration
+/// stage artwork is a text fallback (trusted icon/preview assets not bound).
+pub fn strip(
+    projection: &Projection,
+    settings: DockOptions,
+    bound: u32,
+    dispatch: Dispatch,
+    window: &Window,
+    cx: &App,
+) -> Option<Div> {
+    if !(1..=128).contains(&settings.icon_size)
+        || !(0..=128).contains(&settings.edge_margins)
+        || !(1..=32768).contains(&bound)
+    {
+        return None;
+    }
+    let count = projection
+        .rows
+        .len()
+        .checked_add(projection.minimized.len())?
+        .checked_add(2)?;
+    let separators = if projection.rows.iter().any(|r| !r.pinned) {
+        2
+    } else {
+        1
+    };
+    let m = DockMetrics::fit(
+        settings.icon_size,
+        Some(bound as i32),
+        i32::try_from(count).ok()?,
+        separators,
+        settings.edge_gap(),
+    );
+    if m.length(count as i32)
+        .checked_add(separators * m.section_extent())?
+        > bound as i32
+    {
+        return None;
+    }
+    let theme = Theme::current(cx);
+    let horizontal = settings.direction == Direction::Bottom;
+    let icon_size = px(m.icon_size as f32);
+    let root = div()
+        .flex()
+        .items_center()
+        .gap(px(m.icon_gap as f32))
+        .p(px(m.length_padding as f32))
+        .bg(gpui::Rgba::from(theme.second_background))
+        .rounded(px(theme.medium_radius as f32));
+    let mut root = if horizontal {
+        root.flex_row()
+    } else {
+        root.flex_col()
+    };
+    let control = |id: String, label: String, op: Option<Operation>, running: bool| {
+        let emit = dispatch.clone();
+        let stamp = projection.stamp;
+        let omitted = op.is_none();
+        let key = id.clone();
+        let control = controls::button_with_state(id, label.clone(), omitted, window, cx)
+            .w(icon_size)
+            .h(icon_size)
+            .px(px(0.))
+            .overflow_hidden()
+            .accessibility_label(label)
+            .on_click(move |_, _, cx| {
+                if let Some(op) = &op {
+                    emit(
+                        Intent {
+                            stamp,
+                            operation: op.clone(),
+                        },
+                        cx,
+                    );
+                }
+            });
+        let el = div()
+            .flex()
+            .items_center()
+            .gap(px(m.dot_gap as f32))
+            .debug_selector(move || key.clone())
+            .child(control);
+        let dot = div()
+            .size(px(m.dot_size as f32))
+            .rounded_full()
+            .bg(if running {
+                gpui::Rgba::from(theme.text)
+            } else {
+                gpui::rgba(0)
+            });
+        if horizontal {
+            el.flex_col().child(dot)
+        } else {
+            el.flex_row().child(dot)
+        }
+    };
+    root = root.child(control(
+        "dock-apps".into(),
+        "Apps".into(),
+        Some(Operation::ToggleLauncher),
+        false,
+    ));
+    let divider = || {
+        let el = div().bg(gpui::Rgba::from(theme.disabled_text)).flex_none();
+        if horizontal {
+            el.w(px(1.)).h(icon_size)
+        } else {
+            el.h(px(1.)).w(icon_size)
+        }
+    };
+    let mut separated = false;
+    for (index, row) in projection.rows.iter().enumerate() {
+        if !row.pinned && !separated {
+            root = root.child(divider());
+            separated = true;
+        }
+        root = root.child(control(
+            format!("dock-app-{index}"),
+            row.label.clone(),
+            projection.available.then(|| row.click()).flatten(),
+            !row.windows.is_empty(),
+        ));
+    }
+    root = root.child(divider());
+    for (index, task) in projection.minimized.iter().enumerate() {
+        root = root.child(control(
+            format!("dock-min-{index}"),
+            if task.title.is_empty() {
+                task.app.clone()
+            } else {
+                task.title.clone()
+            },
+            Some(Operation::Restore(task.id)),
+            false,
+        ));
+    }
+    Some(root.child(control(
+        "dock-trash".into(),
+        "Trash".into(),
+        Some(Operation::OpenTrash),
+        false,
+    )))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn layer_role_reservation_is_resting_only() {
+        for (direction, anchor) in [
+            (Direction::Bottom, Anchor::BOTTOM),
+            (Direction::Left, Anchor::LEFT),
+            (Direction::Right, Anchor::RIGHT),
+        ] {
+            for visibility in [
+                Visibility::AlwaysShow,
+                Visibility::AlwaysHide,
+                Visibility::IntellHide,
+            ] {
+                let settings = DockOptions {
+                    direction,
+                    visibility,
+                    ..Default::default()
+                };
+                let window = options(
+                    DisplayId::new(1),
+                    settings,
+                    600,
+                    100,
+                    DockMetrics::default(),
+                )
+                .unwrap();
+                assert!(!window.focus && window.titlebar.is_none());
+                let WindowKind::LayerShell(layer) = window.kind else {
+                    panic!("not LayerShell");
+                };
+                assert_eq!(layer.anchor, anchor);
+                assert_eq!(layer.keyboard_interactivity, KeyboardInteractivity::None);
+                assert_eq!(
+                    layer.exclusive_zone,
+                    Some(px(if visibility == Visibility::AlwaysShow {
+                        fixed_reservation(settings, DockMetrics::default()) as f32
+                    } else {
+                        0.
+                    }))
+                );
+            }
+        }
+    }
+}
+#[cfg(all(test, feature = "ui-tests"))]
+mod native_tests {
+    use super::*;
+    use crate::dock::model::{Application, DockModel, Scope, Task, TaskId};
+    use gpui::{Context, IntoElement, Modifiers, Render, TestAppContext};
+    use std::cell::RefCell;
+    struct Fixture {
+        projection: Projection,
+        dispatch: Dispatch,
+    }
+    impl Render for Fixture {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            strip(
+                &self.projection,
+                DockOptions::default(),
+                800,
+                self.dispatch.clone(),
+                window,
+                cx,
+            )
+            .unwrap()
+        }
+    }
+    #[gpui::test]
+    fn actual_strip_current_click_and_order(cx: &mut TestAppContext) {
+        cx.update(lawn_toolkit::ui::init);
+        let mut model = DockModel::default();
+        let scope = Scope {
+            connection: 1,
+            session: 1,
+            epoch: 1,
+        };
+        assert!(model.begin(scope));
+        assert!(model.catalogue(
+            scope,
+            1,
+            vec![Application {
+                id: "mail.desktop".into(),
+                name: "Mail".into()
+            }],
+            vec!["mail.desktop".into()]
+        ));
+        let id = TaskId { scope, binding: 7 };
+        assert!(model.observe(
+            scope,
+            1,
+            vec![Task {
+                id,
+                app: "mail.desktop".into(),
+                title: "Mail".into(),
+                active: true,
+                minimized: false,
+                hidden: false,
+                other_workspace: false,
+                closeable: true
+            }]
+        ));
+        let projection = model.project().unwrap();
+        let emitted = Rc::new(RefCell::new(Vec::new()));
+        let sink = emitted.clone();
+        let initial = projection.clone();
+        let (_, visual) = cx.add_window_view(move |_, _| Fixture {
+            projection: initial,
+            dispatch: Rc::new(move |i, _| sink.borrow_mut().push(i)),
+        });
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        let apps = visual.debug_bounds("dock-apps").unwrap();
+        let mail = visual.debug_bounds("dock-app-0").unwrap();
+        let trash = visual.debug_bounds("dock-trash").unwrap();
+        assert!(apps.right() < mail.left() && mail.right() < trash.left());
+        visual.simulate_click(
+            point(mail.left() + mail.size.width / 2., mail.top() + px(20.)),
+            Modifiers::default(),
+        );
+        assert_eq!(
+            emitted.borrow().as_slice(),
+            &[Intent {
+                stamp: projection.stamp,
+                operation: Operation::Minimize(id)
+            }]
+        );
+        assert!(model.current_proposal(&emitted.borrow()[0]));
+        assert!(model.withdraw(scope));
+        assert!(!model.current_proposal(&emitted.borrow()[0]));
+    }
+}
