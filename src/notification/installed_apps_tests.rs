@@ -89,7 +89,7 @@ fn labels_icons_nodisplay_and_localization() {
         "EmptyStored.desktop",
         &entry("Do not replace", "", "NoDisplay=true"),
     );
-    let rows = resolve_existing(&keys, &[root.clone()], "ru_RU").unwrap();
+    let rows = resolve_existing(&keys, std::slice::from_ref(&root), "ru_RU").unwrap();
     let by_id = |id: &str| rows.iter().find(|r| r.key == id).unwrap();
     assert_eq!(by_id("Localized").name, "Русский");
     assert_eq!(by_id("Localized").icon, "stored-icon");
@@ -112,7 +112,7 @@ fn nested_ids_and_same_root_collision_follow_toolkit_path_order() {
     write(&root, "org/example/App.desktop", &entry("Nested", "", ""));
     write(&root, "org-example-App.desktop", &entry("Flat", "", ""));
     write(&root, "org/other/App.desktop", &entry("Other", "", ""));
-    let rows = resolve_existing(&keys, &[root.clone()], "C").unwrap();
+    let rows = resolve_existing(&keys, std::slice::from_ref(&root), "C").unwrap();
     assert_eq!(rows.len(), 2);
     let expected = if root.join("org/example/App.desktop") < root.join("org-example-App.desktop") {
         "Nested"
