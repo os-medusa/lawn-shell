@@ -1,0 +1,401 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use super::*;
+use crate::notification::model::CloseReason;
+use lawn_toolkit::base::{file::TemporaryDirectory, settings::Settings};
+use std::{fs, os::unix::fs::symlink};
+
+fn fixture() -> (TemporaryDirectory, StoragePaths) {
+    let directory = TemporaryDirectory::new().unwrap();
+    let paths = StoragePaths {
+        settings: directory.path().join("shell.conf"),
+        history: directory.path().join("notification-history.json"),
+        images: directory.path().join("notification-images"),
+    };
+    (directory, paths)
+}
+
+fn request<T>(
+    c: &mut NotificationCoordinator,
+    make: impl FnOnce(Reply<T>) -> Command,
+    ms: u64,
+) -> (zbus::fdo::Result<T>, Batch) {
+    let (reply, receive) = async_channel::bounded(1);
+    let batch = c.dispatch(make(reply), ms as i64, ms);
+    (receive.try_recv().expect("foreground command reply"), batch)
+}
+
+fn notify(
+    c: &mut NotificationCoordinator,
+    sender: &str,
+    title: &str,
+    ms: u64,
+) -> (zbus::fdo::Result<u32>, Batch) {
+    request(
+        c,
+        |reply| Command::Notify {
+            notification: Box::new(Notification {
+                service: sender.into(),
+                app_name: "App".into(),
+                desktop_entry: "org.example.App".into(),
+                summary: title.into(),
+                ..Notification::default()
+            }),
+            replaces_id: 0,
+            reply,
+        },
+        ms,
+    )
+}
+
+#[test]
+fn startup_restores_inert_history_and_unknown_session_suppresses_new_notes() {
+    let (_directory, paths) = fixture();
+    fs::write(
+        &paths.history,
+        r#"[{"service":":1.1","summary":"Saved","id":99,"actions":["default","Open"]}]"#,
+    )
+    .unwrap();
+    let mut c = NotificationCoordinator::open(paths.clone()).unwrap();
+    assert_eq!(c.session_state(), SessionState::Unknown);
+    assert!(!c.can_present());
+    assert!(c.state().banners_suppressed());
+    assert_eq!(c.state().history()[0].id, 0);
+    assert!(c.state().history()[0].actions.is_empty());
+    let (id, batch) = notify(&mut c, ":1.1", "New", 0);
+    let id = id.unwrap();
+    assert!(batch.failure.is_none());
+    assert_eq!(c.state().banners().count(), 0);
+    assert_eq!(c.state().history().len(), 2);
+    let g = c.state().history_generation();
+    assert!(c.clear_history(g).events.is_empty());
+    assert_eq!(c.state().history().len(), 2);
+    assert!(c.set_session(SessionState::Unlocked).failure.is_none());
+    assert!(c.can_present());
+    assert_eq!(c.state().banners().count(), 0);
+    assert_eq!(c.state().history()[0].id, id);
+    let (readback, _) = Storage::open(paths).unwrap();
+    assert!(!readback.settings().do_not_disturb);
+}
+
+#[test]
+fn dnd_wire_toggle_is_durable_and_reports_changed_once() {
+    let (_directory, paths) = fixture();
+    let mut c = NotificationCoordinator::open(paths.clone()).unwrap();
+    assert!(c.set_session(SessionState::Unlocked).failure.is_none());
+    let (reply, batch) = request(
+        &mut c,
+        |reply| Command::SetDoNotDisturb {
+            enabled: true,
+            reply,
+        },
+        0,
+    );
+    reply.unwrap();
+    assert!(matches!(
+        &batch.settings_signals[..],
+        [SettingsSignal::DoNotDisturb]
+    ));
+    let (read, _) = request(&mut c, |reply| Command::GetDoNotDisturb { reply }, 1);
+    assert!(read.unwrap());
+    let (again, batch) = request(
+        &mut c,
+        |reply| Command::SetDoNotDisturb {
+            enabled: true,
+            reply,
+        },
+        2,
+    );
+    again.unwrap();
+    assert!(batch.settings_signals.is_empty());
+    notify(&mut c, ":1.1", "Muted", 3).0.unwrap();
+    assert_eq!(c.state().banners().count(), 0);
+    assert_eq!(c.state().history().len(), 1);
+    assert!(Storage::open(paths).unwrap().0.settings().do_not_disturb);
+}
+
+#[test]
+fn exact_authenticated_sender_and_no_application_hint_registration() {
+    let (_directory, paths) = fixture();
+    let mut c = NotificationCoordinator::open(paths.clone()).unwrap();
+    assert!(c.set_session(SessionState::Unlocked).failure.is_none());
+    let id = notify(&mut c, ":1.1", "Note", 0).0.unwrap();
+    let (bad, batch) = request(
+        &mut c,
+        |reply| Command::Close {
+            sender: ":1.2".into(),
+            id,
+            reply,
+        },
+        1,
+    );
+    assert!(matches!(bad, Err(Error::InvalidArgs(_))));
+    assert!(batch.events.is_empty());
+    assert_eq!(c.state().banners().count(), 1);
+    let (apps, _) = request(&mut c, |reply| Command::Applications { reply }, 2);
+    assert!(apps.unwrap().is_empty());
+    let (set, _) = request(
+        &mut c,
+        |reply| Command::SetApplicationMode {
+            key: "org.example.App".into(),
+            mode: 2,
+            reply,
+        },
+        3,
+    );
+    assert!(matches!(set, Err(Error::InvalidArgs(_))));
+    assert!(c.settings().applications.is_empty());
+    assert!(!paths.settings.exists());
+    let (ok, batch) = request(
+        &mut c,
+        |reply| Command::Close {
+            sender: ":1.1".into(),
+            id,
+            reply,
+        },
+        4,
+    );
+    ok.unwrap();
+    assert!(
+        matches!(&batch.events[..],[Event::Closed{id:closed,reason:CloseReason::Revoked}] if *closed==id)
+    );
+}
+
+#[test]
+fn existing_app_policy_remains_applied_but_only_verified_registry_is_listed_or_editable() {
+    let (_directory, paths) = fixture();
+    let mut settings = Settings::new(paths.settings.clone());
+    settings.set_value("Notifications/Applications/org.example.App/Name", "App");
+    settings.set_int("Notifications/Applications/org.example.App/Mode", 1);
+    settings.sync().unwrap();
+    let mut c = NotificationCoordinator::open(paths.clone()).unwrap();
+    assert!(c.set_session(SessionState::Unlocked).failure.is_none());
+    notify(&mut c, ":1.1", "Existing center policy", 0)
+        .0
+        .unwrap();
+    assert_eq!(c.state().history().len(), 1);
+    let (apps, _) = request(&mut c, |reply| Command::Applications { reply }, 1);
+    assert!(apps.unwrap().is_empty());
+    let batch = c.set_verified_installed_keys(["org.example.App".to_owned()].into_iter().collect());
+    assert!(matches!(
+        &batch.settings_signals[..],
+        [SettingsSignal::Applications]
+    ));
+    let (apps, _) = request(&mut c, |reply| Command::Applications { reply }, 2);
+    let apps = apps.unwrap();
+    assert_eq!((apps.len(), apps[0].mode), (1, 1));
+    let (bad, batch) = request(
+        &mut c,
+        |reply| Command::SetApplicationMode {
+            key: "org.example.App".into(),
+            mode: 99,
+            reply,
+        },
+        3,
+    );
+    assert!(bad.is_err());
+    assert!(batch.settings_signals.is_empty());
+    let (ok, batch) = request(
+        &mut c,
+        |reply| Command::SetApplicationMode {
+            key: "org.example.App".into(),
+            mode: 2,
+            reply,
+        },
+        4,
+    );
+    ok.unwrap();
+    assert!(matches!(
+        &batch.settings_signals[..],
+        [SettingsSignal::Applications]
+    ));
+    assert_eq!(
+        Storage::open(paths)
+            .unwrap()
+            .0
+            .settings()
+            .application_mode("org.example.App"),
+        ApplicationMode::Off
+    );
+}
+
+#[test]
+fn lock_drains_banners_to_history_once_and_stale_ui_is_inert() {
+    let (_directory, paths) = fixture();
+    let mut c = NotificationCoordinator::open(paths.clone()).unwrap();
+    assert!(c.set_session(SessionState::Unlocked).failure.is_none());
+    let id = notify(&mut c, ":1.1", "Live", 0).0.unwrap();
+    let token = c.state().banner_generation(id).unwrap();
+    let batch = c.set_session(SessionState::Locked);
+    assert!(batch.events.contains(&Event::Closed {
+        id,
+        reason: CloseReason::Expired
+    }));
+    assert!(batch.events.contains(&Event::HistoryChanged));
+    assert!(batch.failure.is_none());
+    assert_eq!(c.state().history().len(), 1);
+    assert!(c.dismiss_banner(id, token).events.is_empty());
+    assert!(c.set_session(SessionState::Unknown).events.is_empty());
+    assert!(c.set_session(SessionState::Unlocked).events.is_empty());
+    assert_eq!(c.state().banners().count(), 0);
+    let (_saved, rows) = Storage::open(paths).unwrap();
+    assert_eq!(rows[0].summary, "Live");
+    assert_eq!(rows[0].id, 0);
+}
+
+#[test]
+fn persistence_failure_is_truthful_terminal_no_future_mutation_or_replay() {
+    let (directory, paths) = fixture();
+    let mut c = NotificationCoordinator::open(paths.clone()).unwrap();
+    let external = directory.path().join("external");
+    fs::write(&external, b"[]").unwrap();
+    symlink(&external, &paths.history).unwrap();
+    let (reply, batch) = notify(&mut c, ":1.1", "Fails to persist", 0);
+    assert!(matches!(reply, Err(Error::Failed(_))));
+    assert!(batch.failure.is_some());
+    assert!(batch.events.is_empty());
+    assert!(batch.settings_signals.is_empty());
+    assert!(c.is_faulted());
+    assert!(!c.can_present());
+    // Model has already changed; no rollback claim, no acknowledgement and
+    // no automatic second write or later dispatch of a retained batch.
+    assert_eq!(c.state().history().len(), 1);
+    assert_eq!(fs::read(&external).unwrap(), b"[]");
+    fs::remove_file(&paths.history).unwrap();
+    let (reply, next) = notify(&mut c, ":1.1", "Do not mutate", 1);
+    assert!(reply.is_err());
+    assert!(next.events.is_empty());
+    assert!(next.failure.is_none());
+    assert_eq!(c.state().history().len(), 1);
+    assert!(!paths.history.exists());
+    assert!(c.tick(90000).events.is_empty());
+    assert!(c.set_session(SessionState::Unlocked).events.is_empty());
+    assert!(!c.can_present());
+}
+
+#[test]
+fn settings_save_failure_does_not_report_success_or_signal() {
+    let (directory, paths) = fixture();
+    let mut c = NotificationCoordinator::open(paths.clone()).unwrap();
+    let external = directory.path().join("external.conf");
+    fs::write(&external, b"[]").unwrap();
+    symlink(&external, &paths.settings).unwrap();
+    let (reply, batch) = request(
+        &mut c,
+        |reply| Command::SetDoNotDisturb {
+            enabled: true,
+            reply,
+        },
+        0,
+    );
+    assert!(reply.is_err());
+    assert!(batch.failure.is_some());
+    assert!(batch.events.is_empty());
+    assert!(batch.settings_signals.is_empty());
+    assert!(c.is_faulted());
+    assert!(batch.settings_signals.is_empty());
+    assert!(!c.settings().do_not_disturb);
+    assert_eq!(fs::read(&external).unwrap(), b"[]");
+}
+
+#[test]
+fn canceled_reply_is_not_applied() {
+    let (_directory, paths) = fixture();
+    let mut c = NotificationCoordinator::open(paths.clone()).unwrap();
+    let (reply, rx) = async_channel::bounded(1);
+    drop(rx);
+    let batch = c.dispatch(
+        Command::SetDoNotDisturb {
+            enabled: true,
+            reply,
+        },
+        0,
+        0,
+    );
+    assert!(batch.settings_signals.is_empty());
+    assert!(!c.settings().do_not_disturb);
+    assert!(!paths.settings.exists());
+}
+
+#[test]
+fn banner_action_and_expiry_use_current_generation_and_write_history_once() {
+    let (_directory, paths) = fixture();
+    let mut c = NotificationCoordinator::open(paths.clone()).unwrap();
+    assert!(c.set_session(SessionState::Unlocked).failure.is_none());
+    let (id, batch) = request(
+        &mut c,
+        |reply| Command::Notify {
+            notification: Box::new(Notification {
+                service: ":1.1".into(),
+                summary: "Action".into(),
+                actions: vec!["open".into(), "Open".into()],
+                ..Notification::default()
+            }),
+            replaces_id: 0,
+            reply,
+        },
+        0,
+    );
+    let id = id.unwrap();
+    assert!(batch.failure.is_none());
+    let token = c.state().banner_generation(id).unwrap();
+    assert!(c.invoke_banner_action(id, token, "Open").events.is_empty());
+    let batch = c.invoke_banner_action(id, token, "open");
+    assert_eq!(
+        batch.events,
+        [
+            Event::ActionInvoked {
+                id,
+                key: "open".into()
+            },
+            Event::Closed {
+                id,
+                reason: CloseReason::DismissedByUser
+            }
+        ]
+    );
+    assert!(!paths.history.exists());
+    let id = notify(&mut c, ":1.1", "Later", 1).0.unwrap();
+    let token = c.state().banner_generation(id).unwrap();
+    c.set_banner_visible(id, token, true, 2);
+    assert!(c.tick(7001).events.is_empty());
+    let batch = c.tick(7002);
+    assert!(batch.events.contains(&Event::HistoryChanged));
+    assert!(batch.events.contains(&Event::Closed {
+        id,
+        reason: CloseReason::Expired
+    }));
+    assert!(batch.failure.is_none());
+    let bytes = fs::read(&paths.history).unwrap();
+    assert!(c.tick(9000).events.is_empty());
+    assert_eq!(fs::read(paths.history).unwrap(), bytes);
+}
+
+#[test]
+fn center_open_suppression_is_independent_and_never_reopens_after_lock() {
+    let (_directory, paths) = fixture();
+    let mut c = NotificationCoordinator::open(paths).unwrap();
+    assert!(c.set_center_open(true).events.is_empty());
+    assert!(!c.center_open());
+    assert!(c.set_session(SessionState::Unlocked).failure.is_none());
+    let id = notify(&mut c, ":1.1", "Live", 0).0.unwrap();
+    let batch = c.set_center_open(true);
+    assert!(c.center_open());
+    assert!(c.can_present());
+    assert!(c.state().banners_suppressed());
+    assert!(batch.events.contains(&Event::Closed {
+        id,
+        reason: CloseReason::Expired
+    }));
+    notify(&mut c, ":1.1", "While center open", 1).0.unwrap();
+    assert!(c.state().banners().next().is_none());
+    assert!(c.set_session(SessionState::Unlocked).events.is_empty());
+    assert!(c.center_open());
+    assert!(c.set_session(SessionState::Locked).events.is_empty());
+    assert!(!c.center_open());
+    assert!(c.set_center_open(true).events.is_empty());
+    assert!(c.set_session(SessionState::Unlocked).events.is_empty());
+    assert!(!c.center_open());
+    assert!(!c.state().banners_suppressed());
+    notify(&mut c, ":1.1", "New banner", 2).0.unwrap();
+    assert_eq!(c.state().banners().count(), 1);
+}
