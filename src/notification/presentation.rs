@@ -84,6 +84,82 @@ pub fn layout(
     })
 }
 
+#[cfg(feature = "gui")]
+pub mod native {
+    use gpui::{
+        Bounds, DisplayId, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
+        layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions},
+        point, px, size,
+    };
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum SurfaceKind {
+        Banners,
+        Centre,
+    }
+    pub fn options(kind: SurfaceKind, display: DisplayId, w: u32, h: u32) -> Option<WindowOptions> {
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let centre = kind == SurfaceKind::Centre;
+        Some(WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin: point(px(0.), px(0.)),
+                size: size(px(w as f32), px(h as f32)),
+            })),
+            titlebar: None,
+            focus: false,
+            show: true,
+            kind: WindowKind::LayerShell(LayerShellOptions {
+                namespace: if centre {
+                    "lawn-shell-notification-centre"
+                } else {
+                    "lawn-shell-notification-banners"
+                }
+                .to_owned(),
+                layer: Layer::Top,
+                anchor: Anchor::TOP | Anchor::RIGHT,
+                exclusive_zone: Some(px(0.)),
+                exclusive_edge: None,
+                margin: Some((px(8.), px(8.), px(8.), px(8.))),
+                keyboard_interactivity: if centre {
+                    KeyboardInteractivity::OnDemand
+                } else {
+                    KeyboardInteractivity::None
+                },
+            }),
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: false,
+            display_id: Some(display),
+            window_background: WindowBackgroundAppearance::Transparent,
+            app_id: Some("lawn-shell".into()),
+            ..Default::default()
+        })
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn true_layer_shell_non_reserving_role() {
+            for (kind, keyboard) in [
+                (SurfaceKind::Banners, KeyboardInteractivity::None),
+                (SurfaceKind::Centre, KeyboardInteractivity::OnDemand),
+            ] {
+                let options = options(kind, DisplayId::new(42), 360, 240).unwrap();
+                assert_eq!(options.display_id, Some(DisplayId::new(42)));
+                assert!(!options.focus);
+                assert!(options.titlebar.is_none());
+                let WindowKind::LayerShell(layer) = options.kind else {
+                    panic!("ordinary toplevel forbidden")
+                };
+                assert_eq!(layer.anchor, Anchor::TOP | Anchor::RIGHT);
+                assert_eq!(layer.exclusive_zone, Some(px(0.)));
+                assert_eq!(layer.keyboard_interactivity, keyboard);
+            }
+            assert!(options(SurfaceKind::Banners, DisplayId::new(42), 0, 240).is_none());
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
