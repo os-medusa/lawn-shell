@@ -17,3 +17,6 @@ pub mod installed_apps;
 pub mod coordinator;
 
 pub mod storage_lease;
+
+#[cfg(feature = "dbus")]
+pub mod service;

@@ -356,9 +356,34 @@ impl Inbox {
         self.ready.store(true, Ordering::Release);
     }
     fn deactivate(&self) {
-        self.ready.store(false, Ordering::Release);
-        self.receiver.close();
-        while self.receiver.try_recv().is_ok() {}
+        stop_admission(&self.receiver, &self.ready);
+    }
+}
+fn stop_admission(receiver: &Receiver<Command>, ready: &AtomicBool) {
+    ready.store(false, Ordering::Release);
+    receiver.close();
+    while receiver.try_recv().is_ok() {}
+}
+
+/// The serial runner transfers the live bus into the storage job. On
+/// cancellation this guard stops admission immediately without dropping the
+/// worker's connection before its storage work finishes. Daemon-side name
+/// loss is independent; the service also retains a storage lease.
+pub(super) struct AdmissionGuard {
+    receiver: Receiver<Command>,
+    ready: Arc<AtomicBool>,
+    armed: bool,
+}
+impl AdmissionGuard {
+    pub(super) fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+impl Drop for AdmissionGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            stop_admission(&self.receiver, &self.ready);
+        }
     }
 }
 impl Drop for Inbox {
@@ -426,6 +451,44 @@ impl NotificationBus {
         }
         self.inbox.activate();
         Ok(())
+    }
+    pub(super) fn admission_guard(&self) -> AdmissionGuard {
+        AdmissionGuard {
+            receiver: self.inbox.receiver.clone(),
+            ready: self.inbox.ready.clone(),
+            armed: true,
+        }
+    }
+    #[cfg(all(test, feature = "dbus-tests"))]
+    pub(super) async fn test_fixture(
+        capabilities: Capabilities,
+    ) -> (Self, Connection, Receiver<Command>) {
+        use zbus::{Guid, connection::socket::Channel};
+        let (wire, inbox) = bridge(capabilities);
+        let probe = inbox.receiver.clone();
+        let (a, b) = Channel::pair();
+        let guid = Guid::generate();
+        let connection = Builder::authenticated_socket(a, guid.clone())
+            .unwrap()
+            .p2p()
+            .unique_name(":1.60")
+            .unwrap()
+            .serve_at(PATH, wire.clone())
+            .unwrap()
+            .serve_at(SETTINGS_PATH, WireSettings(wire))
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let peer = Builder::authenticated_socket(b, guid)
+            .unwrap()
+            .p2p()
+            .unique_name(":1.61")
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        (Self { connection, inbox }, peer, probe)
     }
     pub fn is_connected(&self) -> bool {
         !self.connection.is_closed() && !self.inbox.receiver.is_closed()
