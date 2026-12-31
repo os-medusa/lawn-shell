@@ -28,7 +28,7 @@ use crate::application_icons::{self, DisplayIcons};
 use gpui::{
     App, AppContext, Bounds, Context, Div, Entity, FocusHandle, Focusable, InteractiveElement,
     IntoElement, MouseButton, ParentElement, Pixels, Point, Render, StatefulInteractiveElement,
-    Styled, Subscription, Task, Window, div, px,
+    Styled, Subscription, Task, Window, div, prelude::FluentBuilder, px,
 };
 use lawn_toolkit::ui::{
     controls,
@@ -1889,10 +1889,31 @@ impl LauncherView {
         let title = s
             .folder_projection()
             .map(|(_, row)| folder_geometry(m, row.children.len(), w, cx).title);
+        // The stock control's fractional width hint can round below the
+        // actual label's elision boundary. Reserve two logical pixels for
+        // rounding only here; retain the original constrained layout when
+        // the available window cannot contain both action buttons.
+        let measured = |text| {
+            lawn_toolkit::ui::button::size_for_label(Label::new(text).size_hint(w, cx), theme)
+                .width
+                .ceil() as f32
+                + 2.
+        };
+        let cancel_width = measured("Cancel");
+        let apply_width = measured("Apply");
+        let required = 12.
+            + cancel_width
+            + if draft.is_some() {
+                4. + apply_width
+            } else {
+                0.
+            };
         let width = title
             .map_or(320, |r| r.w.round() as i32)
             .max(160)
+            .max(required.ceil() as i32)
             .min(m.width.saturating_sub(12).max(1));
+        let fit_actions = width as f32 >= required;
         let height = 84.min(m.height.max(1));
         let x = ((m.width - width) / 2).max(0);
         let y = title
@@ -1930,6 +1951,7 @@ impl LauncherView {
             actions = actions.child(
                 div()
                     .debug_selector(|| "launcher-rename-apply".into())
+                    .when(fit_actions, |d| d.flex_none())
                     .child(
                         controls::button_with_state(
                             "launcher-rename-apply",
@@ -1938,6 +1960,7 @@ impl LauncherView {
                             w,
                             cx,
                         )
+                        .when(fit_actions, |b| b.w(px(apply_width)))
                         .on_click(cx.listener(move |view, _, w, cx| {
                             let Some(draft) = view.rename_field.as_ref() else {
                                 return;
@@ -1983,6 +2006,7 @@ impl LauncherView {
         actions = actions.child(
             div()
                 .debug_selector(|| "launcher-rename-cancel".into())
+                .when(fit_actions, |d| d.flex_none())
                 .child(
                     controls::button_with_state(
                         "launcher-rename-cancel",
@@ -1991,6 +2015,7 @@ impl LauncherView {
                         w,
                         cx,
                     )
+                    .when(fit_actions, |b| b.w(px(cancel_width)))
                     .on_click(cx.listener(move |view, _, _, cx| {
                         if view.snapshot.pin != pin
                             || view
@@ -3745,6 +3770,23 @@ mod tests {
         visual.update(|w, cx| host.update(cx, |v, cx| v.replace_snapshot(snapshot, w, cx)));
         visual.update(|w, cx| w.draw(cx).clear(cx));
         assert!(visual.debug_bounds("launcher-rename-apply").is_some());
+        // Actual painted stock button width must accommodate measured text
+        // and two logical pixels of layout/rounding reserve.
+        let cancel = visual.debug_bounds("launcher-rename-cancel").unwrap();
+        let need = visual.update(|w, cx| {
+            lawn_toolkit::ui::button::size_for_label(
+                Label::new("Cancel").size_hint(w, cx),
+                Theme::current(cx),
+            )
+            .width
+            .ceil() as f32
+                + 2.
+        });
+        assert!(
+            f32::from(cancel.size.width) >= need,
+            "Cancel actual width {:?}, measured content target {need}",
+            cancel.size.width
+        );
         let old_input =
             visual.update(|_, cx| host.read(cx).rename_field.as_ref().unwrap().input.clone());
         visual.simulate_resize(gpui::size(px(500.), px(400.)));
