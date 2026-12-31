@@ -398,6 +398,7 @@ struct Gesture {
     anchor: Point,
     original: Option<Rect>,
     handle: Handle,
+    partial: Option<PartialDrag>,
     draft: Option<Rect>,
 }
 #[derive(Default)]
@@ -564,6 +565,11 @@ pub fn selection_preview(
                 anchor: p,
                 original,
                 handle,
+                partial: if context.style == Style::Partial {
+                    PartialDrag::new(output, p)
+                } else {
+                    None
+                },
                 draft: original,
             });
             drop(s);
@@ -574,7 +580,7 @@ pub fn selection_preview(
                 return;
             }
             let mut s = moved.borrow_mut();
-            let Some(g) = s.gesture.filter(|g| g.ctx == context) else {
+            let Some(mut g) = s.gesture.filter(|g| g.ctx == context) else {
                 return;
             };
             let Some(p) = s
@@ -584,11 +590,14 @@ pub fn selection_preview(
                 return;
             };
             let draft = if context.style == Style::Partial {
-                partial_drag_rect(output, g.anchor, p, event.modifiers.alt)
+                g.partial
+                    .as_mut()
+                    .and_then(|draft| draft.update(p, event.modifiers.alt, event.modifiers.shift))
             } else {
                 drag_rect(output, g.original, g.handle, g.anchor, p)
             };
             if let Some(current) = s.gesture.as_mut() {
+                current.partial = g.partial;
                 current.draft = draft;
             }
             drop(s);

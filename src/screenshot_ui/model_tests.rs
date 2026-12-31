@@ -157,6 +157,75 @@ fn partial_alt_draft_is_centered_reversible_and_clamped() {
 }
 
 #[test]
+fn partial_shift_locks_previous_extent_and_switches_axis_until_released() {
+    let bounds = rect(0, 0, 1000, 800);
+    let mut drag = PartialDrag::new(bounds, Point { x: 400, y: 300 }).unwrap();
+    assert_eq!(
+        drag.update(Point { x: 500, y: 350 }, false, false),
+        Some(rect(400, 300, 100, 50))
+    );
+    // The first Shift sample locks the *previous* draft; equal delta is
+    // horizontal, and subsequent samples compare against this first sample.
+    assert_eq!(
+        drag.update(Point { x: 520, y: 360 }, false, true),
+        Some(rect(400, 300, 120, 50))
+    );
+    assert_eq!(
+        drag.update(Point { x: 560, y: 370 }, false, true),
+        Some(rect(400, 300, 160, 50))
+    );
+    assert_eq!(
+        drag.update(Point { x: 530, y: 440 }, false, true),
+        Some(rect(400, 300, 100, 140))
+    );
+    assert_eq!(
+        drag.update(Point { x: 540, y: 380 }, false, false),
+        Some(rect(400, 300, 140, 80))
+    );
+    // A fresh Shift press uses the last unmodified draft. Alt computes the
+    // centred rectangle first, then Shift overrides one perpendicular extent.
+    assert_eq!(
+        drag.update(Point { x: 560, y: 390 }, true, true),
+        Some(rect(240, 300, 320, 80))
+    );
+    assert_eq!(
+        drag.update(Point { x: 565, y: 460 }, true, true),
+        Some(rect(400, 140, 140, 320))
+    );
+}
+
+#[test]
+fn partial_shift_preserves_degenerate_and_clamped_previous_drafts() {
+    let bounds = rect(-1000, -800, 1000, 800);
+    let mut drag = PartialDrag::new(bounds, Point { x: -990, y: -10 }).unwrap();
+    // No previous movement: the zero extent must not become a valid draft
+    // merely by pressing Shift or switching the dominant axis.
+    assert_eq!(drag.update(Point { x: -950, y: -50 }, false, true), None);
+    assert_eq!(drag.update(Point { x: -940, y: -200 }, false, true), None);
+    assert_eq!(
+        drag.update(Point { x: -900, y: -100 }, true, false),
+        Some(rect(-1000, -100, 100, 100))
+    );
+    // Previous draft is already clamped at the left and bottom edges.
+    // Lock that exact perpendicular extent, even for extreme input.
+    assert_eq!(
+        drag.update(Point { x: -800, y: -200 }, true, true),
+        Some(rect(-1000, -100, 200, 100))
+    );
+    assert_eq!(
+        drag.update(
+            Point {
+                x: -800,
+                y: i32::MIN,
+            },
+            true,
+            true
+        ),
+        Some(rect(-1000, -800, 100, 800))
+    );
+}
+
+#[test]
 fn partial_region_auto_confirms_and_center_clips_to_exact_output() {
     let mut ui = CaptureUi::default();
     assert!(ui.observe_host(host(1, [true; 6])));

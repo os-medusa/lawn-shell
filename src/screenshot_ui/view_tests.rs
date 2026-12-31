@@ -315,6 +315,86 @@ fn actual_toolbar_alt_drag_still_uses_ordinary_geometry(cx: &mut TestAppContext)
     assert_eq!(actions[0].op, UiOp::FinishRegion(expected));
 }
 
+#[gpui::test]
+fn actual_partial_shift_drag_locks_previous_axis_and_resets_on_release(cx: &mut TestAppContext) {
+    cx.update(lawn_toolkit::ui::init);
+    let emitted = Rc::new(RefCell::new(Vec::new()));
+    let capture = emitted.clone();
+    let mut ui = CaptureUi::default();
+    assert!(ui.observe_host(synthetic_host([false, false, true, false, false, false])));
+    assert!(ui.start_partial(false));
+    let (host, visual) = cx.add_window_view(move |_, _| fixture(ui, capture, true));
+    visual.update(|w, cx| w.draw(cx).clear(cx));
+    let preview = visual.debug_bounds("capture-selection-preview").unwrap();
+    let position = |x: f32, y: f32| {
+        point(
+            preview.left() + preview.size.width * (x / 1000.),
+            preview.top() + preview.size.height * (y / 800.),
+        )
+    };
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::default()
+    };
+    let alt_shift = Modifiers {
+        alt: true,
+        shift: true,
+        ..Modifiers::default()
+    };
+    visual.simulate_mouse_down(
+        position(400., 300.),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    let samples = [
+        (500., 350., Modifiers::default(), (400, 300, 100, 50)),
+        (520., 360., shift, (400, 300, 120, 50)),
+        (560., 370., shift, (400, 300, 160, 50)),
+        (530., 440., shift, (400, 300, 100, 140)),
+        (540., 380., Modifiers::default(), (400, 300, 140, 80)),
+        (560., 390., alt_shift, (240, 300, 320, 80)),
+        (565., 460., alt_shift, (400, 140, 140, 320)),
+    ];
+    for (x, y, modifiers, (left, top, width, height)) in samples {
+        visual.simulate_mouse_move(position(x, y), Some(MouseButton::Left), modifiers);
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        host.update(visual, |h, _| {
+            assert_eq!(
+                h.preview.borrow().gesture.unwrap().draft,
+                Some(Rect {
+                    x: left,
+                    y: top,
+                    width,
+                    height,
+                })
+            );
+        });
+        assert!(emitted.borrow().is_empty());
+    }
+    visual.simulate_mouse_up(
+        position(565., 460.),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    let actions = emitted.borrow();
+    assert_eq!(actions.len(), 1);
+    let action = actions[0].clone();
+    drop(actions);
+    assert_eq!(
+        action.op,
+        UiOp::FinishRegion(Rect {
+            x: 400,
+            y: 140,
+            width: 140,
+            height: 320,
+        })
+    );
+    host.update(visual, |h, _| {
+        assert!(action.matches(&h.ui));
+        assert!(h.preview.borrow().gesture.is_none());
+    });
+}
+
 #[test]
 fn source_safe_result_status_never_displays_saved_locator_or_name() {
     let mut saved = CaptureUi::default();
