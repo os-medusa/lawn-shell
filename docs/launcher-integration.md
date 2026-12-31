@@ -18,8 +18,30 @@ is not an integration solution; a native shell surface must not appear as an
 ordinary active application. Actual focus, input, configure and frame receipts
 remain required before launch actions or drag targets become authoritative.
 Use the actual current render snapshot and StableSelection identity, not a
-stale positional index. Keep the source global search and locale comparator
-hook; Unicode fallback is not a claim of exact ICU search.
+stale positional index. The local model now shares the source ASCII whitespace
+normalization and ICU simple-scalar folding for global search; explicit
+Toolkit locale collation remains available for registry and visible category
+ordering. This does not establish the real session's locale or catalog.
+
+The local SearchSession owns one exact pending committed query ticket and the
+source 150 ms debounce. The same route's drag phase preserves that committed
+draft; an observed replacement route, catalog or covering view retires it.
+Explicit category selection supersedes pending text. Clearing search restores
+a selected row only by exact prior identity in the same catalog/route and
+visible page, never by old positional index. The optional stock Toolkit
+SearchBridge uses that owner, one cancellable timer and the current editor;
+IME and pending drafts are not overwritten by old model projections. A query
+flush never chains into activation; explicit later input requires a fresh
+current result frame. Old local view release is exact-frame scoped.
+
+Evidence: detached model/clock and local synthetic Toolkit fixtures only.
+The native host must still supply authenticated session/output/frame/input
+facts, a single model owner, exact current projection and revocation on
+surface/seat/lifecycle loss. One SearchBridge retains one SearchSession owner
+incarnation for its view lifetime; replacement requires a fresh actual context
+and frame (and a new bridge owner), not reuse of an old view's identity. No
+real desktop launch, native focus authority
+or persistent search mutation is established by these fixtures.
 
 ## Missing integration facts
 
