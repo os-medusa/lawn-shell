@@ -687,3 +687,187 @@ fn isolated_channel_numeric_hints_preserve_wire_types_and_fallbacks() {
         }
     });
 }
+
+fn theme_icon_hint_cases() -> Vec<(&'static str, Hints, &'static str)> {
+    let hints = |official: &str, legacy: &str| {
+        Hints::from([
+            ("image-path".into(), OwnedValue::from(Str::from(official))),
+            ("image_path".into(), OwnedValue::from(Str::from(legacy))),
+        ])
+    };
+    vec![
+        (
+            "",
+            hints("dialog-information", "dialog-warning"),
+            "dialog-information",
+        ),
+        ("", hints("", "dialog-warning"), "dialog-warning"),
+        (
+            "",
+            Hints::from([(
+                "image_path".into(),
+                OwnedValue::from(Str::from("dialog-warning")),
+            )]),
+            "dialog-warning",
+        ),
+        (
+            "dialog-error",
+            hints("dialog-information", ""),
+            "dialog-error",
+        ),
+        ("file:///private/icon", hints("dialog-information", ""), ""),
+        ("", hints("/private/icon", "dialog-warning"), ""),
+        ("", hints("../private-icon", "dialog-warning"), ""),
+        ("", hints("file:///private/icon", "dialog-warning"), ""),
+        (
+            "",
+            hints("https://example.invalid/icon", "dialog-warning"),
+            "",
+        ),
+        ("", hints("private.svg", "dialog-warning"), ""),
+        ("", hints("..", "dialog-warning"), ""),
+        (
+            "",
+            Hints::from([
+                ("image-path".into(), OwnedValue::from(false)),
+                (
+                    "image_path".into(),
+                    OwnedValue::from(Str::from("dialog-warning")),
+                ),
+            ]),
+            "",
+        ),
+    ]
+}
+
+#[test]
+fn plain_theme_icon_hint_is_source_compatible_without_path_authority() {
+    for (explicit, hints, expected) in theme_icon_hint_cases() {
+        let mut r = request("summary");
+        r.app_icon = explicit.into();
+        r.hints = hints;
+        let (n, _, inline) = r.parse(":1.4".into()).unwrap();
+        assert_eq!(n.app_icon, expected);
+        assert!(n.image.is_empty());
+        assert!(inline.is_none());
+    }
+
+    // The shared validator rejects overlong names before copying them.
+    let mut r = request("summary");
+    r.hints.insert(
+        "image-path".into(),
+        OwnedValue::from(Str::from(
+            "a".repeat(super::super::model::MAX_ICON_NAME_BYTES + 1),
+        )),
+    );
+    r.hints.insert(
+        "image_path".into(),
+        OwnedValue::from(Str::from("dialog-warning")),
+    );
+    let (n, _, _) = r.parse(":1.4".into()).unwrap();
+    assert!(n.app_icon.is_empty());
+
+    // Any inline alias present (including malformed or oversized) takes
+    // precedence. A malformed first alias also cannot select a later tuple.
+    let oversized = OwnedValue::try_from(zbus::zvariant::Value::from((
+        1i32,
+        1i32,
+        3i32,
+        false,
+        8i32,
+        3i32,
+        vec![0u8; super::super::image_wire::MAX_INLINE_IMAGE_BYTES + 1],
+    )))
+    .unwrap();
+    for (key, value, expect_image) in [
+        ("image-data", owned_inline_rgb(), true),
+        ("image_data", owned_inline_rgb(), true),
+        ("icon_data", owned_inline_rgb(), true),
+        ("image-data", OwnedValue::from(false), false),
+        ("image-data", oversized, false),
+    ] {
+        let mut r = request("summary");
+        r.hints.insert(key.into(), value);
+        r.hints.insert(
+            "image-path".into(),
+            OwnedValue::from(Str::from("dialog-information")),
+        );
+        if key == "image-data" {
+            r.hints.insert("icon_data".into(), owned_inline_rgb());
+        }
+        let (n, _, inline) = r.parse(":1.4".into()).unwrap();
+        assert!(n.app_icon.is_empty());
+        assert!(n.image.is_empty());
+        assert_eq!(inline.is_some(), expect_image);
+    }
+}
+
+#[test]
+fn fallback_theme_name_counts_toward_original_text_budget() {
+    let name = "dialog-information";
+    let mut r = request("");
+    let remaining = MAX_TEXT_BYTES
+        - r.app_name.len()
+        - r.body.len()
+        - r.actions.iter().map(String::len).sum::<usize>();
+    r.hints
+        .insert("image-path".into(), OwnedValue::from(Str::from(name)));
+    r.summary = "x".repeat(remaining - name.len());
+    let (n, _, _) = r.parse(":1.4".into()).unwrap();
+    assert_eq!(n.app_icon, name);
+
+    let mut r = request(&"x".repeat(remaining - name.len() + 1));
+    r.hints
+        .insert("image-path".into(), OwnedValue::from(Str::from(name)));
+    assert!(matches!(
+        r.parse(":1.4".into()),
+        Err(Error::LimitsExceeded(_))
+    ));
+}
+
+#[cfg(feature = "dbus-tests")]
+#[test]
+fn isolated_channel_notify_retains_only_plain_theme_icon_hint() {
+    block_on(async {
+        let (bus, _wire, client) = isolated_bridge().await;
+        bus.activate().unwrap();
+        let proxy = zbus::Proxy::new(&client, ":1.60", PATH, SERVICE)
+            .await
+            .unwrap();
+        for (index, (explicit, hints, expected)) in theme_icon_hint_cases().into_iter().enumerate()
+        {
+            let id = u32::try_from(index + 1).unwrap();
+            let body = (
+                "fixture",
+                0u32,
+                explicit,
+                "icon hint",
+                "",
+                Vec::<String>::new(),
+                hints,
+                -1i32,
+            );
+            let call = proxy.call::<_, _, u32>("Notify", &body);
+            let consume = async {
+                let Some(Command::Notify {
+                    notification,
+                    inline_image,
+                    replaces_id,
+                    reply,
+                }) = bus.recv_command().await
+                else {
+                    panic!("expected Notify")
+                };
+                assert_eq!(notification.service, ":1.61");
+                assert_eq!(notification.app_icon, expected);
+                assert!(notification.image.is_empty());
+                assert!(inline_image.is_none());
+                assert_eq!(replaces_id, 0);
+                reply.try_send(Ok(id)).unwrap();
+            };
+            let (result, _) = futures_lite::future::zip(call, consume).await;
+            assert_eq!(result.unwrap(), id);
+        }
+        assert!(bus.try_command().is_none());
+    });
+}

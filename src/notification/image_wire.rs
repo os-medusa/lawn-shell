@@ -18,6 +18,10 @@ use zbus::zvariant::{OwnedValue, Signature, Type, Value};
 pub const MAX_INLINE_IMAGE_BYTES: usize = 1024 * 1024;
 const INLINE_KEYS: [&str; 3] = ["image-data", "image_data", "icon_data"];
 
+pub(super) fn has_inline_image_hint(hints: &Hints) -> bool {
+    INLINE_KEYS.iter().any(|key| hints.contains_key(*key))
+}
+
 /// Consume all inline-image aliases, returning only the first present key in
 /// source priority order if it is valid. Invalid, malformed and oversized
 /// data are consistently ignored; a malformed higher-priority hint never

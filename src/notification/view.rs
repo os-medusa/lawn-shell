@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Source-informed composition: lawn-compositor 3b2dad0c87e13a240acd3f4da1e8bd651538a321,
 //! src/shell/notification/{notification_card,centre_card_content,notification_centre}.rs.
+#[cfg(test)]
+use super::model::MAX_ICON_NAME_BYTES;
 use super::{
     admission::Controller,
     friendly_time::{Message, classify},
     markup::{ProjectionLimits, project_body},
-    model::Notification,
+    model::{Notification, simple_theme_name},
     presentation::{BannerKey, CARD_WIDTH, CentreEntry, FramePin, GAP, Stack, centre_entries},
     thumbnails::{RowImages, ThumbnailSnapshot},
 };
@@ -176,7 +178,6 @@ fn action_caption(label: &str) -> String {
 const ICON_SIZE: f64 = 38.;
 const ICON_GAP: f64 = 11.;
 const CARD_PAD_X: f64 = 14.;
-const MAX_ICON_NAME_BYTES: usize = 128;
 const MAX_ICON_LOOKUPS: usize = 256;
 const FALLBACK_ICON: &str = "preferences-desktop-notification";
 const MAX_VISIBLE_ACTIONS: usize = 3;
@@ -190,26 +191,6 @@ pub fn visible_actions(note: &Notification) -> Vec<super::model::Action> {
         .into_iter()
         .take(MAX_VISIBLE_ACTIONS)
         .collect()
-}
-fn simple_theme_name(name: &str) -> bool {
-    let b = name.as_bytes();
-    if b.is_empty()
-        || b.len() > MAX_ICON_NAME_BYTES
-        || !b[0].is_ascii_alphanumeric()
-        || !b
-            .iter()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(*c, b'.' | b'_' | b'-'))
-        || name.contains("..")
-        || name.ends_with('.')
-    {
-        return false;
-    }
-    let lower = name.to_ascii_lowercase();
-    ![
-        ".png", ".svg", ".svgz", ".jpeg", ".jpg", ".bmp", ".ico", ".icns", ".webp", ".gif",
-    ]
-    .iter()
-    .any(|ext| lower.ends_with(ext))
 }
 #[derive(Default)]
 struct IconNames(RefCell<BTreeSet<String>>);
