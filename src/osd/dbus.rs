@@ -161,6 +161,11 @@ impl OsdBus {
     pub fn deactivate(&self) {
         self.inbox.deactivate();
     }
+    pub(super) fn is_active(&self) -> bool {
+        !self.connection.is_closed()
+            && !self.inbox.receiver.is_closed()
+            && self.inbox.active.load(Ordering::Acquire)
+    }
     pub fn try_command(&self) -> Option<Command> {
         if self.connection.is_closed() || !self.inbox.active.load(Ordering::Acquire) {
             return None;
@@ -206,3 +211,46 @@ impl OsdBus {
 #[cfg(test)]
 #[path = "dbus_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+pub(super) mod test_bridge {
+    use super::*;
+    pub struct TestBridge {
+        wire: Wire,
+        inbox: Inbox,
+    }
+    pub fn new() -> TestBridge {
+        let (wire, inbox) = bridge();
+        TestBridge { wire, inbox }
+    }
+    impl TestBridge {
+        pub fn activate(&self) -> Result<(), Error> {
+            if self.inbox.receiver.is_closed() {
+                return Err(Error::Failed("OSD connection closed".into()));
+            }
+            self.inbox.activate();
+            Ok(())
+        }
+        pub fn deactivate(&self) {
+            self.inbox.deactivate();
+        }
+        pub fn live(&self) -> bool {
+            !self.inbox.receiver.is_closed() && self.inbox.active.load(Ordering::Acquire)
+        }
+        pub fn enqueue(
+            &self,
+            control: Control,
+        ) -> Result<async_channel::Receiver<Result<(), Error>>, Error> {
+            let (reply, receive) = async_channel::bounded(1);
+            self.wire.enqueue(Command { control, reply })?;
+            Ok(receive)
+        }
+        pub fn try_command(&self) -> Option<Command> {
+            if !self.live() {
+                return None;
+            }
+            let command = self.inbox.receiver.try_recv().ok()?;
+            self.live().then_some(command)
+        }
+    }
+}

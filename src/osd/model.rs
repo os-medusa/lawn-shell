@@ -340,6 +340,18 @@ impl OsdModel {
     pub fn confirmed_levels(&self) -> &Levels {
         &self.levels
     }
+    /// The exact accepted current owner observation, only while admitted.
+    /// A local stamp is not external authentication or native surface proof.
+    pub fn level_authority(&self) -> Option<(Admission, LevelStamp)> {
+        self.source_active.then_some(())?;
+        Some((
+            self.admission?,
+            LevelStamp {
+                epoch: self.highest_source_epoch,
+                revision: self.source_revision,
+            },
+        ))
+    }
 
     pub fn observe_levels(
         &mut self,

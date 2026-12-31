@@ -12,3 +12,6 @@ pub mod attached_input;
 pub mod attached_view;
 
 pub mod position;
+
+#[cfg(feature = "dbus")]
+pub mod controller;
