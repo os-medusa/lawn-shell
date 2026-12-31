@@ -66,13 +66,20 @@ fn valid_mime(t: &[u8]) -> bool {
     !t.is_empty() && t.len() <= MAX_MIME_BYTES && !t.iter().any(|b| b.is_ascii_control())
 }
 
-/// Exact source capture precedence. The monitor's own-history marker is
-/// conservatively excluded here too; only a future trusted selection contract
-/// may distinguish an authenticated self-selection/reorder notification.
+/// Exact source capture precedence, with a stricter ambiguity/privacy gate.
+/// The source monitor advertises both own markers together, but exclusion of
+/// either exact marker is intentional even if the other is absent. These
+/// strings never prove owner, identity or privilege. The trusted compositor
+/// selection/offer contract (#19) must authenticate the complete offered MIME
+/// list and actual owner before any body fetch or self-selection correlation.
 pub fn formats_to_keep(offered: &[Vec<u8>]) -> Vec<Vec<u8>> {
     let has = |s: &[u8]| offered.iter().any(|x| x == s);
     let mut formats = Vec::new();
-    if offered.len() > MAX_OFFERED_FORMATS || has(PASSWORD_HINT) || has(ENTRY_TYPE) {
+    if offered.len() > MAX_OFFERED_FORMATS
+        || has(PASSWORD_HINT)
+        || has(ENTRY_TYPE)
+        || has(SERVICES_TYPE)
+    {
         return formats;
     }
     if has(URI_LIST) {

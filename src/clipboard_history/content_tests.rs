@@ -145,3 +145,42 @@ fn bounds_fail_closed_before_hash_or_decode_large_payload() {
     assert!(decode_body(&oversize).is_err());
     assert!(encode_body(&payload(&[(b"text/plain\nmalicious", b"a")])).is_err());
 }
+
+#[test]
+fn ambiguous_services_only_offer_is_suppressed_before_selecting_ordinary_data() {
+    // The source advertises both own markers together. A services-only offer
+    // is ambiguous, not evidence of an authentic owner or permission.
+    assert!(formats_to_keep(&[SERVICES_TYPE.to_vec(), b"text/plain".to_vec()]).is_empty());
+    assert!(formats_to_keep(&[b"image/png".to_vec(), SERVICES_TYPE.to_vec()]).is_empty());
+    assert!(
+        formats_to_keep(&[
+            ENTRY_TYPE.to_vec(),
+            SERVICES_TYPE.to_vec(),
+            b"text/uri-list".to_vec()
+        ])
+        .is_empty()
+    );
+    assert!(formats_to_keep(&[PASSWORD_HINT.to_vec(), b"text/plain".to_vec()]).is_empty());
+    assert!(
+        validate_capture(&payload(&[
+            (b"text/plain", b"fixture"),
+            (SERVICES_TYPE, b"unverified")
+        ]))
+        .is_err()
+    );
+    // Only exact markers are refused. Ordinary selected MIME precedence
+    // stays unchanged; a lookalike is not accepted as identity either.
+    assert_eq!(
+        formats_to_keep(&formats(&[
+            "application/x-cutefish-clipboard-extra",
+            "text/plain",
+            "text/uri-list"
+        ])),
+        formats(&["text/uri-list", "text/plain"])
+    );
+    assert_eq!(
+        formats_to_keep(&formats(&["image/jpeg", "image/png"])),
+        formats(&["image/png"])
+    );
+    assert!(validate_capture(&payload(&[(b"text/plain", b"fixture")])).is_ok());
+}
