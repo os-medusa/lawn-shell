@@ -552,6 +552,75 @@ fn centre_close_row_button(
         )
     })
 }
+// Cutefish notification_centre_items.cpp:70–89,188–195.
+// Only these decorative overhangs are ported; no compositor glass material.
+const MAX_PEEK_CARDS: usize = 2;
+const PEEK_STEP: f32 = 8.;
+const PEEK_INSET: f32 = 10.;
+const PEEK_HEIGHT: f32 = 48.;
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PeekLayer {
+    level: usize,
+    inset: f32,
+    bottom: f32,
+}
+fn peek_layers(hidden: usize, expanded: bool) -> Vec<PeekLayer> {
+    let count = if expanded {
+        0
+    } else {
+        hidden.min(MAX_PEEK_CARDS)
+    };
+    (1..=count)
+        .rev()
+        .map(|level| PeekLayer {
+            level,
+            inset: level as f32 * PEEK_INSET,
+            bottom: (count - level) as f32 * PEEK_STEP,
+        })
+        .collect()
+}
+fn centre_peek(card: Div, index: usize, hidden: usize, expanded: bool, cx: &App) -> Div {
+    let theme = Theme::current(cx);
+    let layers = peek_layers(hidden, expanded);
+    let lead = card
+        .w_full()
+        .flex_none()
+        .debug_selector(move || format!("centre-lead-{index}"));
+    if layers.is_empty() {
+        return lead;
+    }
+    let mut row = div()
+        .relative()
+        .flex()
+        .flex_col()
+        .w_full()
+        .flex_none()
+        .pb(px(layers.len() as f32 * PEEK_STEP))
+        .debug_selector(move || format!("centre-stack-{index}"));
+    for layer in layers {
+        let level = layer.level;
+        // No IDs, hitboxes, actions or hidden note contents; the backing
+        // cards are painted before the lead using only stock theme colors.
+        row = row.child(
+            div()
+                .absolute()
+                .left(px(layer.inset))
+                .right(px(layer.inset))
+                .bottom(px(layer.bottom))
+                .h(px(PEEK_HEIGHT))
+                .rounded(px((theme.huge_radius as f32 - level as f32 * 2.).max(8.)))
+                .bg(rgba(theme.alternate_background))
+                .border_1()
+                .border_color(rgba(
+                    lawn_toolkit::ui::color_provider::ColorProvider::current(cx)
+                        .get(lawn_toolkit::ui::color_id::ColorId::Separator),
+                ))
+                .opacity(1. - level as f32 * 0.22)
+                .debug_selector(move || format!("centre-peek-{index}-{level}")),
+        );
+    }
+    row.child(lead)
+}
 pub fn centre_panel(
     snapshot: &CentreSnapshot<'_>,
     dispatch: Dispatch,
@@ -640,7 +709,10 @@ pub fn centre_panel(
                 );
             }
             CentreEntry::Row {
-                index, key, hidden, ..
+                index,
+                key,
+                hidden,
+                expanded,
             } => {
                 let note = &snapshot.history[index];
                 let detail = snapshot.detailed.contains(&index);
@@ -757,7 +829,7 @@ pub fn centre_panel(
                         .w_full(),
                     );
                 }
-                list = list.child(card);
+                list = list.child(centre_peek(card, index, hidden, expanded, cx));
             }
         }
     }
@@ -1310,5 +1382,131 @@ mod native_metadata_tests {
                 .values()
                 .any(|n| n["aria"]["role"] == "ProgressIndicator")
         );
+    }
+}
+
+#[cfg(test)]
+mod peek_tests {
+    use super::*;
+    #[test]
+    fn collapsed_cards_cap_and_back_to_front() {
+        assert!(peek_layers(0, false).is_empty());
+        assert!(peek_layers(3, true).is_empty());
+        assert_eq!(
+            peek_layers(1, false),
+            vec![PeekLayer {
+                level: 1,
+                inset: 10.,
+                bottom: 0.
+            }]
+        );
+        assert_eq!(
+            peek_layers(usize::MAX, false),
+            vec![
+                PeekLayer {
+                    level: 2,
+                    inset: 20.,
+                    bottom: 0.
+                },
+                PeekLayer {
+                    level: 1,
+                    inset: 10.,
+                    bottom: 8.
+                }
+            ]
+        );
+    }
+}
+#[cfg(all(test, feature = "ui-tests"))]
+mod native_peek_tests {
+    use super::super::presentation::Admission;
+    use super::*;
+    use gpui::{Context, Modifiers, Render, TestAppContext, point};
+    struct PeekFixture {
+        notes: Vec<Notification>,
+        expanded: BTreeSet<String>,
+        emitted: Rc<RefCell<Vec<Intent>>>,
+    }
+    impl Render for PeekFixture {
+        fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let frame = FramePin {
+                admission: Admission {
+                    session_epoch: 1,
+                    output_epoch: 2,
+                },
+                frame_epoch: 3,
+            };
+            let locale = Locale::new("C");
+            let times =
+                HistoryTimeLabels::project(&self.notes, 1, 1_760_000_000_000, &locale, |m| {
+                    m.neutral_pattern().to_owned()
+                })
+                .unwrap();
+            let detail = BTreeSet::new();
+            let emitted = self.emitted.clone();
+            centre_panel(
+                &CentreSnapshot {
+                    frame,
+                    generation: 1,
+                    dnd: false,
+                    history: &self.notes,
+                    expanded: &self.expanded,
+                    detailed: &detail,
+                    times: &times,
+                },
+                Rc::new(move |i, _| emitted.borrow_mut().push(i)),
+                w,
+                cx,
+            )
+        }
+    }
+    #[gpui::test]
+    fn collapsed_centre_peek_is_two_real_decorative_layers(cx: &mut TestAppContext) {
+        cx.update(lawn_toolkit::ui::init);
+        let emitted = Rc::new(RefCell::new(Vec::new()));
+        let capture = emitted.clone();
+        let (host, visual) = cx.add_window_view(move |_, _| PeekFixture {
+            notes: (0..4)
+                .map(|i| Notification {
+                    app_name: "Fixture mail".into(),
+                    summary: format!("Offline {i}"),
+                    body: "Synthetic content".into(),
+                    ..Default::default()
+                })
+                .collect(),
+            expanded: BTreeSet::new(),
+            emitted: capture,
+        });
+        visual.simulate_accessibility_activation();
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        let lead = visual.debug_bounds("centre-lead-0").unwrap();
+        let a = visual.debug_bounds("centre-peek-0-1").unwrap();
+        let b = visual.debug_bounds("centre-peek-0-2").unwrap();
+        let group = visual.debug_bounds("centre-stack-0").unwrap();
+        let near = |a: gpui::Pixels, b: gpui::Pixels| {
+            assert!(f32::from(a - b).abs() <= 1., "{a:?} != {b:?}")
+        };
+        near(a.left(), lead.left() + px(10.));
+        near(a.right(), lead.right() - px(10.));
+        near(a.bottom(), lead.bottom() + px(8.));
+        near(a.size.height, px(48.));
+        near(b.left(), lead.left() + px(20.));
+        near(b.right(), lead.right() - px(20.));
+        near(b.bottom(), lead.bottom() + px(16.));
+        near(b.size.height, px(48.));
+        near(group.bottom(), lead.bottom() + px(16.));
+        assert!(visual.debug_bounds("centre-peek-0-3").is_none());
+        visual.simulate_click(
+            point(b.left() + b.size.width / 2., b.bottom() - px(2.)),
+            Modifiers::default(),
+        );
+        assert!(emitted.borrow().is_empty());
+        host.update(visual, |h, cx| {
+            h.expanded.insert("fixture mail".into());
+            cx.notify();
+        });
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(visual.debug_bounds("centre-peek-0-1").is_none());
+        assert!(visual.debug_bounds("centre-peek-0-2").is_none());
     }
 }
