@@ -5,3 +5,6 @@
 pub mod content;
 pub mod picker;
 pub mod store;
+
+#[cfg(feature = "gui")]
+pub mod view;
