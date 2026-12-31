@@ -484,6 +484,12 @@ impl NotificationBus {
             armed: true,
         }
     }
+    /// Fixture-only connection clone to force the exact worker-owned peer to
+    /// disconnect after a job completes but before its foreground resume.
+    #[cfg(all(test, feature = "dbus-tests"))]
+    pub(super) fn test_connection(&self) -> Connection {
+        self.connection.clone()
+    }
     #[cfg(all(test, feature = "dbus-tests"))]
     pub(super) async fn test_fixture(
         capabilities: Capabilities,

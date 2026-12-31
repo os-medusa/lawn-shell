@@ -21,6 +21,9 @@ use std::{
     path::{Component, Path},
 };
 
+/// Exact model reference strings must fit this byte bound before a worker
+/// looks up or clones either of them. Never truncate a comparison reference.
+pub const MAX_IMAGE_REFERENCE_BYTES: usize = 4096;
 const MAX_SIDE: u32 = 132;
 const MAX_INPUT_BYTES: u64 = 512 * 1024;
 const MAX_DECODER_BYTES: usize = 2 * 1024 * 1024;

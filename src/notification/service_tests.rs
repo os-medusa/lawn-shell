@@ -950,3 +950,345 @@ fn channel_inline_notify_commits_verified_cache_and_history_before_reply() {
         service.shutdown().await.unwrap();
     });
 }
+
+async fn notify_inline_for_worker_read(
+    service: &mut NotificationService,
+    proxy: &Proxy<'_>,
+    title: &str,
+    ms: u64,
+) -> u32 {
+    use zbus::zvariant::{OwnedValue, Value};
+    let pixels = OwnedValue::try_from(Value::from((
+        1i32,
+        1i32,
+        3i32,
+        false,
+        8i32,
+        3i32,
+        vec![11u8, 22, 33],
+    )))
+    .unwrap();
+    let body = (
+        "Fixture",
+        0u32,
+        "",
+        title,
+        "body",
+        Vec::<String>::new(),
+        Hints::from([("image-data".into(), pixels)]),
+        -1i32,
+    );
+    let call = proxy.call::<_, _, u32>("Notify", &body);
+    let dispatch = async {
+        let command = service.recv_command().await.unwrap();
+        service
+            .dispatch(&Inline, command, ms as i64, ms)
+            .await
+            .unwrap()
+    };
+    let (id, batch) = zip(call, dispatch).await;
+    assert!(batch.failure.is_none());
+    id.unwrap()
+}
+
+#[test]
+fn channel_serial_image_read_checks_current_pin_and_center_session_without_writes_or_signals() {
+    block_on(async {
+        let (_directory, paths) = paths();
+        let (bus, client, queue) = NotificationBus::test_fixture(Capabilities::default()).await;
+        let proxy = wire_proxy(&client).await;
+        let p = paths.clone();
+        let mut service = NotificationService::open_reserved(&Inline, bus, move || p)
+            .await
+            .unwrap();
+        let history_id = notify_inline_for_worker_read(&mut service, &proxy, "Saved", 1).await;
+        let current = service.coordinator().unwrap();
+        let history_generation = current.state().history_generation();
+        let history_ref = current.state().open(history_id).unwrap().image.clone();
+        let history = FileSnapshot::read(&paths.history);
+        let cache = FileSnapshot::read(std::path::Path::new(&history_ref));
+        let pin = ImageRowPin::History {
+            generation: history_generation,
+            index: 0,
+        };
+        assert!(service.load_images(&Inline, pin).await.unwrap().is_none()); // Unknown
+        assert!(
+            service
+                .mutate(&Inline, |c| c.set_session(SessionState::Unlocked))
+                .await
+                .unwrap()
+                .events
+                .is_empty()
+        );
+        assert!(service.load_images(&Inline, pin).await.unwrap().is_none()); // closed center
+        assert!(
+            service
+                .mutate(&Inline, |c| c.set_center_open(true))
+                .await
+                .unwrap()
+                .events
+                .is_empty()
+        );
+        let mut messages = MessageStream::from(&client);
+        let loaded = service.load_images(&Inline, pin).await.unwrap().unwrap();
+        assert_eq!(loaded.pin, pin);
+        assert_eq!(loaded.image_reference, history_ref);
+        assert_eq!(loaded.image.unwrap().bitmap().pixel(0, 0), 0xff0b1621);
+        assert!(loaded.icon.is_none());
+        let stale = ImageRowPin::History {
+            generation: history_generation + 1,
+            index: 0,
+        };
+        assert!(service.load_images(&Inline, stale).await.unwrap().is_none());
+        let invalid = ImageRowPin::History {
+            generation: history_generation,
+            index: 1,
+        };
+        assert!(
+            service
+                .load_images(&Inline, invalid)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            service.coordinator().unwrap().state().history_generation(),
+            history_generation
+        );
+        assert_eq!(FileSnapshot::read(&paths.history), history);
+        assert_eq!(
+            FileSnapshot::read(std::path::Path::new(&history_ref)),
+            cache
+        );
+        assert!(queue.is_empty());
+        while let Some(Some(message)) = poll_once(messages.next()).await {
+            assert_ne!(
+                message.unwrap().header().message_type(),
+                zbus::message::Type::Signal
+            );
+        }
+        assert!(
+            service
+                .mutate(&Inline, |c| c.set_center_open(false))
+                .await
+                .unwrap()
+                .events
+                .is_empty()
+        );
+        assert!(service.load_images(&Inline, pin).await.unwrap().is_none());
+        let id = notify_inline_for_worker_read(&mut service, &proxy, "Banner", 2).await;
+        let generation = service
+            .coordinator()
+            .unwrap()
+            .state()
+            .banner_generation(id)
+            .unwrap();
+        let banner = ImageRowPin::Banner { id, generation };
+        let loaded = service.load_images(&Inline, banner).await.unwrap().unwrap();
+        assert!(loaded.image.is_some());
+        assert_eq!(loaded.pin, banner);
+        assert!(
+            service
+                .load_images(
+                    &Inline,
+                    ImageRowPin::Banner {
+                        id,
+                        generation: generation + 1
+                    }
+                )
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let locked = service
+            .mutate(&Inline, |c| c.set_session(SessionState::Locked))
+            .await
+            .unwrap();
+        assert!(locked.events.contains(&Event::Closed {
+            id,
+            reason: CloseReason::Expired
+        }));
+        assert!(
+            service
+                .load_images(&Inline, banner)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let new_history = service.coordinator().unwrap().state().history_generation();
+        assert!(
+            service
+                .load_images(
+                    &Inline,
+                    ImageRowPin::History {
+                        generation: new_history,
+                        index: 0
+                    }
+                )
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(service.is_connected()); // optional None isn't terminal
+        service.shutdown().await.unwrap();
+    });
+}
+
+#[test]
+fn disconnect_after_worker_image_read_cannot_publish_result_or_restore_service() {
+    block_on(async {
+        let (_directory, paths) = paths();
+        let (bus, client, _queue) = NotificationBus::test_fixture(Capabilities::default()).await;
+        let proxy = wire_proxy(&client).await;
+        let p = paths.clone();
+        let mut service = NotificationService::open_reserved(&Inline, bus, move || p)
+            .await
+            .unwrap();
+        let server = service.live.as_ref().unwrap().bus.test_connection();
+        assert!(
+            service
+                .mutate(&Inline, |c| c.set_session(SessionState::Unlocked))
+                .await
+                .unwrap()
+                .events
+                .is_empty()
+        );
+        let id =
+            notify_inline_for_worker_read(&mut service, &proxy, "Read then disconnect", 1).await;
+        let generation = service
+            .coordinator()
+            .unwrap()
+            .state()
+            .banner_generation(id)
+            .unwrap();
+        let pin = ImageRowPin::Banner { id, generation };
+        let image = service
+            .coordinator()
+            .unwrap()
+            .state()
+            .open(id)
+            .unwrap()
+            .image
+            .clone();
+        let bytes = FileSnapshot::read(std::path::Path::new(&image));
+        let (entered_tx, entered) = async_channel::bounded(1);
+        let (release, release_rx) = async_channel::bounded(1);
+        let worker = GatedWorker {
+            entered: entered_tx,
+            release: release_rx,
+        };
+        {
+            let mut pending = std::pin::pin!(service.load_images(&worker, pin));
+            assert!(poll_once(pending.as_mut()).await.is_none());
+            entered.recv().await.unwrap(); // worker produced actual result, foreground not resumed
+            assert!(
+                matches!(StorageLease::acquire(&paths),Err(e) if e.kind()==io::ErrorKind::WouldBlock)
+            );
+            server.close().await.unwrap();
+            release.send(()).await.unwrap();
+            assert!(matches!(pending.await, Err(ServiceError::Disconnected)));
+        }
+        assert!(service.coordinator().is_none());
+        assert!(service.recv_command().await.is_none());
+        assert!(matches!(
+            service.load_images(&Inline, pin).await,
+            Err(ServiceError::Stopped)
+        ));
+        assert!(StorageLease::acquire(&paths).is_ok());
+        assert_eq!(FileSnapshot::read(std::path::Path::new(&image)), bytes);
+        assert!(!paths.history.exists());
+    });
+}
+
+#[test]
+fn cancelled_image_read_closes_admission_drops_queued_reply_and_keeps_writer_fence() {
+    block_on(async {
+        let (_directory, paths) = paths();
+        let (bus, client, queue) = NotificationBus::test_fixture(Capabilities::default()).await;
+        let proxy = wire_proxy(&client).await;
+        let p = paths.clone();
+        let mut service = NotificationService::open_reserved(&Inline, bus, move || p)
+            .await
+            .unwrap();
+        assert!(
+            service
+                .mutate(&Inline, |c| c.set_session(SessionState::Unlocked))
+                .await
+                .unwrap()
+                .events
+                .is_empty()
+        );
+        let id = notify_inline_for_worker_read(&mut service, &proxy, "Cancel read", 1).await;
+        let generation = service
+            .coordinator()
+            .unwrap()
+            .state()
+            .banner_generation(id)
+            .unwrap();
+        let image = service
+            .coordinator()
+            .unwrap()
+            .state()
+            .open(id)
+            .unwrap()
+            .image
+            .clone();
+        let bytes = FileSnapshot::read(std::path::Path::new(&image));
+        let pin = ImageRowPin::Banner { id, generation };
+        let (entered_tx, entered) = async_channel::bounded(1);
+        let (release, release_rx) = async_channel::bounded(1);
+        let worker = GatedWorker {
+            entered: entered_tx,
+            release: release_rx,
+        };
+        let close_body = (id,);
+        let mut call = std::pin::pin!(proxy.call::<_, _, ()>("CloseNotification", &close_body));
+        {
+            let mut pending = std::pin::pin!(service.load_images(&worker, pin));
+            assert!(poll_once(pending.as_mut()).await.is_none());
+            entered.recv().await.unwrap();
+            assert!(poll_once(call.as_mut()).await.is_none());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while queue.is_empty() {
+                assert!(Instant::now() < deadline, "wire request did not enqueue");
+                assert!(poll_once(call.as_mut()).await.is_none());
+                yield_now().await;
+            }
+            assert!(!queue.is_closed());
+        }
+        assert!(queue.is_closed());
+        assert!(queue.is_empty());
+        assert!(call.await.is_err());
+        assert!(service.coordinator().is_none());
+        assert!(
+            matches!(StorageLease::acquire(&paths),Err(e) if e.kind()==io::ErrorKind::WouldBlock)
+        );
+        assert!(matches!(
+            service.load_images(&Inline, pin).await,
+            Err(ServiceError::Stopped)
+        ));
+        assert_eq!(FileSnapshot::read(std::path::Path::new(&image)), bytes);
+        release.send(()).await.unwrap();
+        client.closed().await;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match StorageLease::acquire(&paths) {
+                Ok(lease) => {
+                    drop(lease);
+                    break;
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "read worker did not release writer fence"
+                    );
+                    yield_now().await;
+                }
+                Err(error) => panic!("unexpected lease error {error}"),
+            }
+        }
+        assert_eq!(FileSnapshot::read(std::path::Path::new(&image)), bytes);
+        assert!(!paths.history.exists());
+        assert!(service.recv_command().await.is_none());
+    });
+}

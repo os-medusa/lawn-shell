@@ -1079,3 +1079,49 @@ fn terminal_fault_denies_current_image_pin_without_attempting_optional_load() {
     assert!(c.load_banner_images(id, generation).is_none());
     assert_eq!(fs::read(external).unwrap(), b"untouched");
 }
+
+#[test]
+fn overlong_legacy_image_reference_denies_entire_pin_without_touching_other_image() {
+    use crate::notification::cache_image::MAX_IMAGE_REFERENCE_BYTES;
+    let (_directory, paths) = fixture();
+    let (mut legacy, _) = Storage::open(paths.clone()).unwrap();
+    let generated = legacy.save_image(inline_hint().as_ref()).unwrap();
+    let exact = "é".repeat(MAX_IMAGE_REFERENCE_BYTES / 2);
+    let overlong = exact.clone() + "x";
+    assert_eq!(exact.len(), MAX_IMAGE_REFERENCE_BYTES);
+    let rows = [
+        Notification {
+            app_name: "A".into(),
+            summary: "Too long".into(),
+            app_icon: overlong,
+            image: generated.to_str().unwrap().into(),
+            ..Notification::default()
+        },
+        Notification {
+            app_name: "B".into(),
+            summary: "Exact bytes".into(),
+            app_icon: exact.clone(),
+            image: generated.to_str().unwrap().into(),
+            ..Notification::default()
+        },
+    ];
+    legacy.save_history(&rows).unwrap();
+    drop(legacy);
+    let bytes = fs::read(&generated).unwrap();
+    let history = fs::read(&paths.history).unwrap();
+    let mut c = NotificationCoordinator::open(paths.clone()).unwrap();
+    assert!(c.set_session(SessionState::Unlocked).failure.is_none());
+    assert!(c.set_center_open(true).failure.is_none());
+    let generation = c.state().history_generation();
+    let before = c.state().history().to_vec();
+    assert!(c.load_history_images(generation, 0).is_none());
+    assert!(!c.is_faulted());
+    assert_eq!(c.state().history_generation(), generation);
+    assert_eq!(c.state().history(), before);
+    let admitted = c.load_history_images(generation, 1).unwrap();
+    assert_eq!(admitted.icon_reference, exact);
+    assert!(admitted.icon.is_none());
+    assert!(admitted.image.is_some());
+    assert_eq!(fs::read(&generated).unwrap(), bytes);
+    assert_eq!(fs::read(&paths.history).unwrap(), history);
+}

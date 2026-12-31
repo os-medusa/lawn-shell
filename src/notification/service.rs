@@ -3,6 +3,7 @@
 //! foreground event loop. The serial worker is supplied by that runtime;
 //! this module creates neither an executor nor a second process/loop.
 use super::{
+    cache_image::{ImageRowPin, PinnedNotificationImages},
     coordinator::{Batch, NotificationCoordinator, SessionState},
     dbus::{Capabilities, Command, NotificationBus},
     storage::StoragePaths,
@@ -252,6 +253,69 @@ impl NotificationService {
         });
         Ok(batch)
     }
+    /// Read one exact current image pin on the same serial owner as storage
+    /// writes. No state transition, signal, persistence or replay occurs.
+    /// A valid service returns None for a stale/denied pin; that is not a
+    /// connection failure or a request to retry. As with mutate, cancellation
+    /// closes admission immediately while the actual worker retains Live and
+    /// its writer fence until it finishes. The foreground must independently
+    /// revalidate the original session/frame and exact references on return.
+    pub async fn load_images(
+        &mut self,
+        worker: &impl SerialWorker,
+        pin: ImageRowPin,
+    ) -> Result<Option<PinnedNotificationImages>, ServiceError> {
+        let Some(live) = self.live.take() else {
+            return Err(ServiceError::Stopped);
+        };
+        let guard = live.bus.admission_guard();
+        let (live, result) = worker
+            .run(move || {
+                let valid = || live.bus.is_connected() && !live.coordinator.is_faulted();
+                let result = if valid() {
+                    let images = match pin {
+                        ImageRowPin::Banner { id, generation } => {
+                            live.coordinator.load_banner_images(id, generation)
+                        }
+                        ImageRowPin::History { generation, index } => {
+                            live.coordinator.load_history_images(generation, index)
+                        }
+                    };
+                    if valid() {
+                        Ok(images)
+                    } else {
+                        Err(ServiceError::Disconnected)
+                    }
+                } else {
+                    Err(ServiceError::Disconnected)
+                };
+                (live, result)
+            })
+            .await;
+        let Live {
+            bus,
+            coordinator,
+            lease,
+        } = live;
+        // Connection may have closed after the worker's final check but
+        // before the foreground resumed. Never publish those pixels or restore
+        // resources from a disconnected/faulted epoch.
+        let images = match result {
+            Ok(images) if bus.is_connected() && !coordinator.is_faulted() => images,
+            Ok(_) | Err(_) => {
+                let _ = bus.shutdown().await;
+                return Err(ServiceError::Disconnected);
+            }
+        };
+        guard.disarm();
+        self.live = Some(Live {
+            bus,
+            coordinator,
+            lease,
+        });
+        Ok(images)
+    }
+
     /// Terminal shutdown. No queued work is dispatched, no historical rows
     /// are acted on, no automatic reconnect or persistence rewrite.
     pub async fn shutdown(&mut self) -> Result<(), ServiceError> {

@@ -6,7 +6,7 @@
 //! Production callers must acquire both notification bus names BEFORE opening
 //! the shared legacy storage and must stop admission/presentation on fault.
 use super::{
-    cache_image::{ImageRowPin, PinnedNotificationImages},
+    cache_image::{ImageRowPin, MAX_IMAGE_REFERENCE_BYTES, PinnedNotificationImages},
     dbus::{ApplicationInfo, Command, Reply, SettingsSignal},
     model::{
         ApplicationMode, Event, Notification, NotificationState, NotifyError, Policy,
@@ -94,15 +94,27 @@ impl NotificationCoordinator {
         !self.faulted && self.session == SessionState::Unlocked
     }
 
-    fn load_images(&self, pin: ImageRowPin, row: &Notification) -> PinnedNotificationImages {
+    fn load_images(
+        &self,
+        pin: ImageRowPin,
+        row: &Notification,
+    ) -> Option<PinnedNotificationImages> {
+        // Legacy history references are raw metadata, potentially much larger
+        // than an input path. Deny the whole pin before either lookup or clone
+        // if an exact comparison string cannot fit; do not truncate it.
+        if row.app_icon.len() > MAX_IMAGE_REFERENCE_BYTES
+            || row.image.len() > MAX_IMAGE_REFERENCE_BYTES
+        {
+            return None;
+        }
         let (icon, image) = self.storage.load_notification_images(row);
-        PinnedNotificationImages {
+        Some(PinnedNotificationImages {
             pin,
             icon_reference: row.app_icon.clone(),
             image_reference: row.image.clone(),
             icon,
             image,
-        }
+        })
     }
 
     /// Read-only synchronous image projection for the serial background owner.
@@ -118,7 +130,7 @@ impl NotificationCoordinator {
             return None;
         }
         let row = self.state.banners().find(|row| row.id == id)?;
-        Some(self.load_images(ImageRowPin::Banner { id, generation }, row))
+        self.load_images(ImageRowPin::Banner { id, generation }, row)
     }
 
     /// Historic/live center rows are only presentable while the center is
@@ -137,7 +149,7 @@ impl NotificationCoordinator {
             return None;
         }
         let row = self.state.history().get(index)?;
-        Some(self.load_images(ImageRowPin::History { generation, index }, row))
+        self.load_images(ImageRowPin::History { generation, index }, row)
     }
     fn apply_events(&mut self, events: Vec<Event>) -> Batch {
         // Dedup/Off/cancel/no-op never scan or clean the cache. On actual
