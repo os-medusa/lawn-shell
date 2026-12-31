@@ -1,0 +1,333 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use super::*;
+
+fn rect(x: i32, y: i32, w: u32, h: u32) -> Rect {
+    Rect {
+        x,
+        y,
+        width: w,
+        height: h,
+    }
+}
+fn stamp(revision: u64) -> HostStamp {
+    HostStamp {
+        connection: 1,
+        session: 2,
+        output_revision: 3,
+        revision,
+    }
+}
+fn host(revision: u64, modes: [bool; 6]) -> HostSnapshot {
+    HostSnapshot {
+        stamp: stamp(revision),
+        active_unlocked: true,
+        capabilities: Capabilities {
+            modes,
+            choose_folder: true,
+            microphone: true,
+            stop_recording: true,
+        },
+        outputs: vec![
+            Output {
+                id: 1,
+                label: "Fixture left".into(),
+                bounds: rect(-1000, 0, 1000, 800),
+            },
+            Output {
+                id: 2,
+                label: "Fixture right".into(),
+                bounds: rect(0, 0, 1200, 900),
+            },
+        ],
+        microphones: vec![MicrophoneChoice {
+            token: 7,
+            label: "Fixture microphone".into(),
+        }],
+        recording: false,
+    }
+}
+
+#[test]
+fn unknown_and_native_fullscreen_only_keep_other_modes_inert() {
+    let mut ui = CaptureUi::default();
+    assert!(MODES.iter().all(|m| !ui.supported(*m)));
+    assert!(ui.activate(0).is_none());
+    assert!(ui.observe_host(host(1, [true, false, false, false, false, false])));
+    assert!(ui.supported(MODES[0]));
+    assert!(!ui.select_mode(MODES[2]));
+    assert!(!ui.select_mode(MODES[3]));
+    assert!(ui.select_mode(MODES[0]));
+    let Some(Effect::Submit(request)) = ui.activate(0) else {
+        panic!("synthetic typed request expected")
+    };
+    assert_eq!(request.target, Target::Screens(vec![1, 2]));
+    assert!(matches!(ui.phase(), Phase::Awaiting(_)));
+    assert!(ui.activate(1).is_none());
+}
+
+#[test]
+fn source_geometry_half_center_handles_and_clamping() {
+    let bounds = rect(-1000, 0, 1000, 800);
+    assert_eq!(default_selection(bounds), Some(rect(-751, 199, 500, 400)));
+    let selection = rect(-700, 100, 200, 100);
+    assert_eq!(
+        handle_at(selection, Point { x: -700, y: 100 }),
+        Handle::TopLeft
+    );
+    assert_eq!(handle_at(selection, Point { x: -600, y: 104 }), Handle::Top);
+    assert_eq!(
+        handle_at(selection, Point { x: -600, y: 150 }),
+        Handle::Inside
+    );
+    assert_eq!(
+        drag_rect(
+            bounds,
+            Some(selection),
+            Handle::Inside,
+            Point { x: -600, y: 150 },
+            Point { x: 9000, y: 9000 }
+        ),
+        Some(rect(-200, 700, 200, 100))
+    );
+    assert_eq!(
+        drag_rect(
+            bounds,
+            Some(selection),
+            Handle::Left,
+            Point { x: -700, y: 150 },
+            Point { x: -500, y: 150 }
+        ),
+        None
+    );
+    assert!(between(bounds, Point { x: -500, y: 200 }, Point { x: -500, y: 200 }).is_none());
+    assert!(!rect(i32::MAX, 0, 100, 100).valid());
+}
+
+#[test]
+fn partial_region_auto_confirms_and_center_clips_to_exact_output() {
+    let mut ui = CaptureUi::default();
+    assert!(ui.observe_host(host(1, [true; 6])));
+    assert!(ui.start_partial(true));
+    let Some(Effect::Submit(req)) = ui.finish_drag(rect(-100, 20, 250, 160), 5) else {
+        panic!("partial synthetic request")
+    };
+    assert_eq!(
+        req.target,
+        Target::Region {
+            output: 2,
+            rect: rect(0, 20, 150, 160)
+        }
+    );
+    assert_eq!(req.destination, Destination::Clipboard);
+    assert!(!ui.complete(req.stamp, req.id + 1, Outcome::Copied));
+    assert!(ui.complete(req.stamp, req.id, Outcome::Copied));
+    assert!(!ui.complete(req.stamp, req.id, Outcome::Copied));
+}
+
+#[test]
+fn countdown_freezes_request_and_dispatches_once_after_deadline() {
+    let mut ui = CaptureUi::default();
+    assert!(ui.observe_host(host(1, [true; 6])));
+    assert!(ui.select_mode(MODES[0]));
+    assert!(ui.set_timer(Timer::Five));
+    assert!(ui.set_pointer(Kind::Image, true));
+    assert!(ui.activate(100).is_none());
+    assert_eq!(ui.remaining(100), Some(5));
+    assert!(ui.tick(5099).is_none());
+    assert!(!ui.set_destination(Kind::Image, Destination::Desktop));
+    let Some(Effect::Submit(req)) = ui.tick(5100) else {
+        panic!("countdown")
+    };
+    assert!(req.cursor);
+    assert_eq!(req.pointer_settle_ms, 150);
+    assert!(ui.tick(5101).is_none());
+    assert!(matches!(ui.cancel(), Some(Effect::Cancel(_))));
+    assert!(!ui.complete(req.stamp, req.id, Outcome::Saved("fixture.png".into())));
+}
+
+#[test]
+fn revoke_and_fresh_host_revision_reject_old_request_result() {
+    let mut ui = CaptureUi::default();
+    assert!(ui.observe_host(host(1, [true; 6])));
+    assert!(ui.select_mode(MODES[0]));
+    let Some(Effect::Submit(req)) = ui.activate(0) else {
+        panic!()
+    };
+    ui.revoke();
+    assert!(!ui.complete(req.stamp, req.id, Outcome::Saved("fixture.png".into())));
+    assert!(!ui.observe_host(host(1, [true; 6])));
+    assert!(ui.observe_host(host(2, [true; 6])));
+    assert!(!ui.complete(req.stamp, req.id, Outcome::Saved("fixture.png".into())));
+    assert!(ui.select_mode(MODES[0]));
+    let Some(Effect::Submit(next)) = ui.activate(1) else {
+        panic!()
+    };
+    assert_ne!(req.id, next.id);
+    assert!(!ui.complete(next.stamp, next.id, Outcome::Copied));
+    assert!(matches!(ui.phase(), Phase::Finished(Outcome::Failed(_))));
+}
+
+#[test]
+fn folder_ticket_and_audio_tokens_never_replay() {
+    let mut ui = CaptureUi::default();
+    assert!(ui.observe_host(host(1, [true; 6])));
+    assert!(ui.select_mode(MODES[3]));
+    assert!(ui.set_microphone(Some(7)));
+    assert!(!ui.set_microphone(Some(999)));
+    let Some(Effect::ChooseFolder(a)) = ui.choose_folder() else {
+        panic!()
+    };
+    let Some(Effect::ChooseFolder(b)) = ui.choose_folder() else {
+        panic!()
+    };
+    let folder = FolderChoice::from_host(9, "Fixture folder".into()).unwrap();
+    assert!(!ui.folder_selected(a, folder.clone()));
+    assert!(ui.folder_selected(b, folder.clone()));
+    assert!(!ui.folder_selected(b, folder));
+    assert!(matches!(
+        ui.options().video_destination,
+        Destination::Custom(_)
+    ));
+    let Some(Effect::Submit(request)) = ui.activate(0) else {
+        panic!()
+    };
+    assert_eq!(request.microphone, Some(7));
+    assert!(matches!(ui.cancel(), Some(Effect::Cancel(_))));
+    assert!(ui.observe_host(host(2, [true; 6])));
+    assert_eq!(ui.options().microphone, None);
+    assert_eq!(ui.options().video_destination, Destination::Default);
+    assert!(!ui.folder_selected(b, FolderChoice::from_host(9, "Fixture".into()).unwrap()));
+    assert!(!ui.set_destination(Kind::Video, Destination::Clipboard));
+}
+
+#[test]
+fn window_pick_is_exact_current_host_and_video_only_real_window() {
+    let mut ui = CaptureUi::default();
+    assert!(ui.observe_host(host(1, [true; 6])));
+    assert!(ui.select_mode(MODES[4]));
+    let pick = Picked {
+        token: 9,
+        kind: PickKind::Dock,
+        output: 1,
+        geometry: rect(-100, 10, 50, 80),
+    };
+    let ticket = ui.begin_pick().unwrap();
+    assert!(!ui.set_picked(ticket, pick));
+    let pick = Picked {
+        kind: PickKind::Window,
+        ..pick
+    };
+    assert!(!ui.set_picked(ticket, pick)); // invalid reply consumed the ticket
+    let ticket = ui.begin_pick().unwrap();
+    assert!(!ui.set_picked(
+        PickRequest {
+            stamp: stamp(0),
+            ..ticket
+        },
+        pick
+    ));
+    assert!(ui.set_picked(ticket, pick));
+    assert!(!ui.set_picked(ticket, pick));
+    let Some(Effect::Submit(req)) = ui.activate(0) else {
+        panic!()
+    };
+    assert_eq!(req.target, Target::Picked(pick));
+    assert!(!req.mode.action_visible());
+}
+
+#[test]
+fn local_revision_changes_even_when_mode_and_phase_stay_equal() {
+    let mut ui = CaptureUi::default();
+    let rev = ui.view_revision();
+    assert!(ui.set_timer(Timer::Ten));
+    assert_ne!(ui.view_revision(), rev);
+    assert_eq!(ui.mode(), MODES[2]);
+    assert!(ui.observe_host(host(1, [true; 6])));
+    let rev = ui.view_revision();
+    assert!(ui.set_region(rect(-700, 100, 120, 140)));
+    assert_ne!(ui.view_revision(), rev);
+    assert!(ui.choose_folder().is_some());
+    let rev = ui.view_revision();
+    ui.cancel();
+    assert_ne!(ui.view_revision(), rev);
+}
+
+#[test]
+fn fresh_invalid_or_locked_host_observation_revokes_old_capability() {
+    let mut ui = CaptureUi::default();
+    assert!(ui.observe_host(host(1, [true; 6])));
+    let mut bad = host(2, [true; 6]);
+    bad.outputs[1].id = bad.outputs[0].id;
+    assert!(!ui.observe_host(bad));
+    assert!(ui.host().is_none());
+    assert!(!ui.observe_host(host(1, [true; 6])));
+    let mut locked = host(3, [true; 6]);
+    locked.active_unlocked = false;
+    assert!(!ui.observe_host(locked));
+    assert!(!ui.can_capture());
+}
+
+#[test]
+fn recording_indication_never_authorizes_stop_or_parallel_video() {
+    let mut ui = CaptureUi::default();
+    assert!(ui.observe_host(host(1, [true; 6])));
+    assert!(ui.select_mode(MODES[3]));
+    let Some(Effect::Submit(req)) = ui.activate(0) else {
+        panic!()
+    };
+    assert!(ui.complete(req.stamp, req.id, Outcome::RecordingStarted(42)));
+    assert!(ui.recording_indicated());
+    assert!(!ui.supported(MODES[3]));
+    assert!(ui.stop_recording().is_none());
+    ui.revoke();
+    assert!(!ui.recording_indicated());
+    assert!(ui.stop_recording().is_none());
+}
+
+#[test]
+fn same_host_pick_aba_and_new_view_never_rebind_old_native_reply() {
+    let mut ui = CaptureUi::default();
+    assert!(ui.observe_host(host(1, [true; 6])));
+    assert!(ui.select_mode(MODES[1]));
+    let pick = Picked {
+        token: 19,
+        kind: PickKind::Window,
+        output: 1,
+        geometry: rect(-100, 10, 50, 80),
+    };
+    let old = ui.begin_pick().unwrap();
+    assert!(ui.select_mode(MODES[2]));
+    assert!(ui.select_mode(MODES[1]));
+    let current = ui.begin_pick().unwrap();
+    assert_eq!(old.stamp, current.stamp);
+    assert_eq!(old.mode, current.mode);
+    assert_eq!(old.output, current.output);
+    assert_ne!(old.id, current.id);
+    assert_ne!(old.view_revision, current.view_revision);
+    assert!(!ui.set_picked(old, pick));
+    assert!(ui.picked().is_none());
+    assert!(!ui.can_capture());
+    assert!(ui.select_output(2));
+    assert!(ui.select_output(1));
+    let fresh = ui.begin_pick().unwrap();
+    assert!(!ui.set_picked(current, pick));
+    let wrong = Picked {
+        output: 2,
+        geometry: rect(0, 10, 50, 80),
+        ..pick
+    };
+    assert!(!ui.set_picked(fresh, wrong));
+    assert!(!ui.set_picked(fresh, pick));
+    let option_stale = ui.begin_pick().unwrap();
+    assert!(ui.set_timer(Timer::Five));
+    assert!(!ui.set_picked(option_stale, pick));
+    let fresh = ui.begin_pick().unwrap();
+    assert!(ui.set_picked(fresh, pick));
+    assert!(ui.can_capture());
+    assert!(!ui.set_picked(fresh, pick));
+    let revoked = ui.begin_pick().unwrap();
+    ui.revoke();
+    assert!(!ui.set_picked(revoked, pick));
+    assert!(ui.picked().is_none());
+    assert!(!ui.can_capture());
+}

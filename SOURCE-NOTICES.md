@@ -54,3 +54,13 @@ under `src/clipboard_history/` are adapted from the pinned compositor
 Original Copyright 2026 Reion Wong and the BSD-3-Clause terms retained in
 `LICENSES/Cutefish-BSD-3-Clause.txt` apply to their original contributions.
 New local validation and model fencing remain GPL-3.0-only.
+
+## Screenshot UI
+
+Source reference: lawn-compositor `3b2dad0c87e13a240acd3f4da1e8bd651538a321`.
+Screenshot UI and geometry adapted from
+`src/shell/screenshot/{screen_capture,capture_overlay,capture_toolbar,capture_settings}.rs`
+and original Cutefish corresponding C++ sources. License notice: Copyright
+2026 Reion Wong; use of this source code is governed by the BSD-style
+license in `LICENSES/Cutefish-BSD-3-Clause.txt`. Combined Lawn Shell code
+GPL-3.0-only.
