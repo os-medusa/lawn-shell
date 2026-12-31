@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Source-informed composition: lawn-compositor 3b2dad0c87e13a240acd3f4da1e8bd651538a321,
 //! src/shell/notification/{notification_card,centre_card_content,notification_centre}.rs.
+#[cfg(test)]
+use super::model::MAX_ICON_NAME_BYTES;
 use super::{
     admission::Controller,
     friendly_time::{Message, classify},
@@ -9,8 +11,6 @@ use super::{
     presentation::{BannerKey, CARD_WIDTH, CentreEntry, FramePin, GAP, Stack, centre_entries},
     thumbnails::{RowImages, ThumbnailSnapshot},
 };
-#[cfg(test)]
-use super::model::MAX_ICON_NAME_BYTES;
 use gpui::{AnyElement, ObjectFit, RenderImage, StyledImage, img};
 use gpui::{
     App, Div, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled,

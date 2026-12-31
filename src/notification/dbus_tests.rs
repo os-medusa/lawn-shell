@@ -719,7 +719,11 @@ fn theme_icon_hint_cases() -> Vec<(&'static str, Hints, &'static str)> {
         ("", hints("/private/icon", "dialog-warning"), ""),
         ("", hints("../private-icon", "dialog-warning"), ""),
         ("", hints("file:///private/icon", "dialog-warning"), ""),
-        ("", hints("https://example.invalid/icon", "dialog-warning"), ""),
+        (
+            "",
+            hints("https://example.invalid/icon", "dialog-warning"),
+            "",
+        ),
         ("", hints("private.svg", "dialog-warning"), ""),
         ("", hints("..", "dialog-warning"), ""),
         (
@@ -752,9 +756,9 @@ fn plain_theme_icon_hint_is_source_compatible_without_path_authority() {
     let mut r = request("summary");
     r.hints.insert(
         "image-path".into(),
-        OwnedValue::from(Str::from("a".repeat(
-            super::super::model::MAX_ICON_NAME_BYTES + 1,
-        ))),
+        OwnedValue::from(Str::from(
+            "a".repeat(super::super::model::MAX_ICON_NAME_BYTES + 1),
+        )),
     );
     r.hints.insert(
         "image_path".into(),
@@ -806,19 +810,15 @@ fn fallback_theme_name_counts_toward_original_text_budget() {
         - r.app_name.len()
         - r.body.len()
         - r.actions.iter().map(String::len).sum::<usize>();
-    r.hints.insert(
-        "image-path".into(),
-        OwnedValue::from(Str::from(name)),
-    );
+    r.hints
+        .insert("image-path".into(), OwnedValue::from(Str::from(name)));
     r.summary = "x".repeat(remaining - name.len());
     let (n, _, _) = r.parse(":1.4".into()).unwrap();
     assert_eq!(n.app_icon, name);
 
     let mut r = request(&"x".repeat(remaining - name.len() + 1));
-    r.hints.insert(
-        "image-path".into(),
-        OwnedValue::from(Str::from(name)),
-    );
+    r.hints
+        .insert("image-path".into(), OwnedValue::from(Str::from(name)));
     assert!(matches!(
         r.parse(":1.4".into()),
         Err(Error::LimitsExceeded(_))
@@ -834,8 +834,7 @@ fn isolated_channel_notify_retains_only_plain_theme_icon_hint() {
         let proxy = zbus::Proxy::new(&client, ":1.60", PATH, SERVICE)
             .await
             .unwrap();
-        for (index, (explicit, hints, expected)) in
-            theme_icon_hint_cases().into_iter().enumerate()
+        for (index, (explicit, hints, expected)) in theme_icon_hint_cases().into_iter().enumerate()
         {
             let id = u32::try_from(index + 1).unwrap();
             let body = (
