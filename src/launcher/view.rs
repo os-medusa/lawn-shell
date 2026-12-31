@@ -535,6 +535,19 @@ struct RenameField {
     submitted: Rc<Cell<bool>>,
     _subscription: Subscription,
 }
+enum SearchBlock {
+    LocalDrag(SearchFrame),
+    OwnerWaiting(SearchFrame),
+    Input(SearchFrame),
+}
+impl SearchBlock {
+    fn frame(&self) -> &SearchFrame {
+        match self {
+            Self::LocalDrag(frame) | Self::OwnerWaiting(frame) | Self::Input(frame) => frame,
+        }
+    }
+}
+
 pub struct LauncherView {
     snapshot: Snapshot,
     search: Entity<InputState>,
@@ -544,7 +557,7 @@ pub struct LauncherView {
     search_bridge: Option<SearchBridge>,
     search_pending: Option<SearchTicket>,
     search_task: Option<(SearchTicket, Instant, Task<()>)>,
-    search_blocked: Option<SearchFrame>,
+    search_blocked: Option<SearchBlock>,
     search_observed: Option<SearchFrame>,
     search_active: bool,
     search_revoked: bool,
@@ -847,11 +860,10 @@ impl LauncherView {
         self.search_observed = Some(frame.clone());
         self.search_active = true;
         self.search_revoked = false;
-        if self
-            .search_blocked
-            .as_ref()
-            .is_some_and(|blocked| blocked != &frame)
-        {
+        if self.search_blocked.as_ref().is_some_and(|blocked| {
+            blocked.frame() != &frame
+                || (matches!(blocked, SearchBlock::LocalDrag(_)) && !cx.has_active_drag())
+        }) {
             self.search_blocked = None;
         }
         if frame.scope == SearchScope::Covered {
@@ -891,7 +903,10 @@ impl LauncherView {
         let eligible = frame.scope == SearchScope::Root
             && !cx.has_active_drag()
             && !self.search.read(cx).is_composing()
-            && self.search_blocked.as_ref() != Some(frame);
+            && self
+                .search_blocked
+                .as_ref()
+                .is_none_or(|blocked| blocked.frame() != frame);
         let deadline = eligible
             .then(|| {
                 self.search_pending.and_then(|ticket| {
@@ -966,7 +981,13 @@ impl LauncherView {
                     && bridge.borrow().editor_value(&frame).as_deref() == Some(value.as_str())
                 {
                     if self.search_pending.is_some()
-                        && self.search_blocked.as_ref() == Some(&frame)
+                        && self.search_blocked.as_ref().is_some_and(|blocked| {
+                            blocked.frame() == &frame
+                                && matches!(
+                                    blocked,
+                                    SearchBlock::LocalDrag(_) | SearchBlock::Input(_)
+                                )
+                        })
                         && !cx.has_active_drag()
                     {
                         self.search_blocked = None;
@@ -1039,11 +1060,26 @@ impl LauncherView {
         {
             return;
         }
-        if frame.scope != SearchScope::Root
-            || cx.has_active_drag()
-            || self.search.read(cx).is_composing()
-        {
-            self.search_blocked = Some(frame);
+        // A local drag or input mismatch must not downgrade a prior owner
+        // wait on the same frame. Explicit committed edits or a fresh frame
+        // supersede that wait; a drag release alone does not.
+        let owner_waiting = matches!(
+            self.search_blocked.as_ref(),
+            Some(SearchBlock::OwnerWaiting(waiting)) if waiting == &frame
+        );
+        if frame.scope != SearchScope::Root || self.search.read(cx).is_composing() {
+            if !owner_waiting {
+                self.search_blocked = Some(SearchBlock::Input(frame));
+            }
+            return;
+        }
+        if cx.has_active_drag() {
+            // GPUI can start a local drag before the owner accepts a ticket.
+            // A rejected drag can end without any newer host projection.
+            // Only this transient local block may rearm on the same frame.
+            if !owner_waiting {
+                self.search_blocked = Some(SearchBlock::LocalDrag(frame));
+            }
             return;
         }
         let Some(text) = bridge.borrow().editor_value(&frame) else {
@@ -1052,12 +1088,14 @@ impl LauncherView {
         if text != self.search.read(cx).value().as_str() {
             // A newer input change may still be queued in the same event
             // loop. Never commit an older draft or overwrite that editor.
-            self.search_blocked = Some(frame);
+            if !owner_waiting {
+                self.search_blocked = Some(SearchBlock::Input(frame));
+            }
             return;
         }
         let now = cx.background_executor().now();
         match bridge.borrow_mut().apply(&frame, ticket, now, flush, cx) {
-            SearchOutcome::Waiting => self.search_blocked = Some(frame),
+            SearchOutcome::Waiting => self.search_blocked = Some(SearchBlock::OwnerWaiting(frame)),
             SearchOutcome::Changed => {
                 self.search_expected_query = Some(super::model::normalize_query(&text).into());
                 self.search_pending = None;
@@ -3885,6 +3923,7 @@ mod tests {
         nav: crate::launcher::navigation::Navigation,
         selected: crate::launcher::navigation::StableSelection,
         applied: usize,
+        apply_attempts: usize,
     }
     impl SearchFixture {
         fn new() -> Self {
@@ -3916,6 +3955,7 @@ mod tests {
                 nav,
                 selected,
                 applied: 0,
+                apply_attempts: 0,
             }
         }
         fn snapshot(&self, pin: ViewPin, drag: bool) -> Snapshot {
@@ -3964,6 +4004,7 @@ mod tests {
             flush: bool,
             _: &mut App,
         ) -> SearchOutcome {
+            self.apply_attempts += 1;
             let result = self.gate.apply(
                 f,
                 t,
@@ -4276,7 +4317,155 @@ mod tests {
             });
         });
         assert!(intents.borrow().is_empty());
+        // The same local GPUI drag rejected by the owner has no Drag
+        // ticket and need not produce a new host frame. A committed edit
+        // must still be resumed once that real local drag ends.
+        let executor = visual.update(|w, cx| {
+            assert!(cx.has_active_drag());
+            let input = host.read(cx).search.clone();
+            input.update(cx, |state, cx| state.replace_all("Needle", w, cx));
+            cx.background_executor().clone()
+        });
+        visual.run_until_parked();
+        visual.update(|w, cx| {
+            assert!(cx.has_active_drag());
+            assert!(host.read(cx).search_pending.is_some());
+            host.update(cx, |view, cx| {
+                view.on_search(
+                    &InputEvent::PressEnter {
+                        secondary: false,
+                        shift: false,
+                    },
+                    w,
+                    cx,
+                )
+            });
+            assert!(host.read(cx).search_blocked.is_some());
+        });
+        executor.advance_clock(std::time::Duration::from_millis(200));
+        visual.run_until_parked();
+        assert_eq!(owner.borrow().apply_attempts, 0);
+        assert_eq!(owner.borrow().model.query(), "");
         visual.simulate_mouse_up(moved, MouseButton::Left, Modifiers::default());
+        visual.update(|w, cx| {
+            assert!(!cx.has_active_drag());
+            assert_eq!(host.read(cx).snapshot.pin, pin);
+            w.draw(cx).clear(cx);
+        });
+        executor.advance_clock(std::time::Duration::from_millis(1));
+        visual.run_until_parked();
+        assert_eq!(owner.borrow().apply_attempts, 1);
+        assert_eq!(owner.borrow().applied, 1);
+        assert_eq!(owner.borrow().model.query(), "Needle");
+        assert!(intents.borrow().is_empty());
+    }
+
+    #[gpui::test]
+    fn owner_waiting_search_never_rearms_on_same_frame(cx: &mut TestAppContext) {
+        use std::time::Duration;
+        cx.update(lawn_toolkit::ui::init);
+        let owner = Rc::new(RefCell::new(SearchFixture::new()));
+        let bridge: SearchBridge = owner.clone();
+        let pin = ViewPin {
+            context: ContextPin {
+                authority: 1,
+                session: 1,
+                output: 1,
+            },
+            context_revision: 1,
+            catalog: 2,
+            frame: 3,
+        };
+        let snapshot = owner.borrow().snapshot(pin, false);
+        let drag = DragBridge {
+            begin: Rc::new(|_, _| None),
+            hover: Rc::new(|_, _| {}),
+            drop_at: Rc::new(|_, _| {}),
+            cancel: Rc::new(|_, _| {}),
+        };
+        let intents = Rc::new(RefCell::new(Vec::new()));
+        let capture = intents.clone();
+        let (host, visual) = cx.add_window_view(move |w, cx| {
+            LauncherView::new(
+                snapshot,
+                Rc::new(move |i, _| capture.borrow_mut().push(i)),
+                w,
+                cx,
+            )
+            .with_search_bridge(bridge)
+            .with_drag_bridge(drag)
+        });
+        visual.simulate_accessibility_activation();
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        let executor = visual.update(|w, cx| {
+            let input = host.read(cx).search.clone();
+            let focus = input.read(cx).focus_handle(cx);
+            w.focus(&focus, cx);
+            input.update(cx, |state, cx| state.replace_all("Needle", w, cx));
+            cx.background_executor().clone()
+        });
+        visual.run_until_parked();
+        assert!(owner.borrow_mut().model.begin_reorder());
+        executor.advance_clock(Duration::from_millis(151));
+        visual.run_until_parked();
+        assert_eq!(owner.borrow().apply_attempts, 1);
+        assert_eq!(owner.borrow().applied, 0);
+        visual.update(|w, cx| {
+            assert!(host.read(cx).search_blocked.is_some());
+            // A queued Change carrying the exact unchanged editor text is
+            // a programmatic echo, not a distinct committed user edit.
+            host.update(cx, |view, cx| view.on_search(&InputEvent::Change, w, cx));
+            assert!(host.read(cx).search_blocked.is_some());
+        });
+        // A later *rejected* local GPUI drag and explicit Enter while
+        // that drag is active cannot downgrade the existing owner's wait.
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        let a = visual.debug_bounds("launcher-drag-icon-a").unwrap();
+        let start = gpui::point(a.left() + a.size.width / 2., a.top() + a.size.height / 2.);
+        let moved = gpui::point(start.x + px(30.), start.y);
+        visual.simulate_mouse_move(start, None, Modifiers::default());
+        visual.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+        visual.simulate_mouse_move(moved, MouseButton::Left, Modifiers::default());
+        visual.update(|w, cx| {
+            assert!(cx.has_active_drag());
+            let focus = host.read(cx).search.read(cx).focus_handle(cx);
+            w.focus(&focus, cx);
+            host.update(cx, |view, cx| {
+                view.on_search(
+                    &InputEvent::PressEnter {
+                        secondary: false,
+                        shift: false,
+                    },
+                    w,
+                    cx,
+                )
+            });
+        });
+        assert_eq!(owner.borrow().apply_attempts, 1);
+        visual.simulate_mouse_up(moved, MouseButton::Left, Modifiers::default());
+        visual.update(|w, cx| {
+            assert!(!cx.has_active_drag());
+            assert_eq!(host.read(cx).snapshot.pin, pin);
+            w.draw(cx).clear(cx);
+        });
+        // Without an actual new owner projection, repeated draws and clock
+        // advances must not retry the blocked host request, even if its
+        // transaction happens to have ended internally.
+        assert!(owner.borrow_mut().model.end_reorder(false));
+        for _ in 0..2 {
+            visual.update(|w, cx| w.draw(cx).clear(cx));
+            executor.advance_clock(Duration::from_millis(500));
+            visual.run_until_parked();
+        }
+        assert_eq!(owner.borrow().apply_attempts, 1);
+        assert_eq!(owner.borrow().model.query(), "");
+        let fresh = owner.borrow().snapshot(ViewPin { frame: 4, ..pin }, false);
+        visual.update(|w, cx| host.update(cx, |v, cx| v.replace_snapshot(fresh, w, cx)));
+        executor.advance_clock(Duration::from_millis(1));
+        visual.run_until_parked();
+        assert_eq!(owner.borrow().apply_attempts, 2);
+        assert_eq!(owner.borrow().applied, 1);
+        assert_eq!(owner.borrow().model.query(), "Needle");
         assert!(intents.borrow().is_empty());
     }
 }
