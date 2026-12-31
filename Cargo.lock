@@ -3168,7 +3168,6 @@ dependencies = [
 name = "lawn-shell"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "async-channel",
  "futures-lite",
  "gpui-fast",
@@ -3179,7 +3178,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.24",
  "zbus 5.19.0",
 ]
 

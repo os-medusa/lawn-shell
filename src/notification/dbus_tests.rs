@@ -254,7 +254,14 @@ fn isolated_channel_wire_methods_and_sender() {
         let (result, _) = futures_lite::future::zip(wire_call, consumer).await;
         assert!(bool::try_from(result.unwrap()).unwrap());
         use futures_lite::StreamExt;
-        let mut messages = zbus::MessageStream::from(&client);
+        // Method replies may still be in the generic message fan-out when
+        // the consumer wakes. Subscribe to signals before emitting them.
+        let signal_rule = zbus::MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .build();
+        let mut messages = zbus::MessageStream::for_match_rule(signal_rule, &client, Some(8))
+            .await
+            .unwrap();
         let bus = NotificationBus {
             connection: server,
             inbox,

@@ -127,10 +127,12 @@ fn channel_notify_close_history_and_unknown_presentation() {
         let (_, stored) = Storage::open(paths.clone()).unwrap();
         assert_eq!(stored[0].summary, "hidden while Unknown");
         assert_eq!(stored[0].id, 0); // reloaded history has no live authority
-        service
+        let unlocked = service
             .mutate(&Inline, |c| c.set_session(SessionState::Unlocked))
             .await
             .unwrap();
+        assert!(unlocked.events.is_empty());
+        assert!(unlocked.failure.is_none());
         let (id, _) = notify(&mut service, &proxy, "visible", 2).await;
         assert_eq!(service.coordinator().unwrap().state().banners().count(), 1);
         let mut messages = MessageStream::from(&client);
