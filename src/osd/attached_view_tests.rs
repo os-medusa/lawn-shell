@@ -284,18 +284,22 @@ fn stale_attached_render_does_not_clear_current_replacement_drag(cx: &mut TestAp
         let current: Current = Rc::new(move || a.get());
         let dispatch: Dispatch = Rc::new(|_, _| {});
         assert!(
-            attached_content(current.clone(), &old, input.clone(), dispatch.clone(), w, cx)
-                .is_none()
+            attached_content(
+                current.clone(),
+                &old,
+                input.clone(),
+                dispatch.clone(),
+                w,
+                cx
+            )
+            .is_none()
         );
         // A second stale failure path (including a malformed layout) must
         // likewise leave the independently proven current binding alone.
         let mut stale_layout = old.clone();
         stale_layout.kind = Kind::KeyboardLayout;
         stale_layout.size = (0, 0);
-        assert!(
-            attached_content(current, &stale_layout, input.clone(), dispatch, w, cx)
-                .is_none()
-        );
+        assert!(attached_content(current, &stale_layout, input.clone(), dispatch, w, cx).is_none());
     });
     assert!(input.borrow().knob_visible(pin));
     visual.simulate_mouse_up(p, MouseButton::Left, Modifiers::default());

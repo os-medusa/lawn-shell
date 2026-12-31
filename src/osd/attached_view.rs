@@ -441,14 +441,7 @@ pub fn attached_content(
     w: &Window,
     cx: &App,
 ) -> Option<AnyElement> {
-    let result = build_attached_content(
-        current.clone(),
-        snapshot,
-        input.clone(),
-        dispatch,
-        w,
-        cx,
-    );
+    let result = build_attached_content(current.clone(), snapshot, input.clone(), dispatch, w, cx);
     if result.is_none() {
         input.borrow_mut().reject_binding(current(), snapshot.pin);
     }
