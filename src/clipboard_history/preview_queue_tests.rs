@@ -86,6 +86,17 @@ fn current_visible_thumbnails_only_prune_on_scroll_and_frame_retirement() {
     assert!(q.thumbnail(&b.key).is_none());
     assert!(q.request_visible(&b.key).is_none());
     assert!(q.selected().is_some());
+    // Scroll the selected row out, then back into the same exact projection.
+    // Its retained full preview can supply the already verified thumbnail.
+    assert!(q.bind(3, 5, g, Some(&a), &[&b], pane()));
+    assert!(q.thumbnail(&a.key).is_none());
+    assert_eq!(q.selected().unwrap().request(), &selected);
+    assert!(q.bind(3, 5, g, Some(&a), &[&a, &b], pane()));
+    assert!(q.thumbnail(&a.key).is_some());
+    assert_eq!(q.selected().unwrap().request(), &selected);
+    assert!(q.request_selected().is_none());
+    assert!(q.request_visible(&a.key).is_none());
+    assert!(!q.in_flight());
     assert!(q.bind(4, 6, g, Some(&a), &[&a], pane()));
     assert!(q.thumbnail(&a.key).is_none());
     assert!(q.selected().is_none());
@@ -99,6 +110,54 @@ fn current_visible_thumbnails_only_prune_on_scroll_and_frame_retirement() {
         Completion::Retired
     );
     assert!(q.request_selected().is_some());
+}
+#[test]
+fn selected_preview_loaded_offscreen_supplies_only_current_visible_thumbnail() {
+    let (_tmp, store, a, b) = images();
+    let g = store.generation();
+    let mut q = PreviewQueue::default();
+    assert!(q.bind(1, 1, g, Some(&a), &[&b], pane()));
+    let selected = q.request_selected().unwrap();
+    assert_eq!(
+        q.complete(&selected, load_preview(&store, selected.clone())),
+        Completion::Ready
+    );
+    assert!(q.thumbnail(&a.key).is_none());
+    assert!(q.bind(1, 1, g, Some(&a), &[&a, &b], pane()));
+    assert_eq!(q.selected().unwrap().request(), &selected);
+    let restored = q.thumbnail(&a.key).unwrap();
+    let retained = q.selected().unwrap().thumbnail();
+    assert_eq!(
+        (restored.width(), restored.height()),
+        (retained.width(), retained.height())
+    );
+    assert!(q.request_selected().is_none());
+    assert!(q.request_visible(&a.key).is_none());
+    assert!(!q.in_flight());
+
+    // Once the selected identity/revision changes, its old detail cannot
+    // repopulate a pruned thumbnail, even if the row becomes visible again.
+    assert!(q.bind(1, 2, g, Some(&b), &[&b], pane()));
+    assert!(q.selected().is_none());
+    assert!(q.thumbnail(&a.key).is_none());
+    assert!(q.bind(1, 2, g, Some(&b), &[&a, &b], pane()));
+    assert!(q.thumbnail(&a.key).is_none());
+    // A fresh configured frame is not the previous one, even with the same
+    // selected key and storage generation.
+    assert!(q.bind(2, 3, g, Some(&a), &[&a], pane()));
+    assert!(q.selected().is_none());
+    assert!(q.thumbnail(&a.key).is_none());
+    assert!(!q.in_flight());
+    let fresh = q.request_selected().unwrap();
+    assert_eq!(
+        q.complete(&fresh, load_preview(&store, fresh.clone())),
+        Completion::Ready
+    );
+    // A new store generation invalidates both assets before any new work.
+    assert!(q.bind(2, 4, g + 1, Some(&a), &[&a], pane()));
+    assert!(q.selected().is_none());
+    assert!(q.thumbnail(&a.key).is_none());
+    assert!(!q.in_flight());
 }
 #[test]
 fn malformed_same_revision_unknown_and_terminal_error_never_replay() {
