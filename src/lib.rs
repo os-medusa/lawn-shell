@@ -7,3 +7,5 @@ pub mod gpui_worker;
 
 #[cfg(feature = "gui")]
 pub mod shell_app;
+
+pub mod control_center;
