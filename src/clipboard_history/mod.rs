@@ -15,3 +15,6 @@ pub mod preview_queue;
 
 #[cfg(feature = "native-locale")]
 pub mod picker_time_native;
+
+#[cfg(feature = "gui")]
+pub mod preview_surface;

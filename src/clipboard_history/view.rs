@@ -8,7 +8,10 @@
 //! injection is performed here. Selection/paste effects are semantic only.
 use super::{
     content::{ClipboardEntry, Kind},
+    image_preview::{PreviewBox, PreviewPixels, PreviewRequest},
     picker::{self, PickerAction, PickerKey, PickerState, RowPin, TitleMessage},
+    preview_queue::{Completion, MAX_VISIBLE_ROWS},
+    preview_surface::PreviewSurface,
 };
 use gpui::{
     ClickEvent, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseMoveEvent, Pixels,
@@ -22,13 +25,14 @@ use lawn_toolkit::{
         color_id::ColorId,
         color_provider::ColorProvider,
         controls,
+        icon::ThemeIcon,
         label::{Label, TextAlignment},
         text_field::TextField,
         text_field_view::{Accept as TextFieldAccept, TextFieldEvent, TextFieldView},
         theme::Theme,
     },
 };
-use std::rc::Rc;
+use std::{io, rc::Rc};
 
 pub const WIDTH: f32 = 720.;
 pub const HEIGHT: f32 = 440.;
@@ -49,14 +53,31 @@ pub struct Intent {
     pub action: PickerAction,
 }
 
+/// Local rendered image scope. This is not an authenticated presentation
+/// receipt: the shared owner must prove actual unlocked current configured
+/// LayerShell frame and exact visible rows before requesting a body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageScope {
+    pub frame: u64,
+    pub revision: u64,
+    pub generation: u64,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageInterest {
+    Selected,
+    Visible(usize),
+}
+
 pub struct ClipboardPickerView {
     admitted: Option<u64>,
     editor_frame: Option<u64>,
+    image_painted: Option<ImageScope>,
     last_frame: u64,
     revision: u64,
     generation: u64,
     awaiting: bool,
     entries: Vec<ClipboardEntry>,
+    images: PreviewSurface,
     state: PickerState,
     locale: Locale,
     short_time: ShortTime,
@@ -103,11 +124,13 @@ impl ClipboardPickerView {
         Self {
             admitted: None,
             editor_frame: None,
+            image_painted: None,
             last_frame: 0,
             revision: 0,
             generation: 0,
             awaiting: false,
             entries: Vec::new(),
+            images: PreviewSurface::default(),
             state: PickerState::default(),
             locale,
             short_time,
@@ -120,6 +143,8 @@ impl ClipboardPickerView {
         }
     }
     fn invalidate(&mut self) {
+        self.image_painted = None;
+        self.images.retire_projection();
         if let Some(next) = self.revision.checked_add(1).filter(|n| *n < u64::MAX) {
             self.revision = next;
         } else {
@@ -127,6 +152,7 @@ impl ClipboardPickerView {
             self.admitted = None;
             self.editor_frame = None;
             self.awaiting = false;
+            self.images.revoke();
             self.entries.clear();
             self.state.reset(&[], 0);
         }
@@ -145,6 +171,7 @@ impl ClipboardPickerView {
             return false;
         }
         self.last_frame = frame;
+        self.images.revoke();
         self.editor_frame = None;
         self.invalidate();
         if self.revision == u64::MAX || generation == u64::MAX || !picker::valid_snapshot(entries) {
@@ -180,6 +207,7 @@ impl ClipboardPickerView {
     /// Call on hide, lock, seat/session loss and frame retirement. No private
     /// row metadata survives in this view's admitted state.
     pub fn revoke(&mut self, cx: &mut Context<Self>) {
+        self.images.revoke();
         self.admitted = None;
         self.editor_frame = None;
         self.awaiting = false;
@@ -196,6 +224,119 @@ impl ClipboardPickerView {
         self.focus_dirty = true;
         self.invalidate();
         cx.notify();
+    }
+    /// Current locally rendered scope. Host must separately prove actual
+    /// configured frame/session/seat and visible row geometry before request.
+    pub fn image_scope(&self) -> Option<ImageScope> {
+        let frame = self.admitted?;
+        let scope = ImageScope {
+            frame,
+            revision: self.revision,
+            generation: self.generation,
+        };
+        (!self.awaiting
+            && !self.state.confirming_clear()
+            && self.editor_frame == Some(frame)
+            && self.image_painted == Some(scope))
+        .then_some(scope)
+    }
+    /// No disk or clipboard operation here. Only one exact row request is
+    /// admitted to the existing serial worker. `visible_rows` are projection
+    /// indices from the owner's actual current painted viewport, never all
+    /// history rows. Caller must use the pane's verified physical extent.
+    pub fn request_image(
+        &mut self,
+        scope: ImageScope,
+        visible_rows: &[usize],
+        pane: PreviewBox,
+        interest: ImageInterest,
+        cx: &mut Context<Self>,
+    ) -> Option<PreviewRequest> {
+        if self.image_scope() != Some(scope) {
+            return None;
+        }
+        if visible_rows.len() > MAX_VISIBLE_ROWS
+            || visible_rows.iter().any(|row| {
+                self.state
+                    .rows()
+                    .get(*row)
+                    .and_then(|i| self.entries.get(*i))
+                    .is_none()
+            })
+        {
+            self.images.revoke();
+            if self.images.take_dirty() {
+                cx.notify();
+            }
+            return None;
+        }
+        let selected = self
+            .state
+            .current_index()
+            .and_then(|row| self.state.rows().get(row))
+            .and_then(|index| self.entries.get(*index));
+        let mut visible = Vec::with_capacity(visible_rows.len());
+        for row in visible_rows {
+            visible.push(self.entries.get(*self.state.rows().get(*row)?)?);
+        }
+        let requested = match interest {
+            ImageInterest::Selected => None,
+            ImageInterest::Visible(row) if visible_rows.contains(&row) => {
+                Some(self.entries.get(*self.state.rows().get(row)?)?.key.as_str())
+            }
+            ImageInterest::Visible(_) => {
+                self.images.revoke();
+                if self.images.take_dirty() {
+                    cx.notify();
+                }
+                return None;
+            }
+        };
+        if !self.images.bind(
+            scope.frame,
+            scope.revision,
+            scope.generation,
+            selected,
+            &visible,
+            pane,
+        ) {
+            if self.images.take_dirty() {
+                cx.notify();
+            }
+            return None;
+        }
+        if self.images.take_dirty() {
+            cx.notify();
+        }
+        match interest {
+            ImageInterest::Selected => self.images.request_selected(),
+            ImageInterest::Visible(_) => self.images.request_visible(requested?),
+        }
+    }
+    /// Accept exactly the existing worker's correlated result. Retired
+    /// requests still release the physical slot but never display pixels.
+    pub fn complete_image(
+        &mut self,
+        ticket: &PreviewRequest,
+        result: io::Result<Option<PreviewPixels>>,
+        cx: &mut Context<Self>,
+    ) -> Completion {
+        let outcome = self.images.complete(ticket, result);
+        if self.images.take_dirty() {
+            cx.notify();
+        }
+        outcome
+    }
+    pub fn cancelled_image(
+        &mut self,
+        ticket: &PreviewRequest,
+        cx: &mut Context<Self>,
+    ) -> Completion {
+        let outcome = self.images.cancelled(ticket);
+        if self.images.take_dirty() {
+            cx.notify();
+        }
+        outcome
     }
     fn reveal_selection(&self) {
         if let Some(row) = self.state.current_index() {
@@ -380,6 +521,7 @@ impl Render for ClipboardPickerView {
         let active = self.admitted.is_some() && !self.awaiting && !self.state.confirming_clear();
         let theme = Theme::current(cx).clone();
         self.editor_frame = None;
+        self.image_painted = None;
         self.filter.update(cx, |field, cx| {
             field.field.enabled = active;
             let font = (theme.font_size() * 1.4) as f32;
@@ -413,6 +555,13 @@ impl Render for ClipboardPickerView {
         // The host must separately admit the actual configured visible frame;
         // these local callbacks only witness the rendered view revision.
         self.editor_frame = Some(frame);
+        if active {
+            self.image_painted = Some(ImageScope {
+                frame,
+                revision,
+                generation: self.generation,
+            });
+        }
         let divider = Rgba::from(ColorProvider::current(cx).get(ColorId::Separator));
         let mut list = div()
             .id("clipboard-list")
@@ -464,23 +613,18 @@ impl Render for ClipboardPickerView {
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.row(frame, revision, pin.clone(), cx)
                 }));
-            // TODO: verified image and file icon previews from the authorized
-            // bounded body reader; never resolve user URI metadata as paths.
+            // Only bounded in-memory image rows or fixed generic theme
+            // resources. Never resolve clipboard URI metadata as paths or
+            // inspect the target file to guess its MIME/icon.
             if entry.kind != Kind::Text {
-                item = item.child(
-                    div().w(px(24.)).flex_shrink_0().child(
-                        label(
-                            if entry.kind == Kind::Image {
-                                "▧"
-                            } else {
-                                "▤"
-                            },
-                            selected,
-                            &theme,
-                        )
-                        .element(w, cx),
-                    ),
-                );
+                let graphic = if entry.kind == Kind::Image {
+                    self.images
+                        .thumbnail(frame, revision, self.generation, &entry.key, row)
+                        .unwrap_or_else(|| ThemeIcon::new("image-x-generic", 24.).element(w, cx))
+                } else {
+                    ThemeIcon::new("text-x-generic", 24.).element(w, cx)
+                };
+                item = item.child(div().w(px(24.)).h(px(24.)).flex_shrink_0().child(graphic));
             }
             list = list.child(
                 item.child(
@@ -510,29 +654,44 @@ impl Render for ClipboardPickerView {
                 .and_then(|r| self.state.rows().get(r))
                 .and_then(|i| self.entries.get(*i))
             {
-                let mut detail = Label::new(
-                    picker::detail(entry)
-                        .map(display_text)
-                        .unwrap_or_else(|| i18n::tr("Image preview unavailable")),
-                );
-                detail.set_wrap(true);
-                detail.set_fades_when_disabled(false);
-                detail.set_font_size(theme.font_size());
-                detail.set_font_family(theme.font_family.clone());
-                let text_height = detail.ascent(w, cx) + detail.descent(w, cx);
-                let line_height = detail.size_hint(w, cx).height;
-                let body_height = (f64::from(w.viewport_size().height)
-                    - f64::from(3. * PADDING + HEADER + 1.))
-                .max(0.);
-                let top = ((f64::from(ROW) - text_height) / 2.).round().max(0.);
-                if line_height > 0. {
-                    detail.set_maximum_line_count(
-                        ((body_height - top) / line_height).floor().clamp(1., 128.) as usize,
+                let viewport = w.viewport_size();
+                let body_height =
+                    (f64::from(viewport.height) - f64::from(3. * PADDING + HEADER + 1.)).max(0.);
+                let body_width = (f64::from(viewport.width) - f64::from(2. * PADDING)).max(0.);
+                let left = ((body_width - 1.) / 2.).floor() - f64::from(PADDING);
+                let preview_width = (body_width - left - f64::from(2. * PADDING + 1.)).max(0.);
+                if let Some(image) = self.images.selected(
+                    frame,
+                    revision,
+                    self.generation,
+                    &entry.key,
+                    preview_width,
+                    body_height,
+                ) {
+                    preview = preview.child(image);
+                } else {
+                    let mut detail = Label::new(
+                        picker::detail(entry)
+                            .map(display_text)
+                            .unwrap_or_else(|| i18n::tr("Image preview unavailable")),
                     );
+                    detail.set_wrap(true);
+                    detail.set_fades_when_disabled(false);
+                    detail.set_font_size(theme.font_size());
+                    detail.set_font_family(theme.font_family.clone());
+                    let text_height = detail.ascent(w, cx) + detail.descent(w, cx);
+                    let line_height = detail.size_hint(w, cx).height;
+                    // Use the same actual source body height as the image pane.
+                    let top = ((f64::from(ROW) - text_height) / 2.).round().max(0.);
+                    if line_height > 0. {
+                        detail.set_maximum_line_count(
+                            ((body_height - top) / line_height).floor().clamp(1., 128.) as usize,
+                        );
+                    }
+                    preview = preview
+                        .pt(px(top as f32))
+                        .child(detail.element(w, cx).w_full());
                 }
-                preview = preview
-                    .pt(px(top as f32))
-                    .child(detail.element(w, cx).w_full());
             }
             body = body
                 .child(div().flex_1().min_w_0().overflow_hidden().child(list))
@@ -749,5 +908,116 @@ mod tests {
         visual.update(|w, cx| w.draw(cx).clear(cx));
         visual.simulate_keystrokes("enter");
         assert_eq!(emitted.borrow().len(), 1);
+    }
+    #[cfg(feature = "ui-tests")]
+    #[gpui::test]
+    fn native_verified_clipboard_image_current_view_only(cx: &mut TestAppContext) {
+        use crate::clipboard_history::{
+            content::{ClipboardPayload, DEFAULT_LIMIT},
+            image_preview::load_preview,
+            store::ClipboardStore,
+        };
+        use lawn_toolkit::base::file::TemporaryDirectory;
+        cx.update(lawn_toolkit::ui::init);
+        let tmp = TemporaryDirectory::new().unwrap();
+        let mut store = ClipboardStore::open(tmp.path().join("history"), DEFAULT_LIMIT).unwrap();
+        let mut bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut bytes, 3, 2);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header()
+                .unwrap()
+                .write_image_data(&[110; 18])
+                .unwrap();
+        }
+        let payload: ClipboardPayload = vec![(b"image/png".to_vec(), bytes)];
+        store.add(&payload, Some(1)).unwrap();
+        let entries = store.entries().to_vec();
+        let initial = entries.clone();
+        let generation = store.generation();
+        let (view, visual) = cx.add_window_view(move |w, cx| {
+            let mut v =
+                ClipboardPickerView::new(Locale::new("C"), Rc::new(|_, _| String::new()), w, cx);
+            assert!(v.bind(1, generation, &initial, cx));
+            v
+        });
+        visual.simulate_resize(gpui::size(px(WIDTH), px(HEIGHT)));
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        view.update(visual, |v, cx| {
+            let old = v.image_scope().expect("rendered fixture scope");
+            assert!(v.bind(2, generation, &entries, cx));
+            assert!(v.image_scope().is_none());
+            assert!(
+                v.request_image(
+                    old,
+                    &[0],
+                    PreviewBox::new(336, 363).unwrap(),
+                    ImageInterest::Selected,
+                    cx
+                )
+                .is_none()
+            );
+        });
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        let (scope, request) = view.update(visual, |v, cx| {
+            let scope = v.image_scope().expect("new rendered fixture");
+            let req = v
+                .request_image(
+                    scope,
+                    &[0],
+                    PreviewBox::new(336, 363).unwrap(),
+                    ImageInterest::Selected,
+                    cx,
+                )
+                .unwrap();
+            (scope, req)
+        });
+        let result = load_preview(&store, request.clone()).unwrap();
+        view.update(visual, |v, cx| {
+            assert_eq!(
+                v.complete_image(&request, Ok(result), cx),
+                Completion::Ready
+            )
+        });
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        view.update(visual, |v, cx| {
+            let key = entries[0].key.as_str();
+            assert!(
+                v.images
+                    .selected(
+                        scope.frame,
+                        scope.revision,
+                        scope.generation,
+                        key,
+                        336.,
+                        363.
+                    )
+                    .is_some()
+            );
+            assert!(
+                v.images
+                    .thumbnail(scope.frame, scope.revision, scope.generation, key, 0)
+                    .is_some()
+            );
+            assert_eq!(
+                v.complete_image(&request, Ok(None), cx),
+                Completion::Unrelated
+            );
+            assert!(v.bind(3, generation, &entries, cx));
+            assert!(
+                v.images
+                    .selected(
+                        scope.frame,
+                        scope.revision,
+                        scope.generation,
+                        key,
+                        336.,
+                        363.
+                    )
+                    .is_none()
+            );
+        });
+        visual.update(|w, cx| w.draw(cx).clear(cx));
     }
 }
