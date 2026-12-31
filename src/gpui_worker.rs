@@ -59,35 +59,8 @@ fn signed_epoch_ms(time: SystemTime) -> i64 {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::Duration;
-    #[test]
-    fn display_timestamp_keeps_signed_legacy_epoch_ms() {
-        assert_eq!(
-            signed_epoch_ms(UNIX_EPOCH + Duration::from_millis(1234)),
-            1234
-        );
-        assert_eq!(
-            signed_epoch_ms(UNIX_EPOCH - Duration::from_millis(1234)),
-            -1234
-        );
-    }
-    #[cfg(feature = "ui-tests")]
-    #[gpui::test]
-    async fn worker_and_clock_use_existing_scheduler(cx: &mut gpui::TestAppContext) {
-        let executor = cx.background_executor.clone();
-        let worker = GpuiSerialWorker::new(&executor);
-        let clock = ShellClock::new(&executor);
-        assert_eq!(worker.run(|| 7).await, 7);
-        assert_eq!(clock.now_ms().1, 0);
-        executor.advance_clock(Duration::from_millis(42));
-        assert_eq!(clock.now_ms().1, 42);
-    }
-}
-
 use crate::notification::{
+    cache_image::{ImageRowPin, PinnedNotificationImages},
     coordinator::{Batch, NotificationCoordinator},
     dbus::{Capabilities, Command},
     service::{NotificationService, ServiceError},
@@ -97,8 +70,8 @@ use std::time::Duration;
 /// A foreground consumer for the notification module, not an independent
 /// application loop. The shell's single GPUI host races `wait` with trusted UI
 /// and session observations, then processes the selected wake to completion.
-/// Never race the mutating `apply` with another event: its serial worker owns
-/// the service and the storage fence until completion.
+/// Never race `apply` or `load_images` with another event: their serial
+/// worker owns the service and the storage fence until completion.
 pub struct NotificationLoop {
     service: NotificationService,
     worker: GpuiSerialWorker,
@@ -179,7 +152,43 @@ impl NotificationLoop {
             }
         }
     }
+    /// One exact row image request on the same GPUI serial storage worker.
+    /// The host rechecks the captured presentation epoch and refs on return.
+    pub async fn load_images(
+        &mut self,
+        pin: ImageRowPin,
+    ) -> Result<Option<PinnedNotificationImages>, ServiceError> {
+        self.service.load_images(&self.worker, pin).await
+    }
     pub async fn shutdown(&mut self) -> Result<(), ServiceError> {
         self.service.shutdown().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    #[test]
+    fn display_timestamp_keeps_signed_legacy_epoch_ms() {
+        assert_eq!(
+            signed_epoch_ms(UNIX_EPOCH + Duration::from_millis(1234)),
+            1234
+        );
+        assert_eq!(
+            signed_epoch_ms(UNIX_EPOCH - Duration::from_millis(1234)),
+            -1234
+        );
+    }
+    #[cfg(feature = "ui-tests")]
+    #[gpui::test]
+    async fn worker_and_clock_use_existing_scheduler(cx: &mut gpui::TestAppContext) {
+        let executor = cx.background_executor.clone();
+        let worker = GpuiSerialWorker::new(&executor);
+        let clock = ShellClock::new(&executor);
+        assert_eq!(worker.run(|| 7).await, 7);
+        assert_eq!(clock.now_ms().1, 0);
+        executor.advance_clock(Duration::from_millis(42));
+        assert_eq!(clock.now_ms().1, 42);
     }
 }
