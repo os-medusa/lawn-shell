@@ -130,14 +130,23 @@ jobs:
           export DBUS_SYSTEM_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/no-system-bus"
           cargo +1.100.1 fmt --all --check
 
-          # Production (default normal/build edges, no dev or test features)
-          # must remain Wayland-only. TestPlatform's upstream test-support
-          # explicitly enables gpui/x11; it does not authorize an X backend.
+          # The default normal/build graph must have only the native
+          # Wayland backend. Published gpui-base 1.1.0 enables gpui-fast's
+          # default features, including its empty generic x11 API flag.
+          # That flag is distinct from gpui-fast-platform/x11 and
+          # gpui-fast-linux/x11, which compile the actual X11 backend.
           cargo +1.100.1 tree --locked -e normal,build,features > "$scratch/production-graph.log"
+          cargo +1.100.1 tree --locked -e normal,build,features -i gpui-fast | tee "$scratch/production-gpui-origins.log"
+          cargo +1.100.1 tree --locked -e normal,build,features -i gpui-fast-linux | tee "$scratch/production-linux-origins.log"
           grep -E 'gpui-fast v0[.]1[.]24([[:space:]]|$)' "$scratch/production-graph.log"
           grep -F 'gpui-fast-platform feature "wayland"' "$scratch/production-graph.log"
-          if grep -E '(lawn-shell|lawn-toolkit|gpui-fast|gpui-fast-platform|gpui-fast-linux) feature "(native-frame-presentation|x11|test-support|gpui-test-support|ui-tests)"' "$scratch/production-graph.log"; then
-            echo 'Unexpected opt-in native-frame/X11/test feature in production graph' >&2
+          grep -F 'gpui-fast-linux feature "wayland"' "$scratch/production-graph.log"
+          if grep -E '(gpui-fast-platform|gpui-fast-linux) feature "x11"' "$scratch/production-graph.log"; then
+            echo 'Unexpected native X11 backend feature in production graph' >&2
+            exit 1
+          fi
+          if grep -E '(lawn-shell|lawn-toolkit|gpui-fast|gpui-fast-platform|gpui-fast-linux) feature "(native-frame-presentation|test-support|gpui-test-support|ui-tests)"' "$scratch/production-graph.log"; then
+            echo 'Unexpected opt-in native-frame/test feature in production graph' >&2
             exit 1
           fi
           # Show the exact public Toolkit and stock test graph separately.
