@@ -75,3 +75,38 @@ fn bound_includes_inflight_and_partial_failure_keeps_no_reusable_token() {
     }
     assert!(!q.has_work());
 }
+
+#[test]
+fn exact_transport_lane_revocation_and_abandoned_receipt_survive_terminal_clear() {
+    let mut q = BatchOwner::default();
+    let lane = q.lane(a(1)).unwrap();
+    let first = accepted(&mut q, a(1), 7);
+    let second = accepted(&mut q, a(1), 13);
+    let Take::Ready(dispatch) = q.take(first) else {
+        panic!("first")
+    };
+    assert_eq!(dispatch.lane(), lane);
+    let first_transport = q.start_transport(&dispatch).unwrap();
+    assert!(first_transport.current());
+    assert!(q.start_transport(&dispatch).is_none());
+    assert_eq!(q.finish(dispatch.complete(Ok(()))), Finish::Accepted);
+    assert!(!first_transport.current());
+    let Take::Ready(dispatch) = q.take(second) else {
+        panic!("second")
+    };
+    assert_eq!(dispatch.lane(), lane);
+    let transport = q.start_transport(&dispatch).unwrap();
+    assert!(transport.current());
+    q.clear();
+    assert!(!transport.current());
+    futures_lite::future::block_on(transport.revoked());
+    transport.abandon(dispatch.complete(Err(SubmitError::Unknown)));
+    assert!(q.abandoned());
+    let receipt = q.take_abandoned().unwrap();
+    assert_eq!(receipt.authority(), a(1));
+    assert_eq!(receipt.result(), Err(SubmitError::Unknown));
+    assert!(q.take_abandoned().is_none());
+    assert!(!q.has_work());
+    let new = BatchOwner::default();
+    assert_ne!(new.lane(a(1)), Some(lane));
+}

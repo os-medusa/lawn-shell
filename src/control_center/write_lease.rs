@@ -5,21 +5,15 @@
 //! remote rollback, or claim that cancellation recalls an on-wire method.
 use super::{
     interaction::ControlCenter,
-    observations::{ObservationBook, OwnerPin, WriteTarget},
+    observations::{ObservationBook, OwnerPin, WriteAttempt, WriteTarget},
     wire_client::{Submission, SubmitError},
 };
-use std::{
-    future::Future,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+use std::{future::Future, sync::Arc};
 
 pub(super) struct WriteLease {
     presentation: async_channel::Receiver<()>,
     observation: async_channel::Receiver<()>,
-    possibly_sent: Arc<AtomicBool>,
+    possibly_sent: Arc<WriteAttempt>,
 }
 
 impl WriteLease {
@@ -42,7 +36,7 @@ impl WriteLease {
         !self.presentation.is_closed() && !self.observation.is_closed()
     }
     fn revoked_error(&self) -> SubmitError {
-        if self.possibly_sent.load(Ordering::Acquire) {
+        if self.possibly_sent.possible() {
             SubmitError::UnconfirmedRevoked
         } else {
             SubmitError::RevokedBeforeSend
@@ -54,9 +48,9 @@ impl WriteLease {
         if !self.current() {
             return Err(self.revoked_error());
         }
-        self.possibly_sent
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| SubmitError::UnconfirmedTransport)?;
+        if !self.possibly_sent.mark_possible() {
+            return Err(SubmitError::UnconfirmedTransport);
+        }
         if !self.current() {
             return Err(self.revoked_error());
         }

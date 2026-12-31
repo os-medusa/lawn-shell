@@ -42,6 +42,41 @@ impl ReviewedLevelBatch {
         &self.changes
     }
 }
+/// Opaque local continuation identity. It distinguishes the current
+/// controller incarnation even when external LevelAuthority repeats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LevelLane {
+    owner: u64,
+    authority: LevelAuthority,
+}
+
+/// One exact in-flight adapter cancellation endpoint. No setter or authority
+/// mint. The controller owns the single abandonment receipt mailbox.
+pub(crate) struct OsdTransportLease {
+    pending: Pending,
+    revoked: async_channel::Receiver<()>,
+    abandoned: async_channel::Sender<LevelBatchReceipt>,
+}
+impl OsdTransportLease {
+    pub(crate) fn current(&self) -> bool {
+        !self.revoked.is_closed()
+    }
+    pub(crate) async fn revoked(&self) {
+        let _ = self.revoked.recv().await;
+    }
+    /// If the host drops a prepared transport without explicit abort, the
+    /// exact error receipt goes to its live controller's bounded mailbox.
+    /// A dropped controller has no remaining dispatch authority.
+    pub(crate) fn abandon(&self, receipt: LevelBatchReceipt) {
+        if receipt.pending == self.pending && receipt.result.is_err() {
+            let _ = self.abandoned.try_send(receipt);
+        }
+    }
+}
+struct TransportSlot {
+    cancel: async_channel::Sender<()>,
+    abandoned: async_channel::Receiver<LevelBatchReceipt>,
+}
 /// Exact one-use current FIFO dispatch lease; only the matching existing
 /// verified device/service adapter may submit this typed batch. Consume it
 /// into a separate result receipt, never return it for another send.
@@ -56,6 +91,12 @@ impl LevelBatchDispatch {
     }
     pub fn changes(&self) -> &[LevelChange] {
         &self.changes
+    }
+    pub(crate) fn lane(&self) -> LevelLane {
+        LevelLane {
+            owner: self.pending.ticket.owner,
+            authority: self.pending.authority,
+        }
     }
     /// Result is accepted owner/wire submission only, not hardware readback.
     pub fn complete(self, result: Result<(), SubmitError>) -> LevelBatchReceipt {
@@ -94,6 +135,7 @@ pub(super) struct BatchOwner {
     high: u64,
     queue: VecDeque<Pending>,
     in_flight: Option<Pending>,
+    transport: Option<TransportSlot>,
 }
 impl Default for BatchOwner {
     fn default() -> Self {
@@ -105,6 +147,7 @@ impl Default for BatchOwner {
             high: 0,
             queue: VecDeque::new(),
             in_flight: None,
+            transport: None,
         }
     }
 }
@@ -129,6 +172,44 @@ impl BatchOwner {
     pub(super) fn clear(&mut self) {
         self.queue.clear();
         self.in_flight = None;
+        // Retain the one bounded receipt mailbox after terminal stop so an
+        // abandoned prepared transport can still report its exact outcome.
+        if let Some(slot) = &self.transport {
+            slot.cancel.close();
+        }
+    }
+    pub(super) fn lane(&self, authority: LevelAuthority) -> Option<LevelLane> {
+        self.usable().then_some(LevelLane {
+            owner: self.instance,
+            authority,
+        })
+    }
+    pub(super) fn abandoned(&self) -> bool {
+        self.transport
+            .as_ref()
+            .is_some_and(|slot| !slot.abandoned.is_empty())
+    }
+    pub(super) fn take_abandoned(&mut self) -> Option<LevelBatchReceipt> {
+        self.transport.as_ref()?.abandoned.try_recv().ok()
+    }
+    pub(super) fn start_transport(
+        &mut self,
+        dispatch: &LevelBatchDispatch,
+    ) -> Option<OsdTransportLease> {
+        if !self.dispatch_current(dispatch) || self.transport.is_some() {
+            return None;
+        }
+        let (cancel, revoked) = async_channel::bounded(1);
+        let (abandoned, inbox) = async_channel::bounded(1);
+        self.transport = Some(TransportSlot {
+            cancel,
+            abandoned: inbox,
+        });
+        Some(OsdTransportLease {
+            pending: dispatch.pending,
+            revoked,
+            abandoned,
+        })
     }
     /// Reserve a never reused ticket, but do not publish into accepted FIFO
     /// until the caller's exact owner queue explicitly accepts it.
@@ -181,7 +262,7 @@ impl BatchOwner {
         })
     }
     pub(super) fn dispatch_current(&self, dispatch: &LevelBatchDispatch) -> bool {
-        self.in_flight == Some(dispatch.pending)
+        self.in_flight == Some(dispatch.pending) && !self.abandoned()
     }
     pub(super) fn receipt_current(&self, receipt: &LevelBatchReceipt) -> bool {
         self.in_flight == Some(receipt.pending)
@@ -191,6 +272,9 @@ impl BatchOwner {
             return Finish::Stale;
         }
         self.in_flight = None;
+        if let Some(slot) = self.transport.take() {
+            slot.cancel.close();
+        }
         if receipt.result.is_ok() {
             Finish::Accepted
         } else {

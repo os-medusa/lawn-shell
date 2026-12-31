@@ -11,6 +11,7 @@
 pub use super::level_batch::{
     LevelBatchDispatch, LevelBatchReceipt, MAX_BATCHES, ReviewedLevelBatch,
 };
+pub(crate) use super::level_batch::{LevelLane, OsdTransportLease};
 use super::{
     dbus::{Command, OsdBus},
     level_batch::{BatchOwner, Finish, Take},
@@ -117,6 +118,7 @@ impl Core {
     fn active_authority(&self, gate: &impl Gate) -> Option<LevelAuthority> {
         let p = self.authority()?;
         (gate.live()
+            && !self.batches.abandoned()
             && self.phase
                 == Phase::Active {
                     admission: p.admission,
@@ -412,7 +414,7 @@ impl OsdController {
         &self.core.model
     }
     pub fn is_stopped(&self) -> bool {
-        self.core.phase == Phase::Stopped
+        self.core.phase == Phase::Stopped || self.core.batches.abandoned()
     }
     /// False means that this exact lease has stopped (or was already
     /// terminal), not a successful update. On replacement the caller must
@@ -441,7 +443,9 @@ impl OsdController {
         }
     }
     pub fn tick(&mut self, now: u64) -> bool {
-        if matches!(self.core.phase, Phase::Active { .. }) && !self.bus.is_active() {
+        if (self.core.phase != Phase::Stopped && self.core.batches.abandoned())
+            || (matches!(self.core.phase, Phase::Active { .. }) && !self.bus.is_active())
+        {
             self.core.stop(&self.bus);
             true
         } else {
@@ -455,6 +459,10 @@ impl OsdController {
         self.core.stop(&self.bus)
     }
     fn ready(&mut self) -> Result<(), Turn> {
+        if self.core.batches.abandoned() {
+            self.core.stop(&self.bus);
+            return Err(Turn::Stopped(Reject::Unconfirmed));
+        }
         match self.core.phase {
             Phase::Inactive => Err(Turn::Idle),
             Phase::Stopped => Err(Turn::Stopped(Reject::Inactive)),
@@ -543,6 +551,33 @@ impl OsdController {
         current: Option<LevelAuthority>,
     ) -> bool {
         self.core.dispatch_current(&self.bus, dispatch, current)
+    }
+    /// Exact current local controller lane, not service authority.
+    pub(crate) fn transport_lane(&self, current: Option<LevelAuthority>) -> Option<LevelLane> {
+        let authority = self.core.active_authority(&self.bus)?;
+        (Some(authority) == current)
+            .then(|| self.core.batches.lane(authority))
+            .flatten()
+    }
+    /// One cancellation endpoint for the actual current taken dispatch.
+    pub(crate) fn prepare_transport(
+        &mut self,
+        dispatch: &LevelBatchDispatch,
+        current: Option<LevelAuthority>,
+    ) -> Option<OsdTransportLease> {
+        if !self.dispatch_current(dispatch, current) {
+            return None;
+        }
+        self.core.batches.start_transport(dispatch)
+    }
+    /// An abandoned prepared adapter contributes exactly one terminal local
+    /// failure receipt. Stop before returning it for host reporting; this
+    /// receipt is already retired, never pass it through another send.
+    /// The caller drains this during its existing event-loop completion/tick.
+    pub fn reap_abandoned_transport(&mut self) -> Option<LevelBatchReceipt> {
+        let receipt = self.core.batches.take_abandoned()?;
+        self.core.stop(&self.bus);
+        Some(receipt)
     }
     /// Consume one exact terminal owner/wire receipt, not device readback.
     /// Any failure after local acceptance retires dependent batches and lease.

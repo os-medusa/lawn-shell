@@ -236,6 +236,7 @@ pub(super) enum WriteTarget {
     Appearance,
     Privacy(PrivacyDevice),
     Brightness,
+    KeyboardBrightness,
     Media,
 }
 #[cfg(feature = "dbus")]
@@ -245,6 +246,7 @@ impl WriteTarget {
             Self::Appearance => Domain::Appearance,
             Self::Privacy(_) => Domain::Privacy,
             Self::Brightness => Domain::Brightness,
+            Self::KeyboardBrightness => Domain::KeyboardBrightness,
             Self::Media => Domain::Media,
         }
     }
@@ -252,6 +254,7 @@ impl WriteTarget {
         match (self, update) {
             (Self::Appearance, Update::Appearance(_))
             | (Self::Brightness, Update::Brightness(_))
+            | (Self::KeyboardBrightness, Update::KeyboardBrightness(_))
             | (Self::Media, Update::Media(_)) => true,
             (Self::Privacy(expected), Update::PrivacyChanged { device, .. }) => expected == *device,
             (Self::Privacy(PrivacyDevice::Camera), Update::PrivacyMarkers { camera, .. }) => {
@@ -266,11 +269,48 @@ impl WriteTarget {
     }
 }
 #[cfg(feature = "dbus")]
+use crate::osd::controller::LevelLane;
+/// Per-attempt local transport boundary; accepted means actual no-reply send
+/// returned success, not physical value or method execution confirmation.
+#[cfg(feature = "dbus")]
+#[derive(Default)]
+pub(super) struct WriteAttempt(std::sync::atomic::AtomicU8);
+#[cfg(feature = "dbus")]
+impl WriteAttempt {
+    pub(super) fn mark_possible(&self) -> bool {
+        self.0
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+    pub(super) fn possible(&self) -> bool {
+        self.0.load(Ordering::Acquire) != 0
+    }
+    pub(super) fn mark_accepted(&self) -> bool {
+        self.0
+            .compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+    fn accepted(&self) -> bool {
+        self.0.load(Ordering::Acquire) == 2
+    }
+}
+#[cfg(feature = "dbus")]
+type ObservedWrite = (async_channel::Receiver<()>, std::sync::Arc<WriteAttempt>);
+#[cfg(feature = "dbus")]
 struct WriteSlot {
     target: WriteTarget,
+    stamp: OwnerRevision,
+    lane: Option<LevelLane>,
+    inherited: bool,
     refreshed: bool,
     cancel: async_channel::Sender<()>,
-    attempted: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    attempt: std::sync::Arc<WriteAttempt>,
+}
+#[cfg(feature = "dbus")]
+impl WriteSlot {
+    fn unobserved(&self) -> bool {
+        !self.refreshed && (self.inherited || self.attempt.possible())
+    }
 }
 #[derive(Default)]
 struct Slot {
@@ -473,49 +513,95 @@ impl ObservationBook {
         slot.read_cancel = Some(cancel);
         Some(ReadLease { ticket, revoked })
     }
-    /// Shared OSD must not submit a level while the same domain has a
-    /// CC write in progress or awaiting a relevant confirmed observation.
-    /// This is an exclusion fence only; it mints no OSD dispatch authority.
+    /// Shared current observation excludes CC while either writer still
+    /// owns a local grant or possibly sent an affected unobserved value.
     #[cfg(feature = "dbus")]
     pub(super) fn cc_write_ready(&self, owner: OwnerPin) -> bool {
         self.owner_revision(owner).is_some()
             && self.slots[owner.domain.index()]
                 .write
                 .as_ref()
-                .is_none_or(|old| {
-                    old.cancel.receiver_count() == 0
-                        && (old.refreshed || !old.attempted.load(Ordering::Acquire))
-                })
+                .is_none_or(|old| old.cancel.receiver_count() == 0 && !old.unobserved())
     }
-    /// Only an existing reviewed action may use this local cancellation
-    /// endpoint. A domain supports one foreground CC write at a time.
+    /// Only an existing reviewed CC action may mint this local endpoint.
     #[cfg(feature = "dbus")]
     pub(super) fn start_write(
         &mut self,
         owner: OwnerPin,
         target: WriteTarget,
-    ) -> Option<(
-        async_channel::Receiver<()>,
-        std::sync::Arc<std::sync::atomic::AtomicBool>,
-    )> {
-        use std::sync::{Arc, atomic::AtomicBool};
-        // A possibly transmitted write may never be resubmitted from the
-        // previous settled observation. After local grant retirement require
-        // a fresh authentic affected-value signal/read and explicit review.
-        // This is not proof that the earlier remote method finished.
+    ) -> Option<ObservedWrite> {
         if owner.domain != target.domain() || !self.cc_write_ready(owner) {
             return None;
         }
+        self.install_write(owner, target, None, false)
+    }
+    /// OSD's established FIFO may continue a successfully submitted local
+    /// step from the same exact controller lane and service observation.
+    /// Never allow a new lane, uncertain step, or CC caller to inherit it.
+    #[cfg(feature = "dbus")]
+    pub(super) fn osd_write_ready(&self, owner: OwnerPin, lane: LevelLane) -> bool {
+        if !matches!(
+            owner.domain,
+            Domain::Brightness | Domain::KeyboardBrightness
+        ) {
+            return false;
+        }
+        let Some(stamp) = self.owner_revision(owner) else {
+            return false;
+        };
+        self.slots[owner.domain.index()]
+            .write
+            .as_ref()
+            .is_none_or(|old| {
+                old.cancel.receiver_count() == 0
+                    && (!old.unobserved()
+                        || (old.lane == Some(lane) && old.stamp == stamp && old.attempt.accepted()))
+            })
+    }
+    #[cfg(feature = "dbus")]
+    pub(super) fn start_osd_write(
+        &mut self,
+        owner: OwnerPin,
+        lane: LevelLane,
+    ) -> Option<ObservedWrite> {
+        if !self.osd_write_ready(owner, lane) {
+            return None;
+        }
+        let target = match owner.domain {
+            Domain::Brightness => WriteTarget::Brightness,
+            Domain::KeyboardBrightness => WriteTarget::KeyboardBrightness,
+            _ => return None,
+        };
+        // Preserve outstanding cumulative effect across rapid same-lane
+        // steps, including a subsequent cancelled-before-send attempt.
+        let inherited = self.slots[owner.domain.index()]
+            .write
+            .as_ref()
+            .is_some_and(WriteSlot::unobserved);
+        self.install_write(owner, target, Some(lane), inherited)
+    }
+    #[cfg(feature = "dbus")]
+    fn install_write(
+        &mut self,
+        owner: OwnerPin,
+        target: WriteTarget,
+        lane: Option<LevelLane>,
+        inherited: bool,
+    ) -> Option<ObservedWrite> {
+        let stamp = self.owner_revision(owner)?;
         let slot = &mut self.slots[owner.domain.index()];
         let (cancel, recv) = async_channel::bounded(1);
-        let attempted = Arc::new(AtomicBool::new(false));
+        let attempt = std::sync::Arc::new(WriteAttempt::default());
         slot.write = Some(WriteSlot {
             target,
+            stamp,
+            lane,
+            inherited,
             refreshed: false,
             cancel,
-            attempted: attempted.clone(),
+            attempt: attempt.clone(),
         });
-        Some((recv, attempted))
+        Some((recv, attempt))
     }
     /// Retire a cancelled/timed-out exact pending read as unknown. An
     /// older ticket cannot erase the replacement owner's or newer signal's
@@ -564,7 +650,7 @@ impl ObservationBook {
         let refresh_write = self.slots[domain.index()]
             .write
             .as_ref()
-            .is_some_and(|w| w.attempted.load(Ordering::Acquire) && w.target.observed_by(&update));
+            .is_some_and(|w| w.unobserved() && w.target.observed_by(&update));
         let mut candidate = self.state.clone();
         update.apply(&mut candidate);
         if let Err(e) = candidate.validate() {
