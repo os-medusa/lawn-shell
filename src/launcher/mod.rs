@@ -23,3 +23,5 @@ pub mod cell_motion;
 pub mod motion;
 
 pub mod locale;
+
+pub mod wheel;

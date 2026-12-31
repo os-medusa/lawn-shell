@@ -203,3 +203,9 @@ Toolkit Locale/Collator semantics as lawn-launcher
 `543924e46a8a50b5faa59fe6758534d07fefe81b` `src/catalog.rs::{contains,locale}`.
 The host supplies language explicitly; no environment reads or new registry
 owner or dependency.
+
+Launcher local wheel proposal follows lawn-launcher
+`543924e46a8a50b5faa59fe6758534d07fefe81b`, `src/ui.rs::wheel` GPUI value120
+normalization and `src/motion.rs::wheel` source 120-unit accumulation/settle.
+Exact current view/scope pin, one pending target until newer observed frame,
+no native input receipt, launch, actual capture or process.
