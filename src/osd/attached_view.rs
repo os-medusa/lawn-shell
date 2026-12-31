@@ -441,9 +441,16 @@ pub fn attached_content(
     w: &Window,
     cx: &App,
 ) -> Option<AnyElement> {
-    let result = build_attached_content(current, snapshot, input.clone(), dispatch, w, cx);
+    let result = build_attached_content(
+        current.clone(),
+        snapshot,
+        input.clone(),
+        dispatch,
+        w,
+        cx,
+    );
     if result.is_none() {
-        input.borrow_mut().invalidate();
+        input.borrow_mut().reject_binding(current(), snapshot.pin);
     }
     result
 }
@@ -472,7 +479,6 @@ fn build_attached_content(
         || snapshot.size != (MODULE_WIDTH, expected_height)
         || !(32..=512).contains(&expected_height)
     {
-        input.borrow_mut().invalidate();
         return None;
     }
     let theme = Theme::current(cx);
@@ -485,7 +491,11 @@ fn build_attached_content(
         .overflow_hidden()
         .debug_selector(|| "osd-attached-content".into());
     if snapshot.kind == Kind::KeyboardLayout {
-        input.borrow_mut().invalidate();
+        let live = current();
+        if live != Some(pin) {
+            return None;
+        }
+        input.borrow_mut().reject_binding(live, pin);
         if snapshot.accepts_input || snapshot.slider_enabled {
             return None;
         }
