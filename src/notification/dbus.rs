@@ -430,17 +430,43 @@ impl NotificationBus {
     pub fn is_connected(&self) -> bool {
         !self.connection.is_closed() && !self.inbox.receiver.is_closed()
     }
+    fn can_receive_commands(&self) -> bool {
+        if !self.is_connected() {
+            self.inbox.deactivate();
+            return false;
+        }
+        self.inbox.ready.load(Ordering::Acquire)
+    }
     /// Call at most QUEUE_CAPACITY times per UI tick; bounded queue preserves
     /// event-loop fairness. A closed connection invalidates pending commands.
     pub fn try_command(&self) -> Option<Command> {
-        if !self.is_connected() {
-            self.inbox.deactivate();
+        if !self.can_receive_commands() {
             return None;
         }
-        if !self.inbox.ready.load(Ordering::Acquire) {
+        let command = self.inbox.receiver.try_recv().ok()?;
+        self.can_receive_commands().then_some(command)
+    }
+    /// Wait for work without polling. The single foreground consumer may
+    /// race this future with its timer; cancellation before readiness does
+    /// not dequeue a command. Once a command is received, no further await
+    /// can strand it. Disconnection/deactivation wakes the wait and rejects
+    /// queued work; periodic UI heartbeats remain useful for other state.
+    pub async fn recv_command(&self) -> Option<Command> {
+        if !self.can_receive_commands() {
             return None;
         }
-        self.inbox.receiver.try_recv().ok()
+        let command =
+            futures_lite::future::race(async { self.inbox.receiver.recv().await.ok() }, async {
+                self.connection.closed().await;
+                None
+            })
+            .await;
+        // Even if the receive and disconnect become ready together, a stale
+        // command must not escape into the foreground application state.
+        if !self.can_receive_commands() {
+            return None;
+        }
+        command
     }
     /// Emit after applying the state transition, in the same ordered UI event
     /// batch. Never signal historical rows or a guessed/replayed action.

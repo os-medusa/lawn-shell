@@ -354,3 +354,134 @@ fn isolated_bus_conflict_rolls_both_names_back() {
             .unwrap();
     });
 }
+
+#[cfg(feature = "dbus-tests")]
+async fn isolated_bridge() -> (NotificationBus, WireServer, Connection) {
+    use zbus::{Guid, connection::socket::Channel};
+    let (wire, inbox) = bridge(Capabilities::default());
+    let (a, b) = Channel::pair();
+    let guid = Guid::generate();
+    let server = Builder::authenticated_socket(a, guid.clone())
+        .unwrap()
+        .p2p()
+        .unique_name(":1.60")
+        .unwrap()
+        .serve_at(PATH, wire.clone())
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let peer = Builder::authenticated_socket(b, guid)
+        .unwrap()
+        .p2p()
+        .unique_name(":1.61")
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    (
+        NotificationBus {
+            connection: server,
+            inbox,
+        },
+        wire,
+        peer,
+    )
+}
+
+#[cfg(feature = "dbus-tests")]
+#[test]
+fn async_recv_wakes_and_cancelled_waiter_does_not_consume() {
+    block_on(async {
+        let (bus, wire, _peer) = isolated_bridge().await;
+        assert!(bus.recv_command().await.is_none());
+        bus.activate().unwrap();
+        let mut pending = std::pin::pin!(bus.recv_command());
+        assert!(
+            futures_lite::future::poll_once(pending.as_mut())
+                .await
+                .is_none()
+        );
+        let (reply, _receive) = async_channel::bounded(1);
+        wire.enqueue(Command::Close {
+            sender: ":1.61".into(),
+            id: 100,
+            reply,
+        })
+        .unwrap();
+        assert!(matches!(
+            pending.await,
+            Some(Command::Close { id: 100, .. })
+        ));
+        // A timeout wins after registering a pending receive and a message arrives,
+        // but before the receiver is polled again. The message remains in FIFO.
+        {
+            let mut waiting = std::pin::pin!(bus.recv_command());
+            assert!(
+                futures_lite::future::poll_once(waiting.as_mut())
+                    .await
+                    .is_none()
+            );
+            let (reply, _receive) = async_channel::bounded(1);
+            wire.enqueue(Command::Close {
+                sender: ":1.61".into(),
+                id: 101,
+                reply,
+            })
+            .unwrap();
+        }
+        assert!(matches!(
+            bus.recv_command().await,
+            Some(Command::Close { id: 101, .. })
+        ));
+        assert!(bus.try_command().is_none());
+    });
+}
+
+#[cfg(feature = "dbus-tests")]
+#[test]
+fn async_recv_rejects_deactivation_and_connection_close() {
+    block_on(async {
+        let (bus, wire, _peer) = isolated_bridge().await;
+        bus.activate().unwrap();
+        let mut pending = std::pin::pin!(bus.recv_command());
+        assert!(
+            futures_lite::future::poll_once(pending.as_mut())
+                .await
+                .is_none()
+        );
+        let (reply, receive) = async_channel::bounded(1);
+        wire.enqueue(Command::Close {
+            sender: ":1.61".into(),
+            id: 100,
+            reply,
+        })
+        .unwrap();
+        bus.inbox.deactivate();
+        assert!(pending.await.is_none());
+        assert!(receive.recv().await.is_err());
+        assert!(bus.recv_command().await.is_none());
+        assert!(bus.try_command().is_none());
+
+        let (bus, wire, _peer) = isolated_bridge().await;
+        bus.activate().unwrap();
+        let mut pending = std::pin::pin!(bus.recv_command());
+        assert!(
+            futures_lite::future::poll_once(pending.as_mut())
+                .await
+                .is_none()
+        );
+        bus.connection.clone().close().await.unwrap();
+        assert!(pending.await.is_none());
+        assert!(!bus.is_connected());
+        assert!(bus.recv_command().await.is_none());
+        assert!(
+            wire.enqueue(Command::Close {
+                sender: ":1.61".into(),
+                id: 101,
+                reply: async_channel::bounded(1).0
+            })
+            .is_err()
+        );
+    });
+}
