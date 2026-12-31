@@ -860,14 +860,10 @@ impl LauncherView {
         self.search_observed = Some(frame.clone());
         self.search_active = true;
         self.search_revoked = false;
-        if self
-            .search_blocked
-            .as_ref()
-            .is_some_and(|blocked| {
-                blocked.frame() != &frame
-                    || (matches!(blocked, SearchBlock::LocalDrag(_)) && !cx.has_active_drag())
-            })
-        {
+        if self.search_blocked.as_ref().is_some_and(|blocked| {
+            blocked.frame() != &frame
+                || (matches!(blocked, SearchBlock::LocalDrag(_)) && !cx.has_active_drag())
+        }) {
             self.search_blocked = None;
         }
         if frame.scope == SearchScope::Covered {
@@ -985,16 +981,13 @@ impl LauncherView {
                     && bridge.borrow().editor_value(&frame).as_deref() == Some(value.as_str())
                 {
                     if self.search_pending.is_some()
-                        && self
-                            .search_blocked
-                            .as_ref()
-                            .is_some_and(|blocked| {
-                                blocked.frame() == &frame
-                                    && matches!(
-                                        blocked,
-                                        SearchBlock::LocalDrag(_) | SearchBlock::Input(_)
-                                    )
-                            })
+                        && self.search_blocked.as_ref().is_some_and(|blocked| {
+                            blocked.frame() == &frame
+                                && matches!(
+                                    blocked,
+                                    SearchBlock::LocalDrag(_) | SearchBlock::Input(_)
+                                )
+                        })
                         && !cx.has_active_drag()
                     {
                         self.search_blocked = None;
