@@ -1065,6 +1065,15 @@ pub fn centre_panel_with_thumbnails(
         .flex_col()
         .gap(px(8.))
         .p(px(12.))
+        .on_key_down(move |event, _, cx| {
+            if event.keystroke.key == "escape"
+                && !event.keystroke.modifiers.modified()
+                && !event.is_held
+            {
+                cx.stop_propagation();
+                dispatch(centre_intent(frame, generation, CentreOp::Close), cx);
+            }
+        })
         .child(header)
         .child(dnd)
         .child(list)
@@ -1674,6 +1683,45 @@ mod native_peek_tests {
                 cx,
             )
         }
+    }
+    #[gpui::test]
+    fn focused_centre_escape_emits_exact_close_intent(cx: &mut TestAppContext) {
+        cx.update(lawn_toolkit::ui::init);
+        let emitted = Rc::new(RefCell::new(Vec::new()));
+        let capture = emitted.clone();
+        let (_, visual) = cx.add_window_view(move |_, _| PeekFixture {
+            notes: vec![Notification {
+                app_name: "Fixture".into(),
+                summary: "Offline".into(),
+                ..Default::default()
+            }],
+            expanded: BTreeSet::new(),
+            emitted: capture,
+        });
+        visual.simulate_accessibility_activation();
+        visual.update(|w, cx| {
+            w.draw(cx).clear(cx);
+            w.focus_next(cx);
+            assert!(w.focused(cx).is_some(), "synthetic center must have focus");
+            w.draw(cx).clear(cx);
+        });
+        visual.simulate_keystrokes("shift-escape");
+        assert!(emitted.borrow().is_empty());
+        visual.simulate_keystrokes("escape");
+        assert_eq!(
+            emitted.borrow().as_slice(),
+            &[centre_intent(
+                FramePin {
+                    admission: Admission {
+                        session_epoch: 1,
+                        output_epoch: 2,
+                    },
+                    frame_epoch: 3,
+                },
+                1,
+                CentreOp::Close
+            )]
+        );
     }
     #[gpui::test]
     fn collapsed_centre_peek_is_two_real_decorative_layers(cx: &mut TestAppContext) {
