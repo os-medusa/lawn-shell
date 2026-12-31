@@ -3,8 +3,8 @@
 //! 543924e46a8a50b5faa59fe6758534d07fefe81b, ui.rs render/category_button/tile,
 //! metrics.rs. This view only emits local, frame-pinned intents. It neither
 //! opens a window nor claims native admission, and does not launch anything.
-//! Current placeholder icons are stock embedded glyphs; verified installed
-//! icon/preview resolution and native drag/menu/activation are later bindings.
+//! Current verified icon references share Toolkit theme lookup; unknown entries
+//! use stock embedded glyphs. Native drag/menu/activation remain later bindings.
 use super::{
     folder::{self, BoxF, FolderGeometry},
     indicator::IndicatorGeometry,
@@ -12,6 +12,7 @@ use super::{
     metrics::{Margins, Metrics, Rect, pages_for},
     model::{Model, Row},
 };
+use crate::application_icons::{self, DisplayIcons};
 use gpui::{
     App, AppContext, Context, Div, Entity, InteractiveElement, IntoElement, ParentElement, Render,
     StatefulInteractiveElement, Styled, Subscription, Window, div, px,
@@ -23,7 +24,7 @@ use lawn_toolkit::ui::{
     label::Label,
     theme::Theme,
 };
-use std::rc::Rc;
+use std::{rc::Rc, sync::Arc};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Style {
@@ -69,6 +70,7 @@ pub struct Snapshot {
     pub selected: Option<String>,
     pub catalog_ready: bool,
     folder: Option<FolderSnapshot>,
+    icons: Option<Arc<DisplayIcons>>,
 }
 impl Snapshot {
     pub fn from_model(
@@ -94,7 +96,15 @@ impl Snapshot {
             selected,
             catalog_ready,
             folder: None,
+            icons: None,
         }
+    }
+    /// Host supplies the shared current verified catalog icon snapshot.
+    /// A mismatched catalog or unavailable projection gets stock glyphs.
+    pub fn with_display_icons(mut self, icons: Arc<DisplayIcons>) -> Self {
+        self.icons =
+            (self.catalog_ready && icons.generation() == self.pin.catalog).then_some(icons);
+        self
     }
     /// The host supplies the exact open folder and selection in its current
     /// projection. An unknown or disappeared folder stays modal but inert until
@@ -231,6 +241,64 @@ impl LauncherView {
         }
     }
 }
+fn leaf_icon(s: &Snapshot, row: &Row, size: i32, w: &mut Window, cx: &App) -> gpui::AnyElement {
+    let icon = s
+        .icons
+        .as_ref()
+        .and_then(|icons| icons.launcher(s.pin.catalog, &row.id, &row.icon));
+    application_icons::element(icon, s.pin.catalog, size.max(1) as u32, "info", w, cx)
+}
+// Source cell_motion.rs preview_slot: a 3x3 grid with 12% padding,
+// rounded 4% gap and floor child size. No image/identity lookup in geometry.
+fn preview_slot(size: f64, index: usize) -> Option<BoxF> {
+    if index >= 9 || !size.is_finite() || size <= 0. {
+        return None;
+    }
+    let pad = super::indicator::round(size * 0.12);
+    let gap = super::indicator::round(size * 0.04).max(1.);
+    let icon = ((size - 2. * pad - 2. * gap) / 3.).floor();
+    (icon > 0.).then(|| {
+        BoxF::new(
+            pad + (index % 3) as f64 * (icon + gap),
+            pad + (index / 3) as f64 * (icon + gap),
+            icon,
+            icon,
+        )
+    })
+}
+fn row_icon(s: &Snapshot, row: &Row, size: i32, w: &mut Window, cx: &App) -> gpui::AnyElement {
+    if !row.is_folder() {
+        return leaf_icon(s, row, size, w, cx);
+    }
+    let size = f64::from(size.max(1));
+    let theme = Theme::current(cx);
+    let mut plate = div()
+        .relative()
+        .size(px(size as f32))
+        .rounded(px((size * 0.22 + 0.5).floor() as f32))
+        .bg(gpui::Rgba::from(theme.second_background));
+    let mut count = 0;
+    for (index, child) in row.children.iter().take(9).enumerate() {
+        if child.is_folder() {
+            continue;
+        }
+        if let Some(slot) = preview_slot(size, index) {
+            count += 1;
+            plate = plate.child(place(div(), box_rect(slot)).child(leaf_icon(
+                s,
+                child,
+                slot.w as i32,
+                w,
+                cx,
+            )));
+        }
+    }
+    if count == 0 {
+        Icon::new("folder", size).element(cx)
+    } else {
+        plate.into_any_element()
+    }
+}
 fn box_rect(b: BoxF) -> Rect {
     Rect::new(
         b.x.round() as i32,
@@ -253,7 +321,7 @@ fn folder_geometry(m: &Metrics, count: usize, w: &Window, cx: &App) -> FolderGeo
     FolderGeometry::new(m, count, (folder::name_height(m) - a - d) / 2. + a)
 }
 impl LauncherView {
-    fn render_folder(&self, m: &Metrics, window: &Window, cx: &App) -> Div {
+    fn render_folder(&self, m: &Metrics, window: &mut Window, cx: &App) -> Div {
         let s = &self.snapshot;
         let theme = Theme::current(cx);
         let mut root = div()
@@ -264,7 +332,6 @@ impl LauncherView {
         // Source keeps the root grid visible, but its input is not current.
         // This decorative copy has no controls, focus, click or drag handlers.
         for (index, row) in s.page_rows(m).iter().enumerate() {
-            let glyph = if row.is_folder() { "folder" } else { "info" };
             root = root.child(
                 place(div(), m.cell_rect(index))
                     .flex()
@@ -272,7 +339,7 @@ impl LauncherView {
                     .items_center()
                     .justify_center()
                     .gap(px(m.cell_spacing.max(0) as f32))
-                    .child(Icon::new(glyph, f64::from(m.icon_size.max(1))).element(cx))
+                    .child(row_icon(s, row, m.icon_size, window, cx))
                     .child(label(&row.name, window, cx)),
             );
         }
@@ -365,7 +432,7 @@ impl LauncherView {
                 .gap(px(m.cell_spacing.max(0) as f32))
                 .accessibility_label(child.name.clone())
                 .aria_selected(f.selected.as_ref() == Some(&app))
-                .child(Icon::new("info", f64::from(m.icon_size.max(1))).element(cx))
+                .child(leaf_icon(s, child, m.icon_size, window, cx))
                 .child(label(&child.name, window, cx))
                 .on_click(move |_, _, cx| {
                     emit(
@@ -539,7 +606,6 @@ impl Render for LauncherView {
                 };
                 let title = clip(&row.name, 512).to_string();
                 let badge = row.new_installed;
-                let glyph = if row.is_folder() { "folder" } else { "info" };
                 let mut tile = controls::Button::new(format!("launcher-tile-{}", row.id))
                     .flex()
                     .flex_col()
@@ -549,7 +615,7 @@ impl Render for LauncherView {
                     .size_full()
                     .accessibility_label(title.clone())
                     .aria_selected(s.selected.as_ref() == Some(&row.id))
-                    .child(Icon::new(glyph, f64::from(m.icon_size.max(1))).element(cx))
+                    .child(row_icon(s, row, m.icon_size, window, cx))
                     .child(label(&title, window, cx))
                     .on_click(move |_, _, cx| {
                         emit(
@@ -817,5 +883,72 @@ mod tests {
                 operation: Op::CloseFolder(folder)
             })
         );
+    }
+    #[test]
+    fn source_folder_preview_geometry_and_exact_icon_snapshot() {
+        use crate::application_catalog::{Catalog, Record, Stamp};
+        use crate::launcher::launch::EntryKind;
+        let first = preview_slot(100., 0).unwrap();
+        let last = preview_slot(100., 8).unwrap();
+        assert_eq!(first, BoxF::new(12., 12., 22., 22.));
+        assert_eq!(last, BoxF::new(64., 64., 22., 22.));
+        assert!(preview_slot(100., 9).is_none());
+        let mut model = Model::new(Layout::default());
+        let app = InstalledApp {
+            id: "source".into(),
+            name: "Fixture".into(),
+            icon: "fixture-icon".into(),
+            ..Default::default()
+        };
+        model.reconcile(vec![app.clone()]);
+        let mut catalog = Catalog::default();
+        assert!(catalog.begin(1));
+        assert!(catalog.replace(
+            Stamp {
+                owner: 1,
+                revision: 1
+            },
+            vec![Record {
+                app,
+                kind: EntryKind::Desktop,
+                launcher_visible: true,
+                dock_id: None,
+                notification: None
+            }]
+        ));
+        let icons = Arc::new(catalog.current().unwrap().display_icons());
+        let pin = ViewPin {
+            context: ContextPin {
+                authority: 1,
+                session: 1,
+                output: 1,
+            },
+            context_revision: 1,
+            catalog: catalog.generation(),
+            frame: 1,
+        };
+        let current = Snapshot::from_model(pin, Style::Classic, &model, 0, None, true)
+            .with_display_icons(icons.clone());
+        assert!(
+            current
+                .icons
+                .as_ref()
+                .unwrap()
+                .launcher(pin.catalog, "source", "fixture-icon")
+                .is_some()
+        );
+        let stale = Snapshot::from_model(
+            ViewPin {
+                catalog: pin.catalog + 1,
+                ..pin
+            },
+            Style::Classic,
+            &model,
+            0,
+            None,
+            true,
+        )
+        .with_display_icons(icons);
+        assert!(stale.icons.is_none());
     }
 }

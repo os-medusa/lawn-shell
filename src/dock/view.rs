@@ -6,6 +6,7 @@ use super::{
     model::{Intent, Operation, Projection},
     presentation::{Direction, DockMetrics, DockOptions, Visibility, fixed_reservation},
 };
+use crate::application_icons::{self, DisplayIcons, IconRef};
 use gpui::{
     App, Bounds, DisplayId, Div, InteractiveElement, ParentElement, Styled, Window,
     WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div,
@@ -73,14 +74,25 @@ pub fn options(
     })
 }
 /// Bounded resting layout using source metrics and transparent root; stock
-/// semantic palette and actual Toolkit button semantics. In this migration
-/// stage artwork is a text fallback (trusted icon/preview assets not bound).
+/// semantic palette and actual Toolkit button semantics. Unknown catalog
+/// artwork uses embedded stock glyphs; no filesystem/path fallback.
 pub fn strip(
     projection: &Projection,
     settings: DockOptions,
     bound: u32,
     dispatch: Dispatch,
-    window: &Window,
+    window: &mut Window,
+    cx: &App,
+) -> Option<Div> {
+    strip_with_icons(projection, settings, bound, dispatch, None, window, cx)
+}
+pub fn strip_with_icons(
+    projection: &Projection,
+    settings: DockOptions,
+    bound: u32,
+    dispatch: Dispatch,
+    icons: Option<&DisplayIcons>,
+    window: &mut Window,
     cx: &App,
 ) -> Option<Div> {
     if !(1..=128).contains(&settings.icon_size)
@@ -127,12 +139,33 @@ pub fn strip(
     } else {
         root.flex_col()
     };
-    let control = |id: String, label: String, op: Option<Operation>, running: bool| {
+    let mut control = |id: String,
+                       label: String,
+                       op: Option<Operation>,
+                       running: bool,
+                       art: Option<(&str, Option<&IconRef>)>| {
         let emit = dispatch.clone();
         let stamp = projection.stamp;
         let omitted = op.is_none();
         let key = id.clone();
-        let control = controls::button_with_state(id, label.clone(), omitted, window, cx)
+        let control = if let Some((fallback, icon)) = art {
+            controls::Button::new(id)
+                .disabled(omitted)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(application_icons::element(
+                    icon,
+                    projection.catalogue_revision,
+                    m.icon_size as u32,
+                    fallback,
+                    window,
+                    cx,
+                ))
+        } else {
+            controls::button_with_state(id, label.clone(), omitted, window, cx)
+        };
+        let control = control
             .w(icon_size)
             .h(icon_size)
             .px(px(0.))
@@ -174,6 +207,7 @@ pub fn strip(
         "Apps".into(),
         Some(Operation::ToggleLauncher),
         false,
+        Some(("grid", None)),
     ));
     let divider = || {
         let el = div().bg(gpui::Rgba::from(theme.disabled_text)).flex_none();
@@ -194,6 +228,12 @@ pub fn strip(
             row.label.clone(),
             projection.available.then(|| row.click()).flatten(),
             !row.windows.is_empty(),
+            Some((
+                "info",
+                icons
+                    .filter(|_| row.installed)
+                    .and_then(|icons| icons.dock(projection.catalogue_revision, &row.id)),
+            )),
         ));
     }
     root = root.child(divider());
@@ -207,6 +247,10 @@ pub fn strip(
             },
             Some(Operation::Restore(task.id)),
             false,
+            Some((
+                "window-restore",
+                icons.and_then(|icons| icons.dock(projection.catalogue_revision, &task.app)),
+            )),
         ));
     }
     Some(root.child(control(
@@ -214,6 +258,7 @@ pub fn strip(
         "Trash".into(),
         Some(Operation::OpenTrash),
         false,
+        None,
     )))
 }
 #[cfg(test)]
@@ -346,5 +391,102 @@ mod native_tests {
         assert!(model.current_proposal(&emitted.borrow()[0]));
         assert!(model.withdraw(scope));
         assert!(!model.current_proposal(&emitted.borrow()[0]));
+    }
+    struct IconFixture {
+        projection: Projection,
+        dispatch: Dispatch,
+        icons: DisplayIcons,
+    }
+    impl Render for IconFixture {
+        fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            strip_with_icons(
+                &self.projection,
+                DockOptions::default(),
+                800,
+                self.dispatch.clone(),
+                Some(&self.icons),
+                w,
+                cx,
+            )
+            .unwrap()
+        }
+    }
+    #[gpui::test]
+    fn exact_catalog_icon_projection_keeps_same_dock_click_without_host_lookup(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::{
+            application_catalog::{Catalog, Record, Stamp},
+            launcher::{launch::EntryKind, model::App as InstalledApp},
+        };
+        cx.update(lawn_toolkit::ui::init);
+        let mut catalog = Catalog::default();
+        assert!(catalog.begin(1));
+        assert!(catalog.replace(
+            Stamp {
+                owner: 1,
+                revision: 1
+            },
+            vec![Record {
+                app: InstalledApp {
+                    id: "source".into(),
+                    name: "Fixture".into(),
+                    icon: "fixture-theme-icon".into(),
+                    ..Default::default()
+                },
+                kind: EntryKind::Desktop,
+                launcher_visible: true,
+                dock_id: Some("explicit.desktop".into()),
+                notification: None
+            }]
+        ));
+        let mut model = DockModel::default();
+        let scope = Scope {
+            connection: 1,
+            session: 1,
+            epoch: 1,
+        };
+        assert!(model.begin(scope));
+        assert!(model.observe(scope, 1, vec![]));
+        assert!(catalog.apply_dock(&mut model, scope, vec!["explicit.desktop".into()]));
+        let projection = model.project().unwrap();
+        let icons = catalog.current().unwrap().display_icons();
+        assert!(
+            icons
+                .dock(projection.catalogue_revision, "explicit.desktop")
+                .is_some()
+        );
+        assert!(
+            icons
+                .dock(projection.catalogue_revision + 1, "explicit.desktop")
+                .is_none()
+        );
+        let stamp = projection.stamp;
+        let emitted = Rc::new(RefCell::new(Vec::new()));
+        let capture = emitted.clone();
+        let (_, visual) = cx.add_window_view(move |_, _| IconFixture {
+            projection,
+            icons,
+            dispatch: Rc::new(move |intent, _| capture.borrow_mut().push(intent)),
+        });
+        visual.simulate_accessibility_activation();
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        let tile = visual.debug_bounds("dock-app-0").unwrap();
+        // No shared lookup admission is installed in this fixture. Actual
+        // stock embedded fallback still has exactly the same typed click.
+        visual.simulate_click(
+            point(
+                tile.left() + tile.size.width / 2.,
+                tile.top() + tile.size.height / 2.,
+            ),
+            Modifiers::default(),
+        );
+        assert_eq!(
+            &*emitted.borrow(),
+            &[Intent {
+                stamp,
+                operation: Operation::Launch("explicit.desktop".into())
+            }]
+        );
     }
 }

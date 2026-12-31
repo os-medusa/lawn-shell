@@ -56,6 +56,8 @@ pub struct Row {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Projection {
     pub stamp: Stamp,
+    /// Exact current installed catalog generation; separate from task revision.
+    pub catalogue_revision: u64,
     pub rows: Vec<Row>,
     pub minimized: Vec<Task>,
     pub available: bool,
@@ -228,6 +230,7 @@ impl DockModel {
         }
         Some(Projection {
             stamp,
+            catalogue_revision: self.catalogue_revision,
             rows,
             minimized,
             available: self.tasks.is_some(),

@@ -84,6 +84,7 @@ pub fn install(cx: &mut App) -> Result<(), HostError> {
     }
     Application::default().with_id("lawn-shell").install(cx);
     crate::notification::view::init_notification_icons(cx);
+    crate::application_icons::init(cx);
     let modules = ShellModules::new(cx);
     cx.set_global(modules);
     Ok(())
