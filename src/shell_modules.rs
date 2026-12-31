@@ -10,7 +10,7 @@ use crate::{
     clipboard_history::picker::PickerState,
     control_center::interaction::ControlCenter,
     dock::model::{DockModel, Scope as DockScope},
-    launcher::{launch::Launcher, model::Layout},
+    launcher::{launch::Launcher, locale::LauncherLocale, model::Layout},
     notification::{
         admission::Controller,
         storage::{Application as NotificationApplication, NotificationSettings},
@@ -89,29 +89,57 @@ impl ShellModules {
     pub fn begin_catalog(&mut self, owner: u64) -> CatalogUpdate {
         let before = self.catalog.generation();
         let accepted = self.catalog.begin(owner);
-        self.publish_catalog_projection(before, accepted)
+        self.publish_catalog_projection(before, accepted, None)
     }
     /// A complete already-verified observation. Malformed newer data advances
     /// the current generation and revokes old consumer catalogs even when
     /// replace returns false; stale data never changes the current projection.
+    /// Detached fallback when no explicit verified session locale is available.
     pub fn observe_catalog(&mut self, stamp: Stamp, rows: Vec<Record>) -> CatalogUpdate {
+        self.observe_catalog_inner(stamp, rows, None)
+    }
+    /// The verified host chooses the source locale before consuming this
+    /// catalog generation. Applying a second comparator after the shared
+    /// Launcher projection would be stale, not a locale change.
+    pub fn observe_catalog_with_locale(
+        &mut self,
+        stamp: Stamp,
+        rows: Vec<Record>,
+        locale: &LauncherLocale,
+    ) -> CatalogUpdate {
+        self.observe_catalog_inner(stamp, rows, Some(locale))
+    }
+    fn observe_catalog_inner(
+        &mut self,
+        stamp: Stamp,
+        rows: Vec<Record>,
+        locale: Option<&LauncherLocale>,
+    ) -> CatalogUpdate {
         let before = self.catalog.generation();
         let accepted = self.catalog.replace(stamp, rows);
-        self.publish_catalog_projection(before, accepted)
+        self.publish_catalog_projection(before, accepted, locale)
     }
     pub fn invalidate_catalog(&mut self, stamp: Stamp) -> CatalogUpdate {
         let before = self.catalog.generation();
         let accepted = self.catalog.invalidate(stamp);
-        self.publish_catalog_projection(before, accepted)
+        self.publish_catalog_projection(before, accepted, None)
     }
-    fn publish_catalog_projection(&mut self, before: u64, accepted: bool) -> CatalogUpdate {
+    fn publish_catalog_projection(
+        &mut self,
+        before: u64,
+        accepted: bool,
+        locale: Option<&LauncherLocale>,
+    ) -> CatalogUpdate {
         let generation = self.catalog.generation();
         let advanced = generation != before;
         let exhausted = self.catalog.exhausted();
         let mut launcher_updated = false;
         let mut dock_updated = None;
         if advanced && !exhausted {
-            launcher_updated = self.catalog.apply_launcher(&mut self.launcher);
+            launcher_updated = match locale {
+                Some(locale) => locale.apply_catalog(&self.catalog, &mut self.launcher),
+                None => self.catalog.apply_launcher(&mut self.launcher),
+            };
             // Use only the already-admitted exact Dock scope and its retained
             // pin metadata, not a guessed owner or new filesystem lookup.
             if let Some(p) = self.dock.project() {
@@ -345,6 +373,112 @@ mod tests {
             let row = &dock.rows[0];
             assert!(row.pinned && !row.installed);
             assert!(!modules.screenshot().can_capture());
+        });
+    }
+
+    #[gpui::test]
+    fn explicit_locale_is_used_before_the_shared_catalog_generation_is_consumed(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::{
+            application_catalog::{NotificationDisplay, NotificationLink},
+            dock::model::{Task, TaskId},
+            launcher::{launch::EntryKind, model::App as LauncherApp},
+            notification::model::ApplicationMode,
+        };
+        cx.update(|app| {
+            assert!(install(app).is_ok());
+            let modules = app.global_mut::<ShellModules>();
+            let scope = DockScope {
+                connection: 1,
+                session: 1,
+                epoch: 1,
+            };
+            assert!(modules.dock.begin(scope));
+            assert!(modules.dock.observe(
+                scope,
+                1,
+                vec![Task {
+                    id: TaskId { scope, binding: 1 },
+                    app: "upper.desktop".into(),
+                    title: "Synthetic window".into(),
+                    active: false,
+                    minimized: false,
+                    hidden: false,
+                    other_workspace: false,
+                    closeable: true,
+                }]
+            ));
+            assert!(modules.begin_catalog(1).accepted);
+            let record = |id: &str, name: &str| Record {
+                app: LauncherApp {
+                    id: id.into(),
+                    name: name.into(),
+                    ..Default::default()
+                },
+                kind: EntryKind::Desktop,
+                launcher_visible: true,
+                dock_id: Some(format!("{id}.desktop")),
+                notification: Some(NotificationLink {
+                    key: id.into(),
+                    display: NotificationDisplay::Shown,
+                }),
+            };
+            let stamp = Stamp {
+                owner: 1,
+                revision: 1,
+            };
+            let locale = LauncherLocale::new("C");
+            assert_eq!(locale.compare("Z", "a"), Ordering::Less);
+            let update = modules.observe_catalog_with_locale(
+                stamp,
+                vec![record("lower", "a"), record("upper", "Z")],
+                &locale,
+            );
+            assert!(update.accepted && update.advanced && update.launcher_updated);
+            assert_eq!(update.dock_updated, Some(true));
+            let ids = |launcher: &Launcher| {
+                launcher
+                    .model()
+                    .ordered_rows()
+                    .into_iter()
+                    .map(|row| row.id)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(ids(modules.launcher()), ["upper", "lower"]);
+
+            // Contrast with the detached fallback: if the global projection
+            // had consumed this revision first with it, reapplying the
+            // source locale would be rejected by the Launcher revision gate.
+            let mut fallback = Launcher::new(Layout::default());
+            assert!(modules.catalog().apply_launcher(&mut fallback));
+            assert_eq!(ids(&fallback), ["lower", "upper"]);
+            assert!(!locale.apply_catalog(modules.catalog(), &mut fallback));
+
+            let dock = modules.dock().project().unwrap();
+            assert_eq!(dock.catalogue_revision, update.generation);
+            assert!(dock.rows[0].installed);
+            assert_eq!(dock.rows[0].label, "Z");
+            let mut settings = NotificationSettings::default();
+            settings.applications.insert(
+                "upper".into(),
+                NotificationApplication {
+                    key: "upper".into(),
+                    name: "Stored".into(),
+                    icon: "old".into(),
+                    mode: ApplicationMode::Off,
+                },
+            );
+            let (generation, rows) = modules.notification_catalog(&settings, str::cmp);
+            assert_eq!(generation, update.generation);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].name, "Z");
+            assert_eq!(rows[0].mode, ApplicationMode::Off);
+
+            let stale = modules.observe_catalog(stamp, vec![]);
+            assert!(!stale.accepted && !stale.advanced && !stale.launcher_updated);
+            assert_eq!(stale.generation, update.generation);
+            assert_eq!(ids(modules.launcher()), ["upper", "lower"]);
         });
     }
 }
