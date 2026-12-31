@@ -1,0 +1,114 @@
+# Notification integration contracts
+
+Requirements for the future integration, not a new wire protocol. Lawn Shell
+is one restartable process and shared Toolkit/Wayland runtime. The compositor
+retains window management, input, outputs, rendering and secure presentation.
+No compositor, Dock, Panel or Lawn Auth changes are proposed in this repository.
+Compositor reference: `3b2dad0c87e13a240acd3f4da1e8bd651538a321`;
+Toolkit `85f7dcd1fc710a57471da3f6140fc446ff237be4`, GPUI Fast 0.1.24.
+
+## 1. Notification service and storage ownership
+
+- Independently establish that the deployed legacy notification module and
+  all history/cache writers have stopped and drained their outstanding jobs,
+  without terminating the compositor or applications. D-Bus name absence
+  alone is insufficient: the pinned legacy constructor independently starts
+  a history load and cache prune before service registration.
+- Only after handoff may Shell acquire both `org.freedesktop.Notifications`
+  and `org.cutefish.Notification`, without replacement or queueing. Roll
+  back partial acquisition before opening production storage.
+- Hold the cooperating lease for the exact history through worker completion,
+  including cancellation and disconnect. Preserve the legacy settings,
+  history format and cache paths. A lease and metadata revision checks do
+  not lock a noncooperating legacy writer.
+- On unexpected ownership or persistence loss, stop admission and publication,
+  close surfaces, preserve uncertain data, and do not replay or force takeover.
+
+## 2. Authenticated session and lock lifecycle
+
+- A trusted producer must expose the current active session/user identity and
+  authority incarnation, with ordered session generation and revision.
+  States: unknown, active-unlocked, locking, locked, unlocking and inactive.
+  Only active-unlocked permits notification presentation or actions.
+- An initial snapshot, authority change, disconnect, lock transition or session
+  replacement must invalidate the old admission. Unlock requires a confirmed
+  active-unlocked observation and a fresh output snapshot; no hidden banner
+  replay or automatic center reopening.
+- The compositor must enforce secure presentation/input during a transition
+  independently of Shell, including if Shell is stalled or has crashed.
+  Shell must immediately revoke its previous UI/input rights on observation.
+- The existing ScreenSaver `GetActive` / `ActiveChanged` reports blocked
+  state, not this complete lifecycle. Wayland connectivity, a layer role,
+  app ID, UID, environment or login hints alone do not establish it.
+- Shell's `Controller`, `Owner`, `Admission`, `SessionStamp` and `FramePin`
+  are local fencing/projection types, not authentication or a wire protocol.
+  The authenticated external producer, transport and access policy are open.
+
+## 3. Output, LayerShell frame and resource lifecycle
+
+- Provide ordered output facts for the exact current session: stable native
+  output identity, logical usable work area including panel reservations,
+  scale and transform. A supported native adapter must verify the mapping
+  to the actual GPUI display. Removal, reconfiguration or owner change
+  invalidates prior geometry; do not infer mapping from a display name.
+- Bind a nonreused native surface incarnation and actual window identity to
+  its exact role, output and locally prepared frame. Banners are top-right,
+  nonreserving and keyboard-none; center is explicitly opened, with
+  on-demand keyboard only. No normal-window fallback or global input capture.
+- Expose evidence of actual LayerShell configure, applied output/scale/size,
+  the exact committed and presented content frame, and its installed input
+  region. A request, local measured Stack, GPUI visibility or synthetic
+  screenshot is not a receipt. In GPUI Fast 0.1.24 the next-frame callback
+  runs before the subsequent draw/present and cannot establish this alone.
+- The receipt must bind the exact admission/frame/content and surface/window
+  incarnation; stale receipts cannot enable input or timers. Physical surface
+  loss invalidates its frames, while withdrawing an old frame cannot kill
+  a newer incarnation. Revoke on loss before awaiting storage workers.
+- Measure and render from one immutable thumbnail snapshot. Keep all
+  pending/configured/retired owners tracked. Release resources only after
+  exact view/frame/window teardown; no unregistered view may retain pixels.
+  Deduplicate image IDs and release through the shared App, never Arc counts.
+
+## 4. User actions and center input
+
+- Opening the center needs an explicit trusted user interaction/anchor.
+  Its open state suppresses banners separately from lock. Closing, Escape,
+  outside click and physical loss require native focus/input evidence;
+  passive banners must not take keyboard focus.
+- Authorize actions only for current configured visible banner keys and
+  generations, with the displayed non-default actions and the default card
+  action. History remains inert. Center row operations use the exact current
+  history generation and visible membership, not arbitrary stale indexes.
+- Collapsed group clear must arm and explicitly confirm the canonical current
+  group from an actually visible trigger. A newly rendered confirmation
+  needs its own genuine frame/control receipt. It must not broaden ordinary
+  row removal to hidden arbitrary rows. The current local UI only dismisses
+  the lead row; focused Escape is fixture-tested, not live input validation.
+- DND and persistence changes use current settings and acknowledge only
+  committed effects. Emit each causal close/action/settings signal once.
+  Never infer sender identity from rendering metadata or load untrusted
+  image/URI paths. Do not advertise optional unsupported capabilities.
+
+## 5. Alignment with Lawn Auth (open)
+
+After the compositor merges, agree on one session/security contract with Lawn
+Auth: identity, authority incarnation, lock/unlock and active-session lifecycle,
+revocation/acknowledgment ordering, output mapping, secure input handoff, and
+restart/disconnect semantics. Decide who produces and consumes each trusted
+fact. Neither Shell nor Auth should independently assert another authority's
+state. No new privileged API, authentication scheme or wire names are assumed.
+
+## Verification gates
+
+| Evidence | Required outcome |
+| --- | --- |
+| Pure model / fake clock | Sender isolation, actions, DND/Off, urgency, replacement, expiry, grouped history and stale generations. |
+| Isolated D-Bus | Both-name arbitration/rollback and restart, sender ownership, disconnect; private Channel fixtures pass, real private daemon fixture needs Unix-socket support. |
+| Synthetic storage | Legacy fields, durable rename and parent sync before cleanup, lease across epochs, bounded images, stale revisions and no legacy prune. |
+| GPUI fixtures / offscreen rendering | Actual measured stack, themed widgets and controls, inert markup/peeks, thumbnails and exact local asset lifecycle; not live presentation. |
+| Authorized desktop acceptance after merges | Legacy handoff, authenticated lock/output transitions, valid configure/present/input/teardown receipts, real hotplug and closure, no focus theft, shell restart preserving compositor and applications. |
+
+The final gate is outstanding. The executable must not claim production
+notification ownership or show live notification content until it passes.
+OSD and Control Center follow notification acceptance; clipboard and screenshot
+UI remain planned only.

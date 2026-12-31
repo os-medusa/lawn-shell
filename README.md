@@ -86,11 +86,15 @@ No X11/XWayland, DRM/KMS, window manager, or compositor renderer is implemented 
   before D-Bus service registration. A real cutover requires independent
   proof that the deployed legacy notification writer has stopped and all its
   storage work has drained, without stopping the compositor or user
-  applications. Successful name acquisition alone is not that proof.
+  applications. Successful name acquisition alone is not that proof. The
+  history revision checks reject ordinary external changes before a write
+  or image cleanup; they are not an atomic lock against a competing writer.
 - The application settings projection only resolves existing policy keys
   against installed desktop entries. It does not authenticate the sender
   from app-name or desktop-entry hints; symlink-exported entries and new
-  per-app registration are not yet supported.
+  per-app registration are not yet supported. A mode edit cannot recreate
+  an application group already removed from the freshly parsed settings;
+  concurrent changes during Toolkit's own sync are not an atomic transaction.
 - Notification text supports a bounded visual markup subset, without link
   activation or source-path loading. Inline image hints are accepted only as
   validated raw pixel tuples (at most 1 MiB retained per queued notification),
@@ -102,44 +106,19 @@ No X11/XWayland, DRM/KMS, window manager, or compositor renderer is implemented 
   supported. Optional image/link capabilities are not advertised in a live
   service based only on fixture results. Historical records never acquire
   live action authority from persisted IDs or sender strings.
+- A focused center accepts unmodified Escape in native UI fixtures.
+  Outside-click dismissal and group-wide confirmation from a collapsed
+  card still require the verified native input/visibility lifecycle; the
+  collapsed card currently dismisses its lead row only.
 
 ### Presentation authority required for migration
 
-The existing ScreenSaver `GetActive` / `ActiveChanged` interface reports
-blocked state, not a complete, authenticated active-session and output
-lifecycle. A normal LayerShell window role is not authorization to show
-private notification content. Before enabling live banners or the center,
-Lawn Shell needs the following read-only contract from the existing
-session/compositor owner (not a new window manager):
-
-- An authenticated current session identity, generation and ordered revision,
-  with active/unlocked, locking, locked, inactive and unknown states. Only
-  active + unlocked permits presentation. An initial snapshot, owner loss,
-  disconnect, lock transition and session replacement must invalidate the
-  previous admission. The compositor must remain responsible for preventing
-  presentation/input leakage during the transition itself.
-- Current output identity and revision mapped to the selected native Wayland
-  display, its logical work area (including panel reservation), scale and
-  transform. Removal, reconfiguration and owner changes revoke the old
-  geometry. The shell does not infer the mapping from a display name.
-- Each visible frame locally binds that session revision and output revision
-  to the configured LayerShell surface, current rendered rows, and item
-  generations. On revocation, display failure or replacement, old callbacks
-  cannot activate or dismiss an item. Timers only start for actually shown
-  banners.
-
-The pinned GPUI Fast Wayland backend handles actual LayerShell configure
-and close events internally. Its public window visibility and next-frame
-hooks are not, by themselves, an exact receipt that a particular content
-frame reached the compositor; the next-frame callback runs before the
-subsequent draw/present in the pinned source. The native host must use a
-supported configure/render/input receipt or an explicitly verified
-equivalent before authorizing frame-specific callbacks.
-
-Until there is supported evidence for this contract, the live UI must remain
-hidden. A synthetic fixture may exercise layout and controls but cannot prove
-session security or real compositor compatibility. No change to the
-compositor is included in this repository.
+The pinned ScreenSaver and GPUI Wayland interfaces do not establish the
+required complete session/output and exact presented-frame lifecycle. The
+live notification UI remains disabled. See the [notification integration
+contract requirements](docs/notification-integration.md) for the missing
+facts, ownership handoff, shared resource lifecycle, integration gates and
+questions to align with Lawn Auth after the compositor merges.
 
 ## Migration order after notifications
 
