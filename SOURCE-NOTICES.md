@@ -148,3 +148,10 @@ Launcher local drag transaction is adapted from lawn-launcher
 `src/ui.rs::{drag_target,update_drag,reorder_to,drag_timeout,drop_active}`.
 Original source attribution retained as above. No native pointer capture,
 surface, installed entry, file or activation authority is introduced.
+
+Launcher bounded GIO terminal observer follows lawn-launcher
+`543924e46a8a50b5faa59fe6758534d07fefe81b`, `src/catalog.rs::wait_gio_request`
+and `src/ui.rs` five-second wait. Existing typed LaunchRequest/LaunchReceipt
+gate remains the sole local completion owner. Actual GIO/Bundle adapter is
+unwired: exact native activation grant and re-resolved installed entry
+identity remain required (#16/#21/#22). No process, path, token, retry or kill.

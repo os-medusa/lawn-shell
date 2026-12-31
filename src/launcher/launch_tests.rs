@@ -170,3 +170,148 @@ fn identical_context_after_lock_never_accepts_old_view_or_receipt() {
     );
     assert!(l.model().layout().new_installed.contains(&"b".to_string()));
 }
+
+#[test]
+fn source_five_second_gio_deadline_checks_clock_before_exit() {
+    let now = Instant::now();
+    let (mut l, p) = setup();
+    let mut wait = l
+        .request_launch(p, "b")
+        .unwrap()
+        .begin_gio_wait(now)
+        .unwrap();
+    assert_eq!(wait.deadline(), Some(now + GIO_WAIT_LIMIT));
+    assert!(
+        wait.observe(now + Duration::from_secs(1), GioObservation::Running)
+            .is_none()
+    );
+    let receipt = wait
+        .observe(
+            now + GIO_WAIT_LIMIT - Duration::from_millis(1),
+            GioObservation::ExitedSuccess,
+        )
+        .unwrap();
+    assert_eq!(
+        l.finish_launch(receipt),
+        Some(LaunchEffect {
+            close_initiating_view: true,
+            layout_changed: true
+        })
+    );
+    assert!(wait.deadline().is_none());
+    assert!(
+        wait.observe(now + GIO_WAIT_LIMIT, GioObservation::ExitedSuccess)
+            .is_none()
+    );
+    let (mut l, p) = setup();
+    let mut wait = l
+        .request_launch(p, "b")
+        .unwrap()
+        .begin_gio_wait(now)
+        .unwrap();
+    let receipt = wait
+        .observe(now + GIO_WAIT_LIMIT, GioObservation::ExitedSuccess)
+        .unwrap();
+    assert_eq!(l.finish_launch(receipt), Some(LaunchEffect::default()));
+    assert!(l.model().layout().new_installed.contains(&"b".to_string()));
+    assert!(
+        wait.observe(
+            now + GIO_WAIT_LIMIT + Duration::from_secs(1),
+            GioObservation::ExitedSuccess
+        )
+        .is_none()
+    );
+}
+#[test]
+fn lost_and_backward_observation_never_become_success() {
+    let now = Instant::now();
+    for backwards in [false, true] {
+        let (mut l, p) = setup();
+        let mut wait = l
+            .request_launch(p, "b")
+            .unwrap()
+            .begin_gio_wait(now)
+            .unwrap();
+        assert!(
+            wait.observe(now + Duration::from_millis(2), GioObservation::Running)
+                .is_none()
+        );
+        let receipt = if backwards {
+            wait.observe(
+                now + Duration::from_millis(1),
+                GioObservation::ExitedSuccess,
+            )
+        } else {
+            wait.observe(now + Duration::from_millis(3), GioObservation::Lost)
+        }
+        .unwrap();
+        assert_eq!(l.finish_launch(receipt), Some(LaunchEffect::default()));
+        assert!(l.model().layout().new_installed.contains(&"b".to_string()));
+        assert!(
+            wait.observe(now + Duration::from_secs(1), GioObservation::ExitedSuccess)
+                .is_none()
+        );
+    }
+}
+#[test]
+fn late_timeout_after_owner_replacement_never_closes_or_retries() {
+    let now = Instant::now();
+    let (mut l, p) = setup();
+    let mut wait = l
+        .request_launch(p, "b")
+        .unwrap()
+        .begin_gio_wait(now)
+        .unwrap();
+    assert!(l.observe_context(
+        2,
+        Some(ContextPin {
+            session: 99,
+            ..context()
+        })
+    ));
+    let next = ViewPin {
+        context: ContextPin {
+            session: 99,
+            ..context()
+        },
+        context_revision: 2,
+        frame: 2,
+        ..p
+    };
+    assert!(l.presented(next, vec!["b".into()]));
+    assert!(l.request_launch(next, "b").is_none());
+    let receipt = wait
+        .observe(
+            now + GIO_WAIT_LIMIT + Duration::from_millis(100),
+            GioObservation::ExitedSuccess,
+        )
+        .unwrap();
+    assert_eq!(l.finish_launch(receipt), Some(LaunchEffect::default()));
+    assert!(
+        wait.observe(
+            now + GIO_WAIT_LIMIT + Duration::from_secs(1),
+            GioObservation::ExitedSuccess
+        )
+        .is_none()
+    );
+    assert!(l.model().layout().new_installed.contains(&"b".to_string()));
+    // New explicitly requested typed launch only; no automatic retry.
+    let request = l.request_launch(next, "b").unwrap();
+    assert_eq!(request.view(), next);
+}
+#[test]
+fn bundle_never_reports_gio_success() {
+    let (mut l, p) = setup();
+    let receipt = l
+        .request_launch(p, "bundle")
+        .unwrap()
+        .begin_gio_wait(Instant::now())
+        .unwrap_err();
+    assert_eq!(l.finish_launch(receipt), Some(LaunchEffect::default()));
+    assert!(
+        l.model()
+            .layout()
+            .new_installed
+            .contains(&"bundle".to_string())
+    );
+}

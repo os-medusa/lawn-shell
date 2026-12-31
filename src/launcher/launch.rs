@@ -7,7 +7,10 @@
 //! trusted installed desktop registry, one-use activation and desktop launch
 //! adapter. No paths, command strings, shell, process or bus access here.
 use super::model::{App, Layout, Model};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::{Duration, Instant},
+};
 const MAX_APPS: usize = 4096;
 const MAX_LABEL: usize = 4096;
 
@@ -84,12 +87,69 @@ impl LaunchRequest {
     pub fn view(&self) -> ViewPin {
         self.0.view
     }
+    /// Source GIO request waits at most five seconds after dispatch.
+    /// This is a local terminal observer, not authority to invoke GIO.
+    /// A Bundle dispatch must use its own immediate HandlerDispatched receipt.
+    pub fn begin_gio_wait(self, now: Instant) -> Result<GioWait, LaunchReceipt> {
+        let Some(deadline) = now
+            .checked_add(GIO_WAIT_LIMIT)
+            .filter(|_| self.kind() == EntryKind::Desktop)
+        else {
+            return Err(self.complete(LaunchOutcome::Unknown));
+        };
+        Ok(GioWait {
+            request: Some(self),
+            deadline,
+            last: now,
+        })
+    }
     /// Local return object for trusted adapter; not a wire proof.
     pub fn complete(self, outcome: LaunchOutcome) -> LaunchReceipt {
         LaunchReceipt {
             pin: self.0,
             outcome,
         }
+    }
+}
+/// Original standalone UI wait (src/ui.rs waits 5 seconds).
+pub const GIO_WAIT_LIMIT: Duration = Duration::from_secs(5);
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GioObservation {
+    Running,
+    ExitedSuccess,
+    ExitedFailure,
+    Lost,
+}
+/// Owns the exact one-shot request while the host observes its already
+/// dispatched GIO child. No process creation, retry, kill, clock read,
+/// polling loop, optimistic acceptance, or replacement view authority here.
+#[derive(Debug)]
+pub struct GioWait {
+    request: Option<LaunchRequest>,
+    deadline: Instant,
+    last: Instant,
+}
+impl GioWait {
+    pub fn deadline(&self) -> Option<Instant> {
+        self.request.as_ref().map(|_| self.deadline)
+    }
+    /// Observe exact monotonic scheduler time BEFORE interpreting child exit.
+    /// A scheduler overshoot, backward clock sample or lost worker is Unknown.
+    /// Every terminal observation consumes the request; late callback inert.
+    pub fn observe(&mut self, now: Instant, observation: GioObservation) -> Option<LaunchReceipt> {
+        self.request.as_ref()?;
+        let outcome = if now >= self.deadline || now < self.last {
+            LaunchOutcome::Unknown
+        } else {
+            self.last = now;
+            match observation {
+                GioObservation::Running => return None,
+                GioObservation::ExitedSuccess => LaunchOutcome::DesktopAccepted,
+                GioObservation::ExitedFailure => LaunchOutcome::Rejected,
+                GioObservation::Lost => LaunchOutcome::Unknown,
+            }
+        };
+        Some(self.request.take()?.complete(outcome))
     }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
