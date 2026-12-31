@@ -521,3 +521,37 @@ fn search_clear_restores_exact_origin_selection_only_if_current_catalog_matches(
     assert_eq!(nav.page, 2);
     assert_eq!(nav.selected, None); // no positional fallback under changed catalog
 }
+
+#[test]
+fn stale_view_release_never_revokes_newer_owner_projection_or_pending_ticket() {
+    let (mut model, mut nav, mut selection) = fixture();
+    let mut gate = SearchSession::default();
+    let now = Instant::now();
+    let old = frame(1, Scope::Root, &model, &nav);
+    assert!(gate.observe(old.clone(), now));
+    let current = frame(2, Scope::Root, &model, &nav);
+    assert!(gate.observe(current.clone(), now));
+    let ticket = gate.edit(&current, "Needle", false, now).unwrap();
+    assert!(!gate.revoke_exact(&old));
+    assert_eq!(gate.editor_value(&current), Some("Needle"));
+    assert_eq!(
+        gate.apply(
+            &current,
+            ticket,
+            now,
+            true,
+            &mut model,
+            &mut nav,
+            &mut selection,
+            Model::visible_rows
+        ),
+        Outcome::Changed
+    );
+    assert!(!gate.revoke_exact(&old));
+    assert!(gate.revoke_exact(&current)); // exact pending projection owner
+    assert!(!gate.revoke_exact(&current)); // one shot
+    let replacement = frame(3, Scope::Root, &model, &nav);
+    assert!(gate.observe(replacement.clone(), now));
+    assert!(!gate.revoke_exact(&current));
+    assert_eq!(gate.editor_value(&replacement), Some("Needle"));
+}

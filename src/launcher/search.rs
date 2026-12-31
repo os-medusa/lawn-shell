@@ -145,6 +145,18 @@ impl SearchSession {
         self.composing = false;
         self.origin = None;
     }
+    /// A stale view's local release cannot revoke a replacement frame owned
+    /// by the same durable SearchSession. Actual native lifecycle still
+    /// belongs to the host, which may call unconditional revoke on its own
+    /// authority loss.
+    pub fn revoke_exact(&mut self, frame: &Frame) -> bool {
+        if self.current.as_ref() != Some(frame) && self.awaiting_projection.as_ref() != Some(frame)
+        {
+            return false;
+        }
+        self.revoke();
+        true
+    }
     /// Only a newer exact frame can legitimately change scope, selection or
     /// projected search. A same-route drag reflow retains the committed
     /// text; loss of route, catalog, category/query baseline, or covering UI
