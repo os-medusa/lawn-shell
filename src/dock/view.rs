@@ -148,6 +148,7 @@ pub fn strip_with_icons(
         let stamp = projection.stamp;
         let omitted = op.is_none();
         let key = id.clone();
+        let indicator_key = format!("{key}-indicator");
         let control = if let Some((fallback, icon)) = art {
             controls::Button::new(id)
                 .disabled(omitted)
@@ -186,20 +187,20 @@ pub fn strip_with_icons(
             .flex()
             .items_center()
             .gap(px(m.dot_gap as f32))
-            .debug_selector(move || key.clone())
-            .child(control);
+            .debug_selector(move || key.clone());
         let dot = div()
             .size(px(m.dot_size as f32))
             .rounded_full()
+            .debug_selector(move || indicator_key.clone())
             .bg(if running {
                 gpui::Rgba::from(theme.text)
             } else {
                 gpui::rgba(0)
             });
-        if horizontal {
-            el.flex_col().child(dot)
-        } else {
-            el.flex_row().child(dot)
+        match settings.direction {
+            Direction::Bottom => el.flex_col().child(control).child(dot),
+            Direction::Left => el.flex_row().child(dot).child(control),
+            Direction::Right => el.flex_row().child(control).child(dot),
         }
     };
     root = root.child(control(
@@ -391,6 +392,111 @@ mod native_tests {
         assert!(model.current_proposal(&emitted.borrow()[0]));
         assert!(model.withdraw(scope));
         assert!(!model.current_proposal(&emitted.borrow()[0]));
+    }
+    #[gpui::test]
+    fn actual_running_indicator_is_on_screen_edge_for_every_direction(cx: &mut TestAppContext) {
+        struct DirectionalFixture {
+            projection: Projection,
+            direction: Direction,
+            dispatch: Dispatch,
+        }
+        impl Render for DirectionalFixture {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                strip(
+                    &self.projection,
+                    DockOptions {
+                        direction: self.direction,
+                        ..Default::default()
+                    },
+                    800,
+                    self.dispatch.clone(),
+                    window,
+                    cx,
+                )
+                .unwrap()
+            }
+        }
+        cx.update(lawn_toolkit::ui::init);
+        let scope = Scope {
+            connection: 1,
+            session: 1,
+            epoch: 1,
+        };
+        let mut model = DockModel::default();
+        assert!(model.begin(scope));
+        assert!(model.catalogue(
+            scope,
+            1,
+            vec![Application {
+                id: "mail.desktop".into(),
+                name: "Mail".into(),
+            }],
+            vec!["mail.desktop".into()]
+        ));
+        let id = TaskId { scope, binding: 7 };
+        assert!(model.observe(
+            scope,
+            1,
+            vec![Task {
+                id,
+                app: "mail.desktop".into(),
+                title: "Mail".into(),
+                active: true,
+                minimized: false,
+                hidden: false,
+                other_workspace: false,
+                closeable: true,
+            }]
+        ));
+        let projection = model.project().unwrap();
+        for direction in [Direction::Left, Direction::Right, Direction::Bottom] {
+            let emitted = Rc::new(RefCell::new(Vec::new()));
+            let sink = emitted.clone();
+            let initial = projection.clone();
+            let (_, visual) = cx.add_window_view(move |_, _| DirectionalFixture {
+                projection: initial,
+                direction,
+                dispatch: Rc::new(move |intent, _| sink.borrow_mut().push(intent)),
+            });
+            visual.simulate_accessibility_activation();
+            visual.update(|w, cx| w.draw(cx).clear(cx));
+            let row = visual.debug_bounds("dock-app-0").unwrap();
+            let dot = visual.debug_bounds("dock-app-0-indicator").unwrap();
+            let half_icon = px(DockMetrics::default().icon_size as f32 / 2.);
+            let click = match direction {
+                Direction::Left => {
+                    assert_eq!(dot.left(), row.left());
+                    point(row.right() - half_icon, row.top() + row.size.height / 2.)
+                }
+                Direction::Right => {
+                    assert_eq!(dot.right(), row.right());
+                    point(row.left() + half_icon, row.top() + row.size.height / 2.)
+                }
+                Direction::Bottom => {
+                    assert_eq!(dot.bottom(), row.bottom());
+                    point(row.left() + row.size.width / 2., row.top() + half_icon)
+                }
+            };
+            // The inert indicator is not an extra hit target; the existing
+            // icon still emits exactly one unchanged, current local intent.
+            visual.simulate_click(
+                point(
+                    dot.left() + dot.size.width / 2.,
+                    dot.top() + dot.size.height / 2.,
+                ),
+                Modifiers::default(),
+            );
+            assert!(emitted.borrow().is_empty());
+            visual.simulate_click(click, Modifiers::default());
+            assert_eq!(
+                emitted.borrow().as_slice(),
+                &[Intent {
+                    stamp: projection.stamp,
+                    operation: Operation::Minimize(id),
+                }]
+            );
+            assert!(model.current_proposal(&emitted.borrow()[0]));
+        }
     }
     struct IconFixture {
         projection: Projection,
