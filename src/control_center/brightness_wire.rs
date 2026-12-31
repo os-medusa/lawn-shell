@@ -7,9 +7,12 @@
 use super::{
     adapters::Bus,
     interaction::{ControlCenter, ReviewedBrightness},
-    observations::{BookError, Domain, ObservationBook, ReadLease, ReadTicket, Update},
+    observations::{
+        BookError, Domain, ObservationBook, ReadLease, ReadTicket, Update, WriteTarget,
+    },
     state::BrightnessState,
     wire_client::{OwnerBinding, Submission, SubmitError},
+    write_lease::WriteLease,
 };
 use std::{collections::HashMap, future::Future};
 use zbus::{Message, message::Type, zvariant::OwnedValue};
@@ -86,7 +89,7 @@ fn decode_reply(message: &Message) -> ReadStatus {
         Err(_) => ReadStatus::Unknown(ReadFailure::Malformed),
     }
 }
-impl OwnerBinding<'_> {
+impl<'a> OwnerBinding<'a> {
     fn screen_binding(&self) -> bool {
         self.owner.domain() == Domain::Brightness
             && self.bus == Bus::Session
@@ -187,13 +190,12 @@ impl OwnerBinding<'_> {
     /// Source CC Display slider review only; the shared OSD serial owner may
     /// reuse the same read binding later with its own explicit LevelAuthority
     /// admission, never an unvalidated raw integer write queue.
-    pub async fn submit_screen(
-        &self,
-        controller: &ControlCenter,
-        book: &ObservationBook,
+    pub fn prepare_screen_submit<'binding>(
+        &'binding self,
+        controller: &mut ControlCenter,
+        book: &mut ObservationBook,
         review: ReviewedBrightness,
-        deadline: impl Future<Output = ()>,
-    ) -> Result<Submission, SubmitError> {
+    ) -> Result<PreparedScreen<'binding, 'a>, SubmitError> {
         if !self.screen_binding() {
             return Err(SubmitError::BindingMismatch);
         }
@@ -206,14 +208,33 @@ impl OwnerBinding<'_> {
         if self.connection.is_closed() {
             return Err(SubmitError::Closed);
         }
-        futures_lite::future::or(
-            async {
-                deadline.await;
-                Err(SubmitError::DeadlineElapsed)
-            },
-            async {
-                let proxy: zbus::Proxy<'_> = zbus::proxy::Builder::new(self.connection)
-                    .destination(self.destination.as_str())
+        let lease = WriteLease::acquire(controller, book, self.owner, WriteTarget::Brightness)
+            .ok_or(SubmitError::Stale)?;
+        Ok(PreparedScreen {
+            binding: self,
+            lease,
+            value,
+        })
+    }
+}
+/// Nonclone submission tied to original connection and unique service owner.
+pub struct PreparedScreen<'binding, 'connection> {
+    binding: &'binding OwnerBinding<'connection>,
+    lease: WriteLease,
+    value: i32,
+}
+impl PreparedScreen<'_, '_> {
+    pub async fn submit(
+        self,
+        deadline: impl Future<Output = ()>,
+    ) -> Result<Submission, SubmitError> {
+        self.lease
+            .run(deadline, async {
+                if self.binding.connection.is_closed() {
+                    return Err(SubmitError::Closed);
+                }
+                let proxy: zbus::Proxy<'_> = zbus::proxy::Builder::new(self.binding.connection)
+                    .destination(self.binding.destination.as_str())
                     .map_err(|_| SubmitError::BindingMismatch)?
                     .path(PATH)
                     .map_err(|_| SubmitError::BindingMismatch)?
@@ -223,14 +244,14 @@ impl OwnerBinding<'_> {
                     .build()
                     .await
                     .map_err(|_| SubmitError::UnconfirmedTransport)?;
+                self.lease.before_send()?;
                 proxy
-                    .call_noreply("setValue", &(value,))
+                    .call_noreply("setValue", &(self.value,))
                     .await
                     .map_err(|_| SubmitError::UnconfirmedTransport)?;
                 Ok(Submission::SentNoReply)
-            },
-        )
-        .await
+            })
+            .await
     }
 }
 
@@ -572,7 +593,9 @@ mod tests {
                     .unwrap();
                 assert_eq!(
                     binding
-                        .submit_screen(&controller, &book, reviewed, std::future::pending())
+                        .prepare_screen_submit(&mut controller, &mut book, reviewed)
+                        .unwrap()
+                        .submit(std::future::pending())
                         .await,
                     Ok(Submission::SentNoReply)
                 );

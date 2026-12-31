@@ -229,6 +229,49 @@ impl ReadLease {
         let _ = self.revoked.recv().await;
     }
 }
+/// Only the actual CC wire adapters use these affected-value identities.
+#[cfg(feature = "dbus")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WriteTarget {
+    Appearance,
+    Privacy(PrivacyDevice),
+    Brightness,
+    Media,
+}
+#[cfg(feature = "dbus")]
+impl WriteTarget {
+    fn domain(self) -> Domain {
+        match self {
+            Self::Appearance => Domain::Appearance,
+            Self::Privacy(_) => Domain::Privacy,
+            Self::Brightness => Domain::Brightness,
+            Self::Media => Domain::Media,
+        }
+    }
+    fn observed_by(self, update: &Update) -> bool {
+        match (self, update) {
+            (Self::Appearance, Update::Appearance(_))
+            | (Self::Brightness, Update::Brightness(_))
+            | (Self::Media, Update::Media(_)) => true,
+            (Self::Privacy(expected), Update::PrivacyChanged { device, .. }) => expected == *device,
+            (Self::Privacy(PrivacyDevice::Camera), Update::PrivacyMarkers { camera, .. }) => {
+                camera.enabled().is_some()
+            }
+            (
+                Self::Privacy(PrivacyDevice::Microphone),
+                Update::PrivacyMarkers { microphone, .. },
+            ) => microphone.enabled().is_some(),
+            _ => false,
+        }
+    }
+}
+#[cfg(feature = "dbus")]
+struct WriteSlot {
+    target: WriteTarget,
+    refreshed: bool,
+    cancel: async_channel::Sender<()>,
+    attempted: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
 #[derive(Default)]
 struct Slot {
     generation: u64,
@@ -237,13 +280,19 @@ struct Slot {
     pending: Option<ReadTicket>,
     #[cfg(feature = "dbus")]
     read_cancel: Option<async_channel::Sender<()>>,
+    #[cfg(feature = "dbus")]
+    write: Option<WriteSlot>,
 }
 impl Slot {
-    fn retire_read(&mut self) {
+    fn retire_io(&mut self) {
         self.pending = None;
         #[cfg(feature = "dbus")]
         if let Some(cancel) = self.read_cancel.take() {
             cancel.close();
+        }
+        #[cfg(feature = "dbus")]
+        if let Some(write) = &self.write {
+            write.cancel.close();
         }
     }
 }
@@ -297,7 +346,7 @@ impl ObservationBook {
     fn reset(&mut self) {
         self.session = None;
         for slot in &mut self.slots {
-            slot.retire_read();
+            slot.retire_io();
         }
         self.slots = std::array::from_fn(|_| Slot::default());
         self.state = ServiceState::default();
@@ -359,7 +408,7 @@ impl ObservationBook {
         }
         let slot = &mut self.slots[domain.index()];
         slot.owner = None;
-        slot.retire_read();
+        slot.retire_io();
         clear(domain, &mut self.state);
         let Some(generation) = slot.generation.checked_add(1) else {
             return Err(BookError::Exhausted);
@@ -380,13 +429,13 @@ impl ObservationBook {
         }
         let slot = &mut self.slots[owner.domain.index()];
         slot.owner = None;
-        slot.retire_read();
+        slot.retire_io();
         clear(owner.domain, &mut self.state);
         true
     }
     fn advance(&mut self, owner: OwnerPin) -> Result<u64, BookError> {
         let slot = &mut self.slots[owner.domain.index()];
-        slot.retire_read();
+        slot.retire_io();
         let Some(revision) = slot.revision.checked_add(1) else {
             self.lose_owner(owner);
             return Err(BookError::Exhausted);
@@ -424,6 +473,50 @@ impl ObservationBook {
         slot.read_cancel = Some(cancel);
         Some(ReadLease { ticket, revoked })
     }
+    /// Shared OSD must not submit a level while the same domain has a
+    /// CC write in progress or awaiting a relevant confirmed observation.
+    /// This is an exclusion fence only; it mints no OSD dispatch authority.
+    #[cfg(feature = "dbus")]
+    pub(super) fn cc_write_ready(&self, owner: OwnerPin) -> bool {
+        self.owner_revision(owner).is_some()
+            && self.slots[owner.domain.index()]
+                .write
+                .as_ref()
+                .is_none_or(|old| {
+                    old.cancel.receiver_count() == 0
+                        && (old.refreshed || !old.attempted.load(Ordering::Acquire))
+                })
+    }
+    /// Only an existing reviewed action may use this local cancellation
+    /// endpoint. A domain supports one foreground CC write at a time.
+    #[cfg(feature = "dbus")]
+    pub(super) fn start_write(
+        &mut self,
+        owner: OwnerPin,
+        target: WriteTarget,
+    ) -> Option<(
+        async_channel::Receiver<()>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    )> {
+        use std::sync::{Arc, atomic::AtomicBool};
+        // A possibly transmitted write may never be resubmitted from the
+        // previous settled observation. After local grant retirement require
+        // a fresh authentic affected-value signal/read and explicit review.
+        // This is not proof that the earlier remote method finished.
+        if owner.domain != target.domain() || !self.cc_write_ready(owner) {
+            return None;
+        }
+        let slot = &mut self.slots[owner.domain.index()];
+        let (cancel, recv) = async_channel::bounded(1);
+        let attempted = Arc::new(AtomicBool::new(false));
+        slot.write = Some(WriteSlot {
+            target,
+            refreshed: false,
+            cancel,
+            attempted: attempted.clone(),
+        });
+        Some((recv, attempted))
+    }
     /// Retire a cancelled/timed-out exact pending read as unknown. An
     /// older ticket cannot erase the replacement owner's or newer signal's
     /// observation. The host calls this when its IO future is cancelled
@@ -438,7 +531,7 @@ impl ObservationBook {
             return Ok(false);
         }
         // Consume before validation, even if an exact reply is malformed.
-        self.slots[ticket.owner.domain.index()].retire_read();
+        self.slots[ticket.owner.domain.index()].retire_io();
         self.apply(ticket.owner.domain, update, true)?;
         Ok(true)
     }
@@ -467,6 +560,11 @@ impl ObservationBook {
         }
         // Current state is bounded. Move the new value into a candidate
         // rather than cloning unvalidated input; reject only this domain.
+        #[cfg(feature = "dbus")]
+        let refresh_write = self.slots[domain.index()]
+            .write
+            .as_ref()
+            .is_some_and(|w| w.attempted.load(Ordering::Acquire) && w.target.observed_by(&update));
         let mut candidate = self.state.clone();
         update.apply(&mut candidate);
         if let Err(e) = candidate.validate() {
@@ -474,6 +572,10 @@ impl ObservationBook {
             return Err(BookError::Invalid(e));
         }
         self.state = candidate;
+        #[cfg(feature = "dbus")]
+        if refresh_write && let Some(write) = &mut self.slots[domain.index()].write {
+            write.refreshed = true;
+        }
         Ok(())
     }
 }

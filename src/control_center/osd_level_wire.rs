@@ -72,6 +72,9 @@ impl OsdLevelBindingStamp {
         {
             return None;
         }
+        if !book.cc_write_ready(owner) {
+            return None;
+        }
         let stamp = book.owner_revision(owner)?;
         let level = ConfirmedLevel::from_book(book, owner.domain())?;
         level
@@ -94,6 +97,7 @@ impl OsdLevelBindingStamp {
             && dispatch.authority() == self.authority
             && self.owner.owner() == owner
             && book.revision_current(self.owner)
+            && book.cc_write_ready(owner)
             && ConfirmedLevel::from_book(book, owner.domain()) == Some(self.level)
             && self.level.matches(controller.model().confirmed_levels())
             && controller.dispatch_current(dispatch, current)
@@ -596,6 +600,234 @@ mod tests {
                 assert_eq!(rejected.result(), Err(SubmitError::Rejected));
                 assert!(!controller.finish_reviewed_batch(rejected, Some(authority)));
                 assert!(controller.is_stopped());
+                assert!(rx.try_recv().is_err());
+            });
+        }
+
+        #[test]
+        #[ignore = "Run isolated: private P2P Channel fixtures may intermittently stall"]
+        fn screen_cc_lease_blocks_same_domain_osd_then_fresh_observation_and_exact_rejected_receipt()
+         {
+            use super::super::super::{interaction::ControlCenter, projection::ModulesStyle};
+            futures_lite::future::block_on(async {
+                let (a, b) = Channel::pair();
+                let guid = Guid::generate();
+                let (tx, rx) = async_channel::bounded(4);
+                let server = Builder::authenticated_socket(a, guid.clone())
+                    .unwrap()
+                    .p2p()
+                    .unique_name(":1.70")
+                    .unwrap()
+                    .serve_at(brightness_wire::PATH, Screen(tx.clone()))
+                    .unwrap()
+                    .serve_at(keyboard_wire::PATH, Keyboard(tx))
+                    .unwrap()
+                    .build()
+                    .await
+                    .unwrap();
+                let client = Builder::authenticated_socket(b, guid)
+                    .unwrap()
+                    .p2p()
+                    .unique_name(":1.71")
+                    .unwrap()
+                    .build()
+                    .await
+                    .unwrap();
+                let bus = OsdBus::register_for_private_peer(&server).await.unwrap();
+                let mut controller = OsdController::new(bus);
+                let mut book = ObservationBook::default();
+                let session = book.begin_session().unwrap();
+                let s = book
+                    .bind_owner(session, Domain::Brightness)
+                    .unwrap()
+                    .unwrap();
+                let k = book
+                    .bind_owner(session, Domain::KeyboardBrightness)
+                    .unwrap()
+                    .unwrap();
+                let screen = OwnerBinding::from_verified_owner(
+                    &client,
+                    &book,
+                    s,
+                    Bus::Session,
+                    brightness_wire::SERVICE,
+                    ":1.70",
+                )
+                .unwrap();
+                let keyboard = KeyboardBinding::from_verified_owner(
+                    &client,
+                    &book,
+                    k,
+                    Bus::System,
+                    keyboard_wire::SERVICE,
+                    ":1.70",
+                )
+                .unwrap();
+                let t = book.begin_read(s).unwrap().unwrap();
+                let read = screen.prepare_screen_read(&mut book, t).unwrap();
+                assert!(
+                    screen
+                        .read_screen(read, std::future::pending())
+                        .await
+                        .unwrap()
+                        .finish(&mut book)
+                        .unwrap()
+                );
+                book.signal(
+                    k,
+                    Update::KeyboardBrightness(KeyboardBrightnessState {
+                        value: 1,
+                        maximum: 3,
+                    }),
+                )
+                .unwrap();
+                let levels = Levels {
+                    brightness: Some(5),
+                    keyboard: Some(KeyboardLevel {
+                        value: 1,
+                        maximum: 3,
+                    }),
+                    ..Default::default()
+                };
+                let mut authority = LevelAuthority {
+                    admission: Admission {
+                        session_epoch: 1,
+                        output_epoch: 1,
+                    },
+                    stamp: LevelStamp {
+                        epoch: 1,
+                        revision: 1,
+                    },
+                };
+                assert!(controller.set_admission(Some(authority.admission)));
+                assert!(controller.observe_levels(1, authority.stamp, levels.clone()));
+                controller.activate(Some(authority)).unwrap();
+                let proxy = zbus::Proxy::new(
+                    &client,
+                    ":1.70",
+                    crate::osd::dbus::PATH,
+                    crate::osd::dbus::SERVICE,
+                )
+                .await
+                .unwrap();
+                let mut cc = ControlCenter::default();
+                cc.sync_observations(&book, 0).unwrap();
+                cc.open_main(ModulesStyle::Grouped).unwrap();
+                let token = cc
+                    .review_brightness(&book, s, cc.frame().unwrap().unwrap().pin, 71, 0)
+                    .unwrap()
+                    .unwrap();
+                let prep = screen
+                    .prepare_screen_submit(&mut cc, &mut book, token)
+                    .unwrap();
+                assert!(
+                    screen
+                        .osd_screen_stamp(&controller, &book, Some(authority))
+                        .is_none()
+                );
+                assert!(
+                    keyboard
+                        .osd_keyboard_stamp(&controller, &book, Some(authority))
+                        .is_some()
+                );
+                assert!(rx.try_recv().is_err());
+                assert_eq!(
+                    prep.submit(std::future::pending()).await,
+                    Ok(super::super::super::wire_client::Submission::SentNoReply)
+                );
+                assert_eq!(
+                    rx.recv().await.unwrap(),
+                    Call {
+                        member: "setValue".into(),
+                        value: 71,
+                        noreply: true
+                    }
+                );
+                assert!(
+                    screen
+                        .osd_screen_stamp(&controller, &book, Some(authority))
+                        .is_none()
+                );
+                assert!(
+                    keyboard
+                        .osd_keyboard_stamp(&controller, &book, Some(authority))
+                        .is_some()
+                );
+                assert_eq!(book.snapshot().unwrap().brightness.unwrap().percent, 5);
+
+                // A new validated source observation, even same value, is
+                // enough to *review a new* action (not confirm old setter).
+                let t = book.begin_read(s).unwrap().unwrap();
+                let read = screen.prepare_screen_read(&mut book, t).unwrap();
+                assert!(
+                    screen
+                        .read_screen(read, std::future::pending())
+                        .await
+                        .unwrap()
+                        .finish(&mut book)
+                        .unwrap()
+                );
+                authority.stamp.revision = 2;
+                assert!(controller.observe_levels(1, authority.stamp, levels));
+                let stamp = screen
+                    .osd_screen_stamp(&controller, &book, Some(authority))
+                    .unwrap();
+                let token = queue(&mut controller, &proxy, authority, "brightnessDown", 1).await;
+                let dispatch = controller
+                    .take_reviewed_batch(token, Some(authority))
+                    .unwrap();
+                let receipt = screen
+                    .submit_osd_screen(
+                        &controller,
+                        &book,
+                        stamp,
+                        Some(authority),
+                        dispatch,
+                        std::future::pending(),
+                    )
+                    .await;
+                assert_eq!(receipt.result(), Ok(()));
+                assert!(controller.finish_reviewed_batch(receipt, Some(authority)));
+                assert_eq!(
+                    rx.recv().await.unwrap(),
+                    Call {
+                        member: "setValue".into(),
+                        value: 0,
+                        noreply: true
+                    }
+                );
+
+                // Existing OSD token was already taken; new CC prepared
+                // grant changes exclusion, not the old domain revision.
+                let stamp = screen
+                    .osd_screen_stamp(&controller, &book, Some(authority))
+                    .unwrap();
+                let token = queue(&mut controller, &proxy, authority, "brightnessUp", 2).await;
+                let dispatch = controller
+                    .take_reviewed_batch(token, Some(authority))
+                    .unwrap();
+                cc.sync_observations(&book, 2).unwrap();
+                let token = cc
+                    .review_brightness(&book, s, cc.frame().unwrap().unwrap().pin, 80, 2)
+                    .unwrap()
+                    .unwrap();
+                let prep = screen
+                    .prepare_screen_submit(&mut cc, &mut book, token)
+                    .unwrap();
+                let rejected = screen
+                    .submit_osd_screen(
+                        &controller,
+                        &book,
+                        stamp,
+                        Some(authority),
+                        dispatch,
+                        std::future::pending(),
+                    )
+                    .await;
+                assert_eq!(rejected.result(), Err(SubmitError::Rejected));
+                assert!(!controller.finish_reviewed_batch(rejected, Some(authority)));
+                assert!(controller.is_stopped());
+                drop(prep); // never sent this explicitly local review
                 assert!(rx.try_recv().is_err());
             });
         }

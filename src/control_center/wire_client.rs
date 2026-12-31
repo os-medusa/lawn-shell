@@ -6,9 +6,10 @@
 //! 25s default call deadline). No connection constructor, owner/name claim,
 //! privilege helper, guessed service method or automatic retry.
 use super::{
-    adapters::{APPEARANCE_SERVICE, BoolCall, Bus, PRIVACY_SERVICE},
+    adapters::{APPEARANCE_SERVICE, BoolCall, Bus, PRIVACY_SERVICE, PrivacyDevice},
     interaction::{ControlCenter, ReviewedBool},
-    observations::{Domain, ObservationBook, OwnerPin},
+    observations::{Domain, ObservationBook, OwnerPin, WriteTarget},
+    write_lease::WriteLease,
 };
 use std::future::Future;
 use zbus::{Connection, names::OwnedUniqueName};
@@ -34,6 +35,8 @@ pub enum SubmitError {
     Closed,
     UnconfirmedTransport,
     DeadlineElapsed,
+    RevokedBeforeSend,
+    UnconfirmedRevoked,
 }
 impl std::fmt::Display for SubmitError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -43,6 +46,8 @@ impl std::fmt::Display for SubmitError {
             Self::Closed => "Shared D-Bus connection is closed",
             Self::UnconfirmedTransport => "D-Bus submission is unconfirmed",
             Self::DeadlineElapsed => "D-Bus submission deadline elapsed; outcome unconfirmed",
+            Self::RevokedBeforeSend => "Control Center write revoked before send",
+            Self::UnconfirmedRevoked => "Control Center write revoked; submission unconfirmed",
         })
     }
 }
@@ -58,6 +63,23 @@ pub struct OwnerBinding<'a> {
     pub(super) destination: OwnedUniqueName,
     pub(super) bus: Bus,
     pub(super) service: &'static str,
+}
+/// Nonclone prepared submission tied to the original connection/owner binding.
+/// It retains no live reducer borrow while waiting for the actual method.
+pub struct PreparedBool<'binding, 'connection> {
+    binding: &'binding OwnerBinding<'connection>,
+    lease: WriteLease,
+    call: BoolCall,
+}
+impl PreparedBool<'_, '_> {
+    pub async fn submit(
+        self,
+        deadline: impl Future<Output = ()>,
+    ) -> Result<Submission, SubmitError> {
+        self.lease
+            .run(deadline, self.binding.send(self.call, &self.lease))
+            .await
+    }
 }
 impl<'a> OwnerBinding<'a> {
     pub fn from_verified_owner(
@@ -96,18 +118,14 @@ impl<'a> OwnerBinding<'a> {
             service: expected_service,
         })
     }
-    /// Consume one local review exactly once. The host calls at final
-    /// current native frame/owner/session admission, not via a delayed raw
-    /// action queue. References must point to the live reducer/controller,
-    /// not earlier snapshots. In-flight IO can be ambiguous on disconnect,
-    /// deadline or cancellation; never retry or claim confirmed readback.
-    pub async fn submit(
-        &self,
-        controller: &ControlCenter,
-        book: &ObservationBook,
+    /// Prepare once at the current live frame and exact service owner; the
+    /// independent reducer and presentation may then revoke during transport.
+    pub fn prepare_submit<'binding>(
+        &'binding self,
+        controller: &mut ControlCenter,
+        book: &mut ObservationBook,
         review: ReviewedBool,
-        deadline: impl Future<Output = ()>,
-    ) -> Result<Submission, SubmitError> {
+    ) -> Result<PreparedBool<'binding, 'a>, SubmitError> {
         let Some(call) = review.consume(controller, book, self.owner) else {
             return Err(SubmitError::Stale);
         };
@@ -117,18 +135,26 @@ impl<'a> OwnerBinding<'a> {
         if self.connection.is_closed() {
             return Err(SubmitError::Closed);
         }
-        // Poll the deadline first so an already expired review performs
-        // no IO. If it expires in flight, the result is unconfirmed.
-        futures_lite::future::or(
-            async {
-                deadline.await;
-                Err(SubmitError::DeadlineElapsed)
-            },
-            self.send(call),
-        )
-        .await
+        let target = match (self.owner.domain(), call.method) {
+            (Domain::Appearance, "setDarkMode") => WriteTarget::Appearance,
+            (Domain::Privacy, "setCameraEnabled") => WriteTarget::Privacy(PrivacyDevice::Camera),
+            (Domain::Privacy, "setMicrophoneEnabled") => {
+                WriteTarget::Privacy(PrivacyDevice::Microphone)
+            }
+            _ => return Err(SubmitError::BindingMismatch),
+        };
+        let lease =
+            WriteLease::acquire(controller, book, self.owner, target).ok_or(SubmitError::Stale)?;
+        Ok(PreparedBool {
+            binding: self,
+            lease,
+            call,
+        })
     }
-    async fn send(&self, call: BoolCall) -> Result<Submission, SubmitError> {
+    async fn send(&self, call: BoolCall, lease: &WriteLease) -> Result<Submission, SubmitError> {
+        if self.connection.is_closed() {
+            return Err(SubmitError::Closed);
+        }
         // The destination is the exact authenticated owner's unique bus name,
         // never a mutable well-known name that could now target replacement.
         match call.bus {
@@ -147,6 +173,7 @@ impl<'a> OwnerBinding<'a> {
                     .build()
                     .await
                     .map_err(|_| SubmitError::UnconfirmedTransport)?;
+                lease.before_send()?;
                 proxy
                     .call_noreply(call.method, &(call.enabled,))
                     .await
@@ -154,6 +181,7 @@ impl<'a> OwnerBinding<'a> {
                 Ok(Submission::SentNoReply)
             }
             Bus::System => {
+                lease.before_send()?;
                 let reply = self
                     .connection
                     .call_method(
@@ -490,10 +518,17 @@ mod tests {
             futures_lite::future::block_on(async {
                 let (a, b) = Channel::pair();
                 let guid = Guid::generate();
+                let (tx, rx) = async_channel::bounded(4);
+                // Register exact fixture interfaces before starting the
+                // private peer worker. Avoid post-build registration races in this synthetic setup.
                 let server = Builder::authenticated_socket(a, guid.clone())
                     .unwrap()
                     .p2p()
                     .unique_name(":1.70")
+                    .unwrap()
+                    .serve_at("/org/cutefish/Services/Appearance", Appearance(tx.clone()))
+                    .unwrap()
+                    .serve_at("/org/cutefish/Privacy", Privacy(tx))
                     .unwrap()
                     .build()
                     .await
@@ -506,20 +541,9 @@ mod tests {
                     .build()
                     .await
                     .unwrap();
-                eprintln!("private peers ready");
-                let (tx, rx) = async_channel::bounded(4);
-                server
-                    .object_server()
-                    .at("/org/cutefish/Services/Appearance", Appearance(tx.clone()))
-                    .await
-                    .unwrap();
-                server
-                    .object_server()
-                    .at("/org/cutefish/Privacy", Privacy(tx))
-                    .await
-                    .unwrap();
-                eprintln!("private objects registered");
-                let (book, _, a, p) = trusted_book();
+                assert!(!server.is_closed());
+                eprintln!("private peers and objects ready");
+                let (mut book, _, a, p) = trusted_book();
                 let mut c = shown(&book);
                 // The same private test connection emulates both source
                 // endpoints; production host supplies actual distinct shared
@@ -558,7 +582,9 @@ mod tests {
                 let expired = review(&mut c, &book, a, Tile::DarkMode);
                 assert_eq!(
                     appearance
-                        .submit(&c, &book, expired, std::future::ready(()))
+                        .prepare_submit(&mut c, &mut book, expired)
+                        .unwrap()
+                        .submit(std::future::ready(()))
                         .await,
                     Err(SubmitError::DeadlineElapsed)
                 );
@@ -567,7 +593,9 @@ mod tests {
                 let token = review(&mut c, &book, a, Tile::DarkMode);
                 assert_eq!(
                     appearance
-                        .submit(&c, &book, token, std::future::pending())
+                        .prepare_submit(&mut c, &mut book, token)
+                        .unwrap()
+                        .submit(std::future::pending())
                         .await,
                     Ok(Submission::SentNoReply)
                 );
@@ -595,7 +623,9 @@ mod tests {
                 let token = review(&mut c, &book, p, Tile::Camera);
                 assert_eq!(
                     privacy
-                        .submit(&c, &book, token, std::future::pending())
+                        .prepare_submit(&mut c, &mut book, token)
+                        .unwrap()
+                        .submit(std::future::pending())
                         .await,
                     Ok(Submission::MethodReturned)
                 );
@@ -610,10 +640,43 @@ mod tests {
                     }
                 );
                 assert_eq!(book.snapshot().unwrap().camera_enabled, Some(true));
+                // A genuine request was transmitted, so the previous settled
+                // domain stamp cannot authorize another pending write.
+                let blocked = review(&mut c, &book, p, Tile::Microphone);
+                assert!(matches!(
+                    privacy.prepare_submit(&mut c, &mut book, blocked),
+                    Err(SubmitError::Stale)
+                ));
+                assert!(rx.try_recv().is_err());
+                book.signal(
+                    p,
+                    Update::PrivacyChanged {
+                        device: PrivacyDevice::Microphone,
+                        enabled: true,
+                    },
+                )
+                .unwrap();
+                c.sync_observations(&book, 1).unwrap();
+                let unrelated = review(&mut c, &book, p, Tile::Microphone);
+                assert!(matches!(
+                    privacy.prepare_submit(&mut c, &mut book, unrelated),
+                    Err(SubmitError::Stale)
+                ));
+                book.signal(
+                    p,
+                    Update::PrivacyChanged {
+                        device: PrivacyDevice::Camera,
+                        enabled: false,
+                    },
+                )
+                .unwrap();
+                c.sync_observations(&book, 1).unwrap();
                 let token = review(&mut c, &book, p, Tile::Microphone);
                 assert_eq!(
                     privacy
-                        .submit(&c, &book, token, std::future::pending())
+                        .prepare_submit(&mut c, &mut book, token)
+                        .unwrap()
+                        .submit(std::future::pending())
                         .await,
                     Err(SubmitError::UnconfirmedTransport)
                 );
@@ -628,6 +691,195 @@ mod tests {
                 );
                 assert_eq!(book.snapshot().unwrap().microphone_enabled, Some(true));
                 assert!(rx.try_recv().is_err());
+            });
+        }
+
+        struct BlockingPrivacy {
+            entered: async_channel::Sender<Call>,
+            release: async_channel::Receiver<()>,
+        }
+        #[zbus::interface(name = "org.cutefish.Privacy")]
+        impl BlockingPrivacy {
+            #[zbus(name = "setCameraEnabled")]
+            async fn set_camera_enabled(&self, #[zbus(header)] h: Header<'_>, enabled: bool) {
+                self.entered.send(capture(h, enabled)).await.unwrap();
+                let _ = self.release.recv().await;
+            }
+        }
+        #[test]
+        #[ignore = "Run isolated: private P2P Channel fixtures may intermittently stall"]
+        fn reviewed_write_revokes_before_send_and_after_remote_entry_without_retry() {
+            futures_lite::future::block_on(async {
+                let (a, b) = Channel::pair();
+                let guid = Guid::generate();
+                let (tx, entered) = async_channel::bounded(2);
+                let (release, rx) = async_channel::bounded(1);
+                let server = Builder::authenticated_socket(a, guid.clone())
+                    .unwrap()
+                    .p2p()
+                    .unique_name(":1.70")
+                    .unwrap()
+                    .serve_at(
+                        "/org/cutefish/Privacy",
+                        BlockingPrivacy {
+                            entered: tx,
+                            release: rx,
+                        },
+                    )
+                    .unwrap()
+                    .build()
+                    .await
+                    .unwrap();
+                let client = Builder::authenticated_socket(b, guid)
+                    .unwrap()
+                    .p2p()
+                    .unique_name(":1.71")
+                    .unwrap()
+                    .build()
+                    .await
+                    .unwrap();
+                assert!(!server.is_closed());
+                let (mut book, session, _, owner) = trusted_book();
+                let mut c = shown(&book);
+                let binding = OwnerBinding::from_verified_owner(
+                    &client,
+                    &book,
+                    owner,
+                    Bus::System,
+                    PRIVACY_SERVICE,
+                    ":1.70",
+                )
+                .unwrap();
+
+                // Closing and recreating a same-visible page never restores a
+                // prepared write from its predecessor.
+                let token = review(&mut c, &book, owner, Tile::Camera);
+                let prepared = binding.prepare_submit(&mut c, &mut book, token).unwrap();
+                c.dispatch(
+                    frame(&c),
+                    super::super::super::interaction::Intent::Close,
+                    1,
+                )
+                .unwrap();
+                c.open_main(ModulesStyle::Grouped).unwrap();
+                let overlap = review(&mut c, &book, owner, Tile::Camera);
+                assert!(matches!(
+                    binding.prepare_submit(&mut c, &mut book, overlap),
+                    Err(SubmitError::Stale)
+                ));
+                assert_eq!(
+                    prepared.submit(std::future::pending()).await,
+                    Err(SubmitError::RevokedBeforeSend)
+                );
+                assert!(entered.try_recv().is_err());
+
+                // Same domain observation, even identical, revokes prior
+                // grant before it reaches the unique remote owner.
+                let token = review(&mut c, &book, owner, Tile::Camera);
+                let prepared = binding.prepare_submit(&mut c, &mut book, token).unwrap();
+                let camera = Update::PrivacyChanged {
+                    device: PrivacyDevice::Camera,
+                    enabled: true,
+                };
+                book.signal(owner, camera.clone()).unwrap();
+                c.sync_observations(&book, 2).unwrap();
+                assert_eq!(
+                    prepared.submit(std::future::pending()).await,
+                    Err(SubmitError::RevokedBeforeSend)
+                );
+                assert!(entered.try_recv().is_err());
+
+                let token = review(&mut c, &book, owner, Tile::Camera);
+                let prepared = binding.prepare_submit(&mut c, &mut book, token).unwrap();
+                let replaced = book.bind_owner(session, Domain::Privacy).unwrap().unwrap();
+                assert_ne!(owner, replaced);
+                book.signal(replaced, camera).unwrap();
+                book.signal(
+                    replaced,
+                    Update::PrivacyChanged {
+                        device: PrivacyDevice::Microphone,
+                        enabled: true,
+                    },
+                )
+                .unwrap();
+                c.sync_observations(&book, 3).unwrap();
+                assert_eq!(
+                    prepared.submit(std::future::pending()).await,
+                    Err(SubmitError::RevokedBeforeSend)
+                );
+                assert!(entered.try_recv().is_err());
+
+                let binding = OwnerBinding::from_verified_owner(
+                    &client,
+                    &book,
+                    replaced,
+                    Bus::System,
+                    PRIVACY_SERVICE,
+                    ":1.70",
+                )
+                .unwrap();
+                let token = review(&mut c, &book, replaced, Tile::Camera);
+                let prepared = binding.prepare_submit(&mut c, &mut book, token).unwrap();
+                // Real private peer method entry proves potential execution.
+                // Lock the trusted book without holding a live borrow; no
+                // waiting for the remote method and no claim of cancellation.
+                let (result, ()) =
+                    futures_lite::future::zip(prepared.submit(std::future::pending()), async {
+                        assert_eq!(
+                            entered.recv().await.unwrap(),
+                            Call {
+                                member: "setCameraEnabled".into(),
+                                destination: ":1.70".into(),
+                                no_reply: false,
+                                enabled: false
+                            }
+                        );
+                        assert!(book.revoke_session(session));
+                        c.invalidate().unwrap();
+                    })
+                    .await;
+                assert_eq!(result, Err(SubmitError::UnconfirmedRevoked));
+                assert!(book.snapshot().is_none());
+                release.send(()).await.unwrap();
+                let next = book.begin_session().unwrap();
+                assert_ne!(next, session);
+                assert_eq!(book.snapshot().unwrap().camera_enabled, None);
+                assert!(entered.try_recv().is_err());
+                // A fresh session and actual observed owner/value, not stale
+                // receipt replay. The new explicit review is independent.
+                let fresh = book.bind_owner(next, Domain::Privacy).unwrap().unwrap();
+                book.signal(
+                    fresh,
+                    Update::PrivacyChanged {
+                        device: PrivacyDevice::Camera,
+                        enabled: true,
+                    },
+                )
+                .unwrap();
+                c.sync_observations(&book, 4).unwrap();
+                c.open_main(ModulesStyle::Grouped).unwrap();
+                let binding = OwnerBinding::from_verified_owner(
+                    &client,
+                    &book,
+                    fresh,
+                    Bus::System,
+                    PRIVACY_SERVICE,
+                    ":1.70",
+                )
+                .unwrap();
+                let token = review(&mut c, &book, fresh, Tile::Camera);
+                let prepared = binding.prepare_submit(&mut c, &mut book, token).unwrap();
+                let (result, ()) =
+                    futures_lite::future::zip(prepared.submit(std::future::pending()), async {
+                        let call = entered.recv().await.unwrap();
+                        assert_eq!(call.member, "setCameraEnabled");
+                        assert!(!call.enabled);
+                        release.send(()).await.unwrap();
+                    })
+                    .await;
+                assert_eq!(result, Ok(Submission::MethodReturned));
+                assert_eq!(book.snapshot().unwrap().camera_enabled, Some(true));
+                assert!(entered.try_recv().is_err());
             });
         }
     }

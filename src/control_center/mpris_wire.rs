@@ -6,10 +6,13 @@
 //! art loader or source of arbitrary player-name/method authority.
 use super::{
     interaction::{ControlCenter, ReviewedMedia},
-    observations::{BookError, Domain, ObservationBook, OwnerPin, ReadLease, ReadTicket, Update},
+    observations::{
+        BookError, Domain, ObservationBook, OwnerPin, ReadLease, ReadTicket, Update, WriteTarget,
+    },
     projection::MediaAction,
     state::{MAX_TEXT_BYTES, MediaState},
     wire_client::{Submission, SubmitError},
+    write_lease::WriteLease,
 };
 use std::{collections::HashMap, future::Future};
 use zbus::{
@@ -324,27 +327,45 @@ impl<'a> CurrentPlayerBinding<'a> {
         let player = query(self, PLAYER).await?;
         Ok((root, player))
     }
-    pub async fn submit(
-        &self,
-        controller: &ControlCenter,
-        book: &ObservationBook,
+    pub fn prepare_submit<'binding>(
+        &'binding self,
+        controller: &mut ControlCenter,
+        book: &mut ObservationBook,
         review: ReviewedMedia,
-        deadline: impl Future<Output = ()>,
-    ) -> Result<Submission, SubmitError> {
+    ) -> Result<PreparedMedia<'binding, 'a>, SubmitError> {
         let Some(action) = review.consume(controller, book, self.owner) else {
             return Err(SubmitError::Stale);
         };
         if self.connection.is_closed() {
             return Err(SubmitError::Closed);
         }
-        futures_lite::future::or(
-            async {
-                deadline.await;
-                Err(SubmitError::DeadlineElapsed)
-            },
-            async {
-                let proxy: zbus::Proxy<'_> = zbus::proxy::Builder::new(self.connection)
-                    .destination(self.destination.as_str())
+        let lease = WriteLease::acquire(controller, book, self.owner, WriteTarget::Media)
+            .ok_or(SubmitError::Stale)?;
+        Ok(PreparedMedia {
+            binding: self,
+            lease,
+            action,
+        })
+    }
+}
+/// Nonclone submission tied to original connection and unique service owner.
+pub struct PreparedMedia<'binding, 'connection> {
+    binding: &'binding CurrentPlayerBinding<'connection>,
+    lease: WriteLease,
+    action: MediaAction,
+}
+impl PreparedMedia<'_, '_> {
+    pub async fn submit(
+        self,
+        deadline: impl Future<Output = ()>,
+    ) -> Result<Submission, SubmitError> {
+        self.lease
+            .run(deadline, async {
+                if self.binding.connection.is_closed() {
+                    return Err(SubmitError::Closed);
+                }
+                let proxy: zbus::Proxy<'_> = zbus::proxy::Builder::new(self.binding.connection)
+                    .destination(self.binding.destination.as_str())
                     .map_err(|_| SubmitError::BindingMismatch)?
                     .path(PATH)
                     .map_err(|_| SubmitError::BindingMismatch)?
@@ -354,15 +375,14 @@ impl<'a> CurrentPlayerBinding<'a> {
                     .build()
                     .await
                     .map_err(|_| SubmitError::UnconfirmedTransport)?;
+                self.lease.before_send()?;
                 proxy
-                    .call_noreply(method(action), &())
+                    .call_noreply(method(self.action), &())
                     .await
                     .map_err(|_| SubmitError::UnconfirmedTransport)?;
-                // Source method submission only, not playback confirmation.
                 Ok(Submission::SentNoReply)
-            },
-        )
-        .await
+            })
+            .await
     }
 }
 
@@ -658,7 +678,9 @@ mod tests {
                     .unwrap();
                 assert_eq!(
                     binding
-                        .submit(&c, &book, token, std::future::pending())
+                        .prepare_submit(&mut c, &mut book, token)
+                        .unwrap()
+                        .submit(std::future::pending())
                         .await,
                     Ok(Submission::SentNoReply)
                 );

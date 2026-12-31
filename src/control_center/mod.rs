@@ -39,3 +39,6 @@ pub mod observations;
 pub mod osd_level_wire;
 #[cfg(feature = "dbus")]
 pub mod wire_client;
+
+#[cfg(feature = "dbus")]
+mod write_lease;

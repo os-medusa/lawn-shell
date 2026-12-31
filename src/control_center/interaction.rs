@@ -155,6 +155,8 @@ pub struct ControlCenter {
     brightness_revision: Option<OwnerRevision>,
     #[cfg(feature = "dbus")]
     media_revision: Option<OwnerRevision>,
+    #[cfg(feature = "dbus")]
+    write_cancel: Option<async_channel::Sender<()>>,
     revision: u64,
     page: Option<Page>,
     style: ModulesStyle,
@@ -181,6 +183,8 @@ impl Default for ControlCenter {
             brightness_revision: None,
             #[cfg(feature = "dbus")]
             media_revision: None,
+            #[cfg(feature = "dbus")]
+            write_cancel: None,
             revision: 0,
             page: None,
             style: ModulesStyle::Grouped,
@@ -191,7 +195,30 @@ impl Default for ControlCenter {
     }
 }
 impl ControlCenter {
+    #[cfg(feature = "dbus")]
+    fn retire_write(&mut self) {
+        if let Some(old) = &self.write_cancel {
+            old.close();
+        }
+    }
+    #[cfg(feature = "dbus")]
+    pub(super) fn start_write(&mut self) -> Option<async_channel::Receiver<()>> {
+        // Even a revoked old local grant must be consumed/dropped before
+        // a new one can enter the serial foreground submission path.
+        if self
+            .write_cancel
+            .as_ref()
+            .is_some_and(|old| old.receiver_count() != 0)
+        {
+            return None;
+        }
+        let (send, recv) = async_channel::bounded(1);
+        self.write_cancel = Some(send);
+        Some(recv)
+    }
     fn bump(&mut self) -> Result<(), ObservationError> {
+        #[cfg(feature = "dbus")]
+        self.retire_write();
         if self.stopped {
             return Err(ObservationError::RevisionExhausted);
         }
@@ -218,6 +245,8 @@ impl ControlCenter {
         self.close();
     }
     fn close(&mut self) {
+        #[cfg(feature = "dbus")]
+        self.retire_write();
         self.page = None;
         self.scan_due = None;
         self.bluetooth_pending = None;
