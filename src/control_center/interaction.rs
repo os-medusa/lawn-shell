@@ -98,16 +98,28 @@ impl ReviewedBool {
         book: &ObservationBook,
         binding: OwnerPin,
     ) -> Option<BoolCall> {
-        (binding == self.owner.owner()
-            && book.revision_current(self.owner)
-            && controller.book_session == book.session_pin()
-            && controller.bool_revision(binding.domain()) == Some(self.owner)
-            && book.snapshot() == Some(&controller.observed)
-            && controller.instance == Some(self.after.instance)
-            && controller.revision == self.after.revision
-            && controller.page == Some(self.after.page)
-            && !controller.stopped)
+        controller
+            .wire_current(book, binding, self.owner, self.after)
             .then_some(self.call)
+    }
+}
+#[cfg(feature = "dbus")]
+pub struct ReviewedBrightness {
+    value: i32,
+    after: FramePin,
+    owner: OwnerRevision,
+}
+#[cfg(feature = "dbus")]
+impl ReviewedBrightness {
+    pub(super) fn consume(
+        self,
+        controller: &ControlCenter,
+        book: &ObservationBook,
+        binding: OwnerPin,
+    ) -> Option<i32> {
+        controller
+            .wire_current(book, binding, self.owner, self.after)
+            .then_some(self.value)
     }
 }
 pub struct ControlCenter {
@@ -120,6 +132,8 @@ pub struct ControlCenter {
     appearance_revision: Option<OwnerRevision>,
     #[cfg(feature = "dbus")]
     privacy_revision: Option<OwnerRevision>,
+    #[cfg(feature = "dbus")]
+    brightness_revision: Option<OwnerRevision>,
     revision: u64,
     page: Option<Page>,
     style: ModulesStyle,
@@ -142,6 +156,8 @@ impl Default for ControlCenter {
             appearance_revision: None,
             #[cfg(feature = "dbus")]
             privacy_revision: None,
+            #[cfg(feature = "dbus")]
+            brightness_revision: None,
             revision: 0,
             page: None,
             style: ModulesStyle::Grouped,
@@ -173,6 +189,7 @@ impl ControlCenter {
         {
             self.appearance_revision = None;
             self.privacy_revision = None;
+            self.brightness_revision = None;
         }
         self.close();
     }
@@ -231,6 +248,9 @@ impl ControlCenter {
                 .and_then(|owner| book.owner_revision(owner));
             self.privacy_revision = book
                 .owner_pin(Domain::Privacy)
+                .and_then(|owner| book.owner_revision(owner));
+            self.brightness_revision = book
+                .owner_pin(Domain::Brightness)
                 .and_then(|owner| book.owner_revision(owner));
         }
         self.observe_state(state.clone(), now)
@@ -502,10 +522,29 @@ impl ControlCenter {
         Ok(result)
     }
     #[cfg(feature = "dbus")]
-    fn bool_revision(&self, domain: Domain) -> Option<OwnerRevision> {
+    fn wire_current(
+        &self,
+        book: &ObservationBook,
+        binding: OwnerPin,
+        stamp: OwnerRevision,
+        after: FramePin,
+    ) -> bool {
+        binding == stamp.owner()
+            && book.revision_current(stamp)
+            && self.book_session == book.session_pin()
+            && self.wire_revision(binding.domain()) == Some(stamp)
+            && book.snapshot() == Some(&self.observed)
+            && self.instance == Some(after.instance)
+            && self.revision == after.revision
+            && self.page == Some(after.page)
+            && !self.stopped
+    }
+    #[cfg(feature = "dbus")]
+    fn wire_revision(&self, domain: Domain) -> Option<OwnerRevision> {
         match domain {
             Domain::Appearance => self.appearance_revision,
             Domain::Privacy => self.privacy_revision,
+            Domain::Brightness => self.brightness_revision,
             _ => None,
         }
     }
@@ -539,7 +578,7 @@ impl ControlCenter {
         // A byte-for-byte identical new service owner or newer signal/read
         // revision cannot make an earlier painted frame an action against
         // the replacement owner. Require the exact synchronized revision.
-        if self.bool_revision(domain) != Some(stamp) {
+        if self.wire_revision(domain) != Some(stamp) {
             return Ok(None);
         }
         let Some(dispatch) = self.dispatch(pin, Intent::Tile(tile), now)? else {
@@ -558,6 +597,47 @@ impl ControlCenter {
         };
         Ok(Some(ReviewedBool {
             call,
+            after,
+            owner: stamp,
+        }))
+    }
+    /// Source CC Display slider is 1..=100; OSD has a distinct zero-capable
+    /// level owner. This token is only the explicitly current visible CC
+    /// slider intent, not a generic raw brightness authority.
+    #[cfg(feature = "dbus")]
+    pub fn review_brightness(
+        &mut self,
+        book: &ObservationBook,
+        owner: OwnerPin,
+        pin: FramePin,
+        value: i32,
+        now: u64,
+    ) -> Result<Option<ReviewedBrightness>, ObservationError> {
+        if owner.domain() != Domain::Brightness
+            || self.book_session != book.session_pin()
+            || book.snapshot() != Some(&self.observed)
+        {
+            return Ok(None);
+        }
+        let Some(stamp) = book.owner_revision(owner) else {
+            return Ok(None);
+        };
+        if self.wire_revision(Domain::Brightness) != Some(stamp) {
+            return Ok(None);
+        }
+        let Some(dispatch) = self.dispatch(pin, Intent::Brightness(value), now)? else {
+            return Ok(None);
+        };
+        let [R::Framework(F::SetBrightness(value))] = dispatch.requests.as_slice() else {
+            return Ok(None);
+        };
+        let after = FramePin {
+            instance: self.instance.ok_or(ObservationError::RevisionExhausted)?,
+            revision: self.revision,
+            page: self.page.ok_or(ObservationError::InvalidIdentity)?,
+        };
+        Ok(Some(ReviewedBrightness {
+            value: *value,
             after,
             owner: stamp,
         }))

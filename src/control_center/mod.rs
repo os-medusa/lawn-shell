@@ -28,6 +28,8 @@ pub mod power_view;
 #[cfg(feature = "gui")]
 mod privacy_view;
 
+#[cfg(feature = "dbus")]
+pub mod brightness_wire;
 pub mod observations;
 #[cfg(feature = "dbus")]
 pub mod wire_client;

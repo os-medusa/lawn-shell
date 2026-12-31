@@ -77,6 +77,12 @@ pub struct ReadTicket {
     owner: OwnerPin,
     revision: u64,
 }
+#[cfg(feature = "dbus")]
+impl ReadTicket {
+    pub(super) fn owner(self) -> OwnerPin {
+        self.owner
+    }
+}
 /// Pinned source uses /var/lib/cutefish-privacy/{camera,microphone}-off.
 /// A known present marker means disabled; only *verified* absence means
 /// enabled. Permission/IO/owner errors are Unknown, not mistaken for absent.
@@ -202,6 +208,8 @@ struct Slot {
     owner: Option<OwnerPin>,
     revision: u64,
     pending: Option<ReadTicket>,
+    #[cfg(feature = "dbus")]
+    read_started: bool,
 }
 // A recreated local book must not accept tokens from an earlier book in
 // the same process. No service data or authentication is stored globally.
@@ -357,7 +365,41 @@ impl ObservationBook {
             revision: self.advance(owner)?,
         };
         self.slots[owner.domain.index()].pending = Some(ticket);
+        #[cfg(feature = "dbus")]
+        {
+            self.slots[owner.domain.index()].read_started = false;
+        }
         Ok(Some(ticket))
+    }
+    /// One transport start for each current local read ticket. The shared
+    /// host still applies its later result with finish_read; callers cannot
+    /// use a copied ticket to issue multiple reads through this seam.
+    #[cfg(feature = "dbus")]
+    pub(super) fn mark_read_started(&mut self, ticket: ReadTicket) -> bool {
+        if !self.current(ticket.owner) {
+            return false;
+        }
+        let slot = &mut self.slots[ticket.owner.domain.index()];
+        if slot.pending != Some(ticket) || slot.read_started {
+            return false;
+        }
+        slot.read_started = true;
+        true
+    }
+    #[cfg(feature = "dbus")]
+    pub(super) fn read_started_current(&self, ticket: ReadTicket) -> bool {
+        if !self.current(ticket.owner) {
+            return false;
+        }
+        let slot = &self.slots[ticket.owner.domain.index()];
+        slot.pending == Some(ticket) && slot.read_started
+    }
+    /// Retire a cancelled/timed-out exact pending read as unknown. An
+    /// older ticket cannot erase the replacement owner's or newer signal's
+    /// observation. The host calls this when its IO future is cancelled
+    /// before it can return an explicit result receipt.
+    pub fn cancel_read(&mut self, ticket: ReadTicket) -> Result<bool, BookError> {
+        self.finish_read(ticket, Update::Unavailable(ticket.owner.domain))
     }
     pub fn finish_read(&mut self, ticket: ReadTicket, update: Update) -> Result<bool, BookError> {
         if !self.current(ticket.owner)

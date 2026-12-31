@@ -53,11 +53,11 @@ impl std::error::Error for SubmitError {}
 /// that verified unique name is the actual owner of this well-known service
 /// on this *same* session/system connection; a local pin alone is not proof.
 pub struct OwnerBinding<'a> {
-    connection: &'a Connection,
-    owner: OwnerPin,
-    destination: OwnedUniqueName,
-    bus: Bus,
-    service: &'static str,
+    pub(super) connection: &'a Connection,
+    pub(super) owner: OwnerPin,
+    pub(super) destination: OwnedUniqueName,
+    pub(super) bus: Bus,
+    pub(super) service: &'static str,
 }
 impl<'a> OwnerBinding<'a> {
     pub fn from_verified_owner(
@@ -74,6 +74,7 @@ impl<'a> OwnerBinding<'a> {
         let (expected_bus, expected_service) = match owner.domain() {
             Domain::Appearance => (Bus::Session, APPEARANCE_SERVICE),
             Domain::Privacy => (Bus::System, PRIVACY_SERVICE),
+            Domain::Brightness => (Bus::Session, super::brightness_wire::SERVICE),
             _ => return Err(SubmitError::BindingMismatch),
         };
         if bus != expected_bus || service != expected_service {
