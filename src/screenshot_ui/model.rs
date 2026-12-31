@@ -258,32 +258,82 @@ pub fn between(bounds: Rect, a: Point, b: Point) -> Option<Rect> {
     };
     r.valid().then_some(r)
 }
-/// Source partial-selection drag: Alt draws from the centre, then clamps
-/// both corners to the output. Ordinary selection remains anchor-to-pointer.
+/// Source partial-selection drag: Alt draws from the centre; Shift locks the
+/// previous draft's perpendicular extent while following the dominant axis.
 pub fn partial_drag_rect(bounds: Rect, anchor: Point, p: Point, alt: bool) -> Option<Rect> {
-    if !bounds.valid() {
-        return None;
+    PartialDrag::new(bounds, anchor)?.update(p, alt, false)
+}
+
+/// Internal gesture geometry, including zero extents before a valid selection.
+/// The source locks the *previous* draft at the first Shift sample, not the
+/// newly calculated rectangle; retain that draft even if it has a zero extent.
+#[derive(Clone, Copy)]
+pub(super) struct PartialDrag {
+    bounds: Rect,
+    anchor: Point,
+    draft: Rect,
+    shift_lock: Option<(Point, Rect)>,
+}
+
+impl PartialDrag {
+    pub(super) fn new(bounds: Rect, anchor: Point) -> Option<Self> {
+        if !bounds.valid() {
+            return None;
+        }
+        let anchor = Point {
+            x: i64::from(anchor.x).clamp(i64::from(bounds.x), bounds.right()) as i32,
+            y: i64::from(anchor.y).clamp(i64::from(bounds.y), bounds.bottom()) as i32,
+        };
+        Some(Self {
+            bounds,
+            anchor,
+            draft: Rect {
+                x: anchor.x,
+                y: anchor.y,
+                width: 0,
+                height: 0,
+            },
+            shift_lock: None,
+        })
     }
-    if !alt {
-        return between(bounds, anchor, p);
+
+    pub(super) fn update(&mut self, p: Point, alt: bool, shift: bool) -> Option<Rect> {
+        let (x, y) = (i64::from(self.anchor.x), i64::from(self.anchor.y));
+        let (px, py) = (i64::from(p.x), i64::from(p.y));
+        let (mut left, mut top, mut right, mut bottom) = if alt {
+            let dx = (px - x).abs();
+            let dy = (py - y).abs();
+            (x - dx, y - dy, x + dx, y + dy)
+        } else {
+            (x.min(px), y.min(py), x.max(px), y.max(py))
+        };
+        if shift {
+            let (first, locked) = *self.shift_lock.get_or_insert((p, self.draft));
+            let dx = (px - i64::from(first.x)).abs();
+            let dy = (py - i64::from(first.y)).abs();
+            if dx >= dy {
+                top = i64::from(locked.y);
+                bottom = locked.bottom();
+            } else {
+                left = i64::from(locked.x);
+                right = locked.right();
+            }
+        } else {
+            self.shift_lock = None;
+        }
+        let bounds = self.bounds;
+        let clamp_x = |x: i64| x.clamp(i64::from(bounds.x), bounds.right()) as i32;
+        let clamp_y = |y: i64| y.clamp(i64::from(bounds.y), bounds.bottom()) as i32;
+        let (left, right) = (clamp_x(left), clamp_x(right));
+        let (top, bottom) = (clamp_y(top), clamp_y(bottom));
+        self.draft = Rect {
+            x: left,
+            y: top,
+            width: left.abs_diff(right),
+            height: top.abs_diff(bottom),
+        };
+        self.draft.valid().then_some(self.draft)
     }
-    let x = i64::from(anchor.x).clamp(i64::from(bounds.x), bounds.right());
-    let y = i64::from(anchor.y).clamp(i64::from(bounds.y), bounds.bottom());
-    let dx = (i64::from(p.x) - x).abs();
-    let dy = (i64::from(p.y) - y).abs();
-    let clamp_x = |x: i64| x.clamp(i64::from(bounds.x), bounds.right()) as i32;
-    let clamp_y = |y: i64| y.clamp(i64::from(bounds.y), bounds.bottom()) as i32;
-    between(
-        bounds,
-        Point {
-            x: clamp_x(x - dx),
-            y: clamp_y(y - dy),
-        },
-        Point {
-            x: clamp_x(x + dx),
-            y: clamp_y(y + dy),
-        },
-    )
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Handle {
