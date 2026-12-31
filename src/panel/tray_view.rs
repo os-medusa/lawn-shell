@@ -22,7 +22,7 @@ const MAX_DRAWN: usize = 32;
 const MAX_SIDE: u32 = 512;
 const MAX_PIXMAP_BYTES: usize = 16 * 1024 * 1024;
 const ICON_SIZE: u32 = 16;
-const TRAY_WIDTH: f32 = 40.;
+pub(super) const TRAY_WIDTH: f32 = 40.;
 
 /// The trusted shared host supplies a genuine current configured-frame
 /// serial. This local value cannot prove Wayland presentation or focus.

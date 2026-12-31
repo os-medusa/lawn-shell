@@ -8,7 +8,7 @@ use gpui::{
     layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions},
     point, px, size,
 };
-use lawn_toolkit::ui::{controls, theme::Theme};
+use lawn_toolkit::ui::{button::size_for_label, controls, label::Label, theme::Theme};
 use std::rc::Rc;
 pub type Dispatch = Rc<dyn Fn(Intent, &mut App)>;
 const ITEM_PAD: f32 = 12.;
@@ -55,9 +55,13 @@ fn plain_label(text: &str) -> String {
     }
     result
 }
+fn measured_width(label: &str, window: &Window, cx: &App) -> f32 {
+    size_for_label(Label::new(label).size_hint(window, cx), Theme::current(cx))
+        .width
+        .ceil() as f32
+}
 fn control(
-    id: String,
-    label: String,
+    (id, label, full_width): (String, String, Option<f32>),
     stamp: Stamp,
     op: Option<Operation>,
     dispatch: Dispatch,
@@ -65,7 +69,13 @@ fn control(
     cx: &App,
 ) -> AnyElement {
     let disabled = op.is_none();
-    let b = controls::button_with_state(id.clone(), label, disabled, window, cx)
+    let button = controls::button_with_state(id.clone(), label, disabled, window, cx);
+    let button = if let Some(width) = full_width {
+        button.w(px(width))
+    } else {
+        button
+    };
+    let b = button
         .h(px(24.))
         .px(px(ITEM_PAD))
         .on_click(move |_, _, cx| {
@@ -122,8 +132,53 @@ fn strip_inner(
         .flex()
         .items_center();
     let s = &p.observation;
-    let render = |id: String, label: String, op| {
-        control(id, label, p.stamp, op, dispatch.clone(), window, cx)
+    let natural = |label: &str| measured_width(label, window, cx);
+    // Size only the two observed eliding trailing labels to measured
+    // stock content plus rounding/border reserve, when the actual current
+    // strip can also fit all its other controls. Narrow surfaces keep the
+    // existing stock widths/elision and left overflow behavior.
+    let tray_width = tray_controls.as_ref().map_or_else(
+        || s.tray.iter().map(|row| natural(&row.name)).sum::<f32>(),
+        |items| items.len() as f32 * super::tray_view::TRAY_WIDTH,
+    );
+    let left_width = if s.user_menu { natural("User") } else { 0. }
+        + s.menu.as_ref().map_or(0., |menu| {
+            Label::new(menu.title.as_str())
+                .size_hint(window, cx)
+                .width
+                .ceil() as f32
+                + 2. * ITEM_PAD
+                + menu
+                    .children(0)
+                    .into_iter()
+                    .filter(|row| !row.separator)
+                    .map(|row| natural(&plain_label(&row.label)))
+                    .sum::<f32>()
+        });
+    let right_width = tray_width
+        + s.statuses
+            .iter()
+            .map(|row| natural(&row.label))
+            .sum::<f32>()
+        + if s.control_center {
+            natural("Control Center") + 2.
+        } else {
+            0.
+        }
+        + s.clock.as_ref().map_or(0., |clock| natural(clock) + 2.);
+    let fit_trailing = left_width + right_width <= f32::from(window.bounds().size.width);
+    let render = |id: String, label: String, op: Option<Operation>| {
+        let width = (fit_trailing
+            && matches!(op, Some(Operation::ControlCenter | Operation::Calendar)))
+        .then(|| natural(&label) + 2.);
+        control(
+            (id, label, width),
+            p.stamp,
+            op,
+            dispatch.clone(),
+            window,
+            cx,
+        )
     };
     if s.user_menu {
         left = left.child(render(
@@ -227,8 +282,11 @@ pub fn menu_rows(
             submenu: row.submenu,
         });
         column = column.child(control(
-            format!("panel-popup-row-{}", row.id),
-            plain_label(&row.label),
+            (
+                format!("panel-popup-row-{}", row.id),
+                plain_label(&row.label),
+                None,
+            ),
             stamp,
             op,
             dispatch.clone(),
@@ -311,7 +369,7 @@ mod native_tests {
                     label: "80%".into()
                 }],
                 tray: vec![],
-                clock: Some("12:30".into()),
+                clock: Some("Thu 12:34".into()),
                 control_center: true,
                 user_menu: true,
             }
@@ -324,18 +382,50 @@ mod native_tests {
             p: initial,
             dispatch: Rc::new(move |i, _| sink.borrow_mut().push(i)),
         });
+        visual.simulate_resize(size(px(1280.), px(32.)));
         visual.update(|w, cx| w.draw(cx).clear(cx));
         let user = visual.debug_bounds("panel-user").unwrap();
         let menu = visual.debug_bounds("panel-menu-1").unwrap();
         let battery = visual.debug_bounds("panel-status-Battery").unwrap();
         let control = visual.debug_bounds("panel-control-center").unwrap();
         let clock = visual.debug_bounds("panel-clock").unwrap();
+        let (need_control, need_clock) = visual.update(|w, cx| {
+            let measured = |text| {
+                lawn_toolkit::ui::button::size_for_label(
+                    lawn_toolkit::ui::label::Label::new(text).size_hint(w, cx),
+                    Theme::current(cx),
+                )
+                .width
+                .ceil() as f32
+                    + 2.
+            };
+            (measured("Control Center"), measured("Thu 12:34"))
+        });
+        assert!(
+            f32::from(control.size.width) >= need_control
+                && f32::from(clock.size.width) >= need_clock,
+            "actual control {:?} clock {:?}, measured targets {need_control}/{need_clock}",
+            control.size.width,
+            clock.size.width
+        );
         assert!(
             user.right() < menu.left()
                 && menu.right() <= battery.left()
                 && battery.right() <= control.left()
                 && control.right() <= clock.left()
         );
+        visual.simulate_resize(size(px(300.), px(32.)));
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        let narrow_control = visual.debug_bounds("panel-control-center").unwrap();
+        let narrow_clock = visual.debug_bounds("panel-clock").unwrap();
+        assert!(
+            f32::from(narrow_control.size.width) < need_control
+                && f32::from(narrow_clock.size.width) < need_clock,
+            "narrow strip must not force full trailing widths"
+        );
+        visual.simulate_resize(size(px(1280.), px(32.)));
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        let clock = visual.debug_bounds("panel-clock").unwrap();
         visual.simulate_click(
             point(
                 clock.left() + clock.size.width / 2.,
