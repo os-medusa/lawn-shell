@@ -21,7 +21,7 @@ The compositor does not depend on this shell. The shell uses client-side Wayland
 
 | Module | Status |
 |---|---|
-| Notifications (banner, center, DND, history, freedesktop API) | State, D-Bus adapter and compatible storage implemented; runtime and presentation in development |
+| Notifications (banner, center, DND, history, freedesktop API) | State, serial D-Bus service, storage lease and presentation fencing implemented; native UI integration in progress |
 | OSD | Planned after notification acceptance |
 | Control Center | Planned after OSD |
 | Launcher, clipboard history, screenshot UI, Dock, Panel | Planned; existing external components are unchanged |
@@ -41,14 +41,39 @@ cargo test --locked
 cargo run --locked -- --version
 ```
 
-The initial executable is a scaffold; the notification runtime is not enabled
-until its modules and initialization paths have been verified.
+The executable currently exposes help and version only. The module service
+can be exercised with isolated fixtures; normal startup is deliberately not
+enabled until the presentation authority contract below is available and
+the actual native UI lifecycle is verified.
 
-The isolated tests cover model lifecycle, D-Bus wire behavior and legacy history/settings fixtures. Real session ownership and native surfaces are not yet verified. Do not start a second owner of `org.freedesktop.Notifications` in a real desktop session. Native UI will use Wayland LayerShell, not ordinary application windows.
+The isolated tests cover model lifecycle, D-Bus wire behavior, serial service
+cancellation and failure, legacy history/settings, installed application
+projection, storage exclusivity and presentation fencing. The test-only
+D-Bus features do not enter the default build. The private Unix-socket
+ownership collision test is not runnable in the restricted cloud sandbox.
+Real session ownership and native surfaces are not yet verified. Do not
+start a second owner of `org.freedesktop.Notifications` in a real desktop
+session. Native UI will use Wayland LayerShell, not ordinary application
+windows.
 
 ## Known boundaries
 
 No X11/XWayland, DRM/KMS, window manager, or compositor renderer is implemented here. Session lock, secure input and authoritative output geometry must use real supported compositor/session contracts; missing authority is an explicit limitation, not a guessed state. Existing Lawn Compositor, Dock and Panel repositories are not modified by this migration.
+
+### Current compatibility limitations
+
+- Legacy history and notification settings use the original Cutefish paths.
+  Both D-Bus names are reserved before the storage lease or settings/history
+  are opened. The cooperative lease prevents a replacement Lawn Shell from
+  writing during an old shell's unfinished storage job, including after a
+  bus disconnect. It does not lock unrelated legacy compositor writers.
+- The application settings projection only resolves existing policy keys
+  against installed desktop entries. It does not authenticate the sender
+  from app-name or desktop-entry hints; symlink-exported entries and new
+  per-app registration are not yet supported.
+- Rich markup, hyperlink activation, image delivery and icon-path loading
+  are not advertised as supported. Historical records never acquire live
+  action authority from persisted IDs or sender strings.
 
 ### Presentation authority required for migration
 
@@ -74,6 +99,14 @@ session/compositor owner (not a new window manager):
   generations. On revocation, display failure or replacement, old callbacks
   cannot activate or dismiss an item. Timers only start for actually shown
   banners.
+
+The pinned GPUI Fast Wayland backend handles actual LayerShell configure
+and close events internally. Its public window visibility and next-frame
+hooks are not, by themselves, an exact receipt that a particular content
+frame reached the compositor; the next-frame callback runs before the
+subsequent draw/present in the pinned source. The native host must use a
+supported configure/render/input receipt or an explicitly verified
+equivalent before authorizing frame-specific callbacks.
 
 Until there is supported evidence for this contract, the live UI must remain
 hidden. A synthetic fixture may exercise layout and controls but cannot prove
