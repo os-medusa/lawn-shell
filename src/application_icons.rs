@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Shared verified display-icon references. The current catalog is the only
+//! source of app/alias identity; Toolkit owns actual theme/cache/rendering.
+//! Never resolve an arbitrary Row.icon, path, URI or guessed application ID.
+use crate::application_catalog::Record;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+const MAX_NAME: usize = 128;
+const MAX_LOOKUPS: usize = 4096;
+const MAX_SIZE: u32 = 192;
+
+fn theme_name(name: &str) -> bool {
+    let b = name.as_bytes();
+    if b.is_empty()
+        || b.len() > MAX_NAME
+        || !b[0].is_ascii_alphanumeric()
+        || !b
+            .iter()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(*c, b'.' | b'_' | b'-'))
+        || name.contains("..")
+        || name.ends_with('.')
+    {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    ![
+        ".png", ".svg", ".svgz", ".jpeg", ".jpg", ".bmp", ".ico", ".icns", ".webp", ".gif", ".xpm",
+        ".avif", ".tiff",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+#[derive(Debug, Eq, PartialEq)]
+pub struct IconRef {
+    generation: u64,
+    entry_id: String,
+    theme_name: String,
+}
+impl IconRef {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+    pub fn entry_id(&self) -> &str {
+        &self.entry_id
+    }
+    pub fn theme_name(&self) -> &str {
+        &self.theme_name
+    }
+}
+/// One shared Arc-owned icon record per verified current catalog entry,
+/// indexed by exact Launcher ID and explicit Dock alias only.
+#[derive(Debug, Default)]
+pub struct DisplayIcons {
+    generation: u64,
+    launcher: BTreeMap<String, Arc<IconRef>>,
+    dock: BTreeMap<String, Arc<IconRef>>,
+}
+impl DisplayIcons {
+    pub(crate) fn from_records(generation: u64, rows: &[Record]) -> Self {
+        let mut result = Self {
+            generation,
+            ..Self::default()
+        };
+        if generation == 0 {
+            return result;
+        }
+        for r in rows {
+            if !theme_name(&r.app.icon) {
+                continue;
+            }
+            let icon = Arc::new(IconRef {
+                generation,
+                entry_id: r.app.id.clone(),
+                theme_name: r.app.icon.clone(),
+            });
+            if r.launcher_visible {
+                result.launcher.insert(r.app.id.clone(), icon.clone());
+            }
+            if let Some(alias) = &r.dock_id {
+                result.dock.insert(alias.clone(), icon);
+            }
+        }
+        result
+    }
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+    /// Require the current view's exact catalog generation and matching row
+    /// metadata. No lookup of a caller-supplied theme name on its own.
+    pub fn launcher(&self, generation: u64, id: &str, row_icon: &str) -> Option<&IconRef> {
+        if generation == 0 || generation != self.generation {
+            return None;
+        }
+        self.launcher
+            .get(id)
+            .filter(|icon| icon.theme_name == row_icon)
+            .map(Arc::as_ref)
+    }
+    pub fn dock(&self, generation: u64, alias: &str) -> Option<&IconRef> {
+        if generation == 0 || generation != self.generation {
+            return None;
+        }
+        self.dock.get(alias).map(Arc::as_ref)
+    }
+}
+/// Bound the actual Toolkit lookup key before entering its shared cache. One
+/// App-global admission set is used by both Launcher/Dock, not a new image
+/// loader or renderer. Unknown names/scale/theme/size get stock fallback.
+#[derive(Default)]
+pub struct LookupAdmission {
+    seen: BTreeSet<(String, String, u32, u8)>,
+}
+impl LookupAdmission {
+    pub fn admit(
+        &mut self,
+        icon: &IconRef,
+        current: u64,
+        theme: &str,
+        size: u32,
+        scale: f64,
+    ) -> bool {
+        if current == 0
+            || icon.generation != current
+            || !theme_name(theme)
+            || !(1..=MAX_SIZE).contains(&size)
+            || !scale.is_finite()
+            || !(0.25..=8.).contains(&scale)
+        {
+            return false;
+        }
+        let key = (
+            theme.to_owned(),
+            icon.theme_name.clone(),
+            size,
+            scale.ceil() as u8,
+        );
+        if self.seen.contains(&key) {
+            return true;
+        }
+        if self.seen.len() >= MAX_LOOKUPS {
+            return false;
+        }
+        self.seen.insert(key);
+        true
+    }
+}
+#[cfg(feature = "gui")]
+mod native {
+    use super::{IconRef, LookupAdmission};
+    use gpui::{AnyElement, App, Window};
+    use lawn_toolkit::ui::{
+        icon::{Icon, ThemeIcon, theme_icon_path},
+        theme::Theme,
+    };
+    use std::cell::RefCell;
+    #[derive(Default)]
+    struct SharedAdmission(RefCell<LookupAdmission>);
+    impl gpui::Global for SharedAdmission {}
+    pub fn init(cx: &mut App) {
+        if !cx.has_global::<SharedAdmission>() {
+            cx.set_global(SharedAdmission::default());
+        }
+    }
+    /// No real theme lookup if shared App has not installed admission or the
+    /// exact reference is stale/unknown. Fixture views use embedded glyphs;
+    /// the actual supported Toolkit theme lookup is retained for host use.
+    pub fn element(
+        icon: Option<&IconRef>,
+        generation: u64,
+        size: u32,
+        fallback: &str,
+        window: &mut Window,
+        cx: &App,
+    ) -> AnyElement {
+        let size = size.clamp(1, 192);
+        if let Some(icon) = icon
+            && let Some(admission) = cx.try_global::<SharedAdmission>()
+        {
+            let theme = Theme::current(cx);
+            let scale = f64::from(window.scale_factor());
+            if admission
+                .0
+                .borrow_mut()
+                .admit(icon, generation, &theme.icon_theme, size, scale)
+                && theme_icon_path(&theme.icon_theme, icon.theme_name(), size as i32, scale)
+                    .is_some()
+            {
+                return ThemeIcon::new(icon.theme_name(), f64::from(size)).element(window, cx);
+            }
+        }
+        Icon::new(fallback, f64::from(size)).element(cx)
+    }
+}
+#[cfg(feature = "gui")]
+pub use native::{element, init};
+#[cfg(test)]
+#[path = "application_icons_tests.rs"]
+mod tests;

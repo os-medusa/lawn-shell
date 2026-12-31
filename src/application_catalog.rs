@@ -89,6 +89,11 @@ impl Snapshot {
     pub fn generation(&self) -> u64 {
         self.generation
     }
+    /// One shared icon snapshot for both Launcher and Dock; no actual theme
+    /// lookup until a current verified view requests it.
+    pub fn display_icons(&self) -> crate::application_icons::DisplayIcons {
+        crate::application_icons::DisplayIcons::from_records(self.generation, &self.rows)
+    }
     /// Source registry order, not BTreeMap order. Entry revision is the exact
     /// complete snapshot revision; any later scan invalidates all prior entry
     /// requests. Keep launch adapter's actual entry identity separate.

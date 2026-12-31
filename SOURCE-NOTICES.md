@@ -155,3 +155,9 @@ and `src/ui.rs` five-second wait. Existing typed LaunchRequest/LaunchReceipt
 gate remains the sole local completion owner. Actual GIO/Bundle adapter is
 unwired: exact native activation grant and re-resolved installed entry
 identity remain required (#16/#21/#22). No process, path, token, retry or kill.
+
+Shared installed-app icon references use source Launcher/Dock identity
+relations and Lawn Toolkit's pinned `ui/icon.rs::ThemeIcon` and icon theme
+resolution/cache. No icon files or theme artwork copied; embedded fallback
+glyphs are the existing Toolkit resources. Pure name admission follows the
+same conservative syntax as this project's notification icon admission.
