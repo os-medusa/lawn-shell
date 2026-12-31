@@ -29,3 +29,18 @@ the historical notice:
 
 The Cutefish BSD license applies to its original contributions; the combined
 Shell work retains the GPL-3.0-only license.
+
+## Launcher
+
+The pure launcher model and geometry/interaction modules under
+`src/launcher/` are adapted from os-medusa/lawn-launcher
+`543924e46a8a50b5faa59fe6758534d07fefe81b` (`src/model.rs`,
+`metrics.rs`, `navigation.rs`, `folder.rs`, `drag.rs`, `indicator.rs`).
+The launcher LICENSE (BSD-3-Clause, Copyright 2026 Reion Wong) is
+byte-identical to the retained `LICENSES/Cutefish-BSD-3-Clause.txt`.
+The launcher upstream THIRD_PARTY_NOTICES identifies original Cutefish
+windowed `b9331feaf41b332672d4f0d4302056552a5a8323`, FullScreen
+`1140e1204f21f9ba75d1221a5c87db1da2d8cf66` and Lawn port
+`86927660c7290623300d660774ddb15ef24648cd`. The folder geometry source
+retains its original Copyright 2026 Sacha Grandcolas and Medusa OS
+contributors. New local launch-request fencing remains GPL-3.0-only.

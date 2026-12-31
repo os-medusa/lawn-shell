@@ -9,3 +9,5 @@ pub mod gpui_worker;
 pub mod shell_app;
 
 pub mod control_center;
+
+pub mod launcher;
