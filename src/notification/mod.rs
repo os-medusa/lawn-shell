@@ -48,3 +48,11 @@ pub mod thumbnails;
 pub mod frame_assets;
 
 pub mod group_clear;
+
+// Detached proof reducer for the future trusted #16 adapter. No native host
+// can mint these observations on the current pinned GPUI/Toolkit runtime.
+#[allow(
+    dead_code,
+    reason = "Future authenticated content-presentation adapter is intentionally unwired"
+)]
+mod content_gate;

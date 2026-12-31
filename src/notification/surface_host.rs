@@ -17,6 +17,12 @@ fn index(role: Role) -> usize {
         Role::Centre => 1,
     }
 }
+// A future authenticated adapter may complete full admission before the
+// asynchronous open_window task yields its handle. Exact current frame is
+// alive just like exact pending frame; a different frame is never a match.
+fn frame_live(controller: &Controller, owner: Owner, frame: &Frame) -> bool {
+    controller.is_prepared(owner, frame) || controller.is_current(owner, frame)
+}
 struct Slot<H> {
     frame: Frame,
     handle: Option<H>,
@@ -59,6 +65,34 @@ impl<H: Copy + Eq> Registry<H> {
     fn take_frame(&mut self, frame: &Frame) -> Option<Slot<H>> {
         self.get(frame)?;
         self.slots[index(frame.role)].take()
+    }
+    /// Retire only the exact failed request, not whichever successor now
+    /// owns the role/physical handle. A stale task failure cannot retire a
+    /// newer same-surface frame; actual loss of that window is separate.
+    fn failed_completion(&mut self, frame: &Frame, returned: Option<H>) -> (bool, Vec<H>) {
+        let retired = self.take_frame(frame);
+        let surface_lost = retired.is_some()
+            && !self
+                .slots
+                .iter()
+                .flatten()
+                .any(|s| s.frame.surface == frame.surface);
+        let mut close = Vec::new();
+        for handle in [returned, retired.and_then(|s| s.handle)]
+            .into_iter()
+            .flatten()
+        {
+            if !self
+                .slots
+                .iter()
+                .flatten()
+                .any(|s| s.handle == Some(handle))
+                && !close.contains(&handle)
+            {
+                close.push(handle);
+            }
+        }
+        (surface_lost, close)
     }
     fn take_closed(&mut self, matching: impl Fn(H) -> bool) -> Option<Slot<H>> {
         let i = self
@@ -117,8 +151,9 @@ impl SurfaceHost {
             });
         }
     }
-    /// Close revoked blank windows after an authenticated session/output change.
-    /// There are deliberately no admitted/presented windows in this stage.
+    /// Close revoked windows after an authenticated session/output change.
+    /// The current host remains blank, but exact future full admission must
+    /// not accidentally be interpreted as retirement.
     pub fn reconcile(&self, cx: &mut App) {
         let old: Vec<_> = {
             let control = self.controller.borrow();
@@ -128,7 +163,7 @@ impl SurfaceHost {
                 .iter_mut()
                 .filter_map(|s| {
                     if s.as_ref()
-                        .is_some_and(|s| !control.is_prepared(self.owner, &s.frame))
+                        .is_some_and(|s| !frame_live(&control, self.owner, &s.frame))
                     {
                         s.take()
                     } else {
@@ -216,29 +251,37 @@ impl SurfaceHost {
                     let h: AnyWindowHandle = handle.into();
                     let valid = control
                         .upgrade()
-                        .is_some_and(|c| c.borrow().is_prepared(owner, &frame))
+                        .is_some_and(|c| frame_live(&c.borrow(), owner, &frame))
                         && slots
                             .upgrade()
                             .is_some_and(|s| s.borrow().complete(&frame, h));
                     if !valid {
-                        if let Some(s) = slots.upgrade() {
-                            s.borrow_mut().take_frame(&frame);
-                        }
-                        if let Some(c) = control.upgrade() {
+                        let (retire, handles) = slots.upgrade().map_or((false, vec![h]), |s| {
+                            s.borrow_mut().failed_completion(&frame, Some(h))
+                        });
+                        if retire && let Some(c) = control.upgrade() {
                             c.borrow_mut().surface_lost(owner, frame.surface);
                         }
-                        let _ = h.update(cx, |_, w, _| {
-                            w.set_input_region(Some(&[]));
-                            w.remove_window();
-                        });
+                        for handle in handles {
+                            let _ = handle.update(cx, |_, w, _| {
+                                w.set_input_region(Some(&[]));
+                                w.remove_window();
+                            });
+                        }
                     }
                 }
                 Err(_) => {
-                    if let Some(s) = slots.upgrade() {
-                        s.borrow_mut().take_frame(&frame);
-                    }
-                    if let Some(c) = control.upgrade() {
+                    let (retire, handles) = slots.upgrade().map_or((false, Vec::new()), |s| {
+                        s.borrow_mut().failed_completion(&frame, None)
+                    });
+                    if retire && let Some(c) = control.upgrade() {
                         c.borrow_mut().surface_lost(owner, frame.surface);
+                    }
+                    for handle in handles {
+                        let _ = handle.update(cx, |_, w, _| {
+                            w.set_input_region(Some(&[]));
+                            w.remove_window();
+                        });
                     }
                 }
             }
@@ -369,6 +412,42 @@ mod tests {
         assert!(c.surface_lost(o, closed.frame.surface));
         assert!(!c.is_prepared(o, &new));
         assert!(r.take_closed(|h| h == 200).is_none());
+    }
+    #[test]
+    fn exact_current_after_independent_admission_is_live_not_failed_open() {
+        let (mut c, o) = setup();
+        let frame = prepare(&mut c, 1, 1);
+        let mut r = Registry::<u64>::default();
+        r.replace(frame.clone());
+        assert!(r.bind(&frame, 100));
+        assert!(frame_live(&c, o, &frame));
+        // Synthetic independent full configure/presentation/input receipt;
+        // the production blank host cannot fabricate this.
+        assert!(c.presented(frame.clone()));
+        assert!(!c.is_prepared(o, &frame));
+        assert!(frame_live(&c, o, &frame));
+        assert!(r.complete(&frame, 100));
+        assert!(c.withdraw(frame.pin));
+        assert!(!frame_live(&c, o, &frame));
+    }
+    #[test]
+    fn failed_old_task_cannot_retire_reused_surface_or_successor_handle() {
+        let (mut c, o) = setup();
+        let mut r = Registry::<u64>::default();
+        let old = prepare(&mut c, 1, 1);
+        r.replace(old.clone());
+        assert!(r.bind(&old, 100));
+        // Synthetic future same-native-surface reflow. Current blank opener
+        // explicitly disallows reflow; registry still refuses stale closure.
+        let next = prepare(&mut c, 1, 2);
+        r.replace(next.clone());
+        assert!(r.bind(&next, 100));
+        assert_eq!(r.failed_completion(&old, Some(100)), (false, vec![]));
+        assert_eq!(r.failed_completion(&old, None), (false, vec![]));
+        assert_eq!(r.failed_completion(&old, Some(101)), (false, vec![101]));
+        assert!(r.complete(&next, 100));
+        assert!(frame_live(&c, o, &next));
+        assert_eq!(r.failed_completion(&next, None), (true, vec![100]));
     }
     #[test]
     fn drain_prevents_late_builder_and_ack() {
