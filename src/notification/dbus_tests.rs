@@ -302,66 +302,6 @@ fn isolated_channel_wire_methods_and_sender() {
     });
 }
 
-/// Only ever run against a fixture-owned bus address passed explicitly; never
-/// inherits DBUS_SESSION_BUS_ADDRESS. Local sandbox may prohibit AF_UNIX.
-#[test]
-#[ignore = "requires explicitly supplied own private dbus-daemon address"]
-fn isolated_bus_conflict_rolls_both_names_back() {
-    let address = std::env::var("LAWN_TEST_PRIVATE_BUS_ADDRESS")
-        .expect("explicit private bus fixture required");
-    block_on(async {
-        let owner = Builder::address(address.as_str())
-            .unwrap()
-            .build()
-            .await
-            .unwrap();
-        owner
-            .request_name_with_flags(SETTINGS_SERVICE, RequestNameFlags::AllowReplacement.into())
-            .await
-            .unwrap();
-        let result = NotificationBus::connect_with_builder(
-            Builder::address(address.as_str()).unwrap(),
-            Capabilities::default(),
-        )
-        .await;
-        assert!(matches!(result, Err(zbus::Error::NameTaken)));
-        let observer = zbus::fdo::DBusProxy::new(&owner).await.unwrap();
-        let settings_owner = observer
-            .get_name_owner(SETTINGS_SERVICE.try_into().unwrap())
-            .await
-            .unwrap();
-        assert_eq!(
-            settings_owner.as_str(),
-            owner.unique_name().unwrap().as_str()
-        );
-        // Acquiring the first name after rollback proves it was released and
-        // the failed shell is neither primary owner nor queued.
-        owner
-            .request_name_with_flags(SERVICE, RequestNameFlags::DoNotQueue.into())
-            .await
-            .unwrap();
-        owner.release_name(SERVICE).await.unwrap();
-        owner.release_name(SETTINGS_SERVICE).await.unwrap();
-        let shell = NotificationBus::connect_with_builder(
-            Builder::address(address.as_str()).unwrap(),
-            Capabilities::default(),
-        )
-        .await
-        .unwrap();
-        assert!(shell.is_connected());
-        shell.activate().unwrap();
-        shell.shutdown().await.unwrap();
-        owner
-            .request_name_with_flags(SERVICE, RequestNameFlags::DoNotQueue.into())
-            .await
-            .unwrap();
-        owner
-            .request_name_with_flags(SETTINGS_SERVICE, RequestNameFlags::DoNotQueue.into())
-            .await
-            .unwrap();
-    });
-}
-
 #[cfg(feature = "dbus-tests")]
 async fn isolated_bridge() -> (NotificationBus, WireServer, Connection) {
     use zbus::{Guid, connection::socket::Channel};

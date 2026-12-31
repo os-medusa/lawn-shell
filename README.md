@@ -51,9 +51,18 @@ the actual native UI lifecycle is verified.
 The isolated tests cover model lifecycle, D-Bus wire behavior, serial service
 cancellation and failure, legacy history/settings, installed application
 projection, storage exclusivity and presentation fencing. The test-only
-D-Bus features do not enter the default build. The private Unix-socket
-ownership collision test is not runnable in the restricted cloud sandbox.
-Real session ownership and native surfaces are not yet verified. Do not
+D-Bus features do not enter the default build. The opt-in migration ownership
+fixture requires `dbus-daemon` and Unix-socket support. It spawns its own isolated
+daemon with a unique fixture socket, never the desktop session bus:
+
+```sh
+cargo test --locked --no-default-features --features dbus-tests --lib \
+  notification::service::tests::isolated_private_daemon_migration_acceptance -- --ignored --exact
+```
+
+This fixture cannot run in the restricted cloud sandbox and does not establish
+compatibility with a running legacy compositor. Real session ownership and
+native surfaces are not yet verified. Do not
 start a second owner of `org.freedesktop.Notifications` in a real desktop
 session. Native UI will use Wayland LayerShell, not ordinary application
 windows.
@@ -68,7 +77,12 @@ No X11/XWayland, DRM/KMS, window manager, or compositor renderer is implemented 
   Both D-Bus names are reserved before the storage lease or settings/history
   are opened. The cooperative lease prevents a replacement Lawn Shell from
   writing during an old shell's unfinished storage job, including after a
-  bus disconnect. It does not lock unrelated legacy compositor writers.
+  bus disconnect. It does not lock unrelated legacy compositor writers. The pinned
+  legacy history constructor independently starts a read and cache prune,
+  before D-Bus service registration. A real cutover requires independent
+  proof that the deployed legacy notification writer has stopped and all its
+  storage work has drained, without stopping the compositor or user
+  applications. Successful name acquisition alone is not that proof.
 - The application settings projection only resolves existing policy keys
   against installed desktop entries. It does not authenticate the sender
   from app-name or desktop-entry hints; symlink-exported entries and new

@@ -445,6 +445,15 @@ impl NotificationBus {
         }
         Ok(Self { connection, inbox })
     }
+    /// Test-only seam for a fixture-owned private daemon. Production startup
+    /// always constructs the session builder itself.
+    #[cfg(all(test, feature = "dbus-tests"))]
+    pub(super) async fn test_connect_with_builder(
+        builder: Builder<'_>,
+        capabilities: Capabilities,
+    ) -> zbus::Result<Self> {
+        Self::connect_with_builder(builder, capabilities).await
+    }
     pub fn activate(&self) -> zbus::Result<()> {
         if self.connection.is_closed() || self.inbox.receiver.is_closed() {
             return Err(zbus::Error::Failure("Notification bus disconnected".into()));
