@@ -2,6 +2,7 @@
 //! Source-informed composition: lawn-compositor 3b2dad0c87e13a240acd3f4da1e8bd651538a321,
 //! src/shell/notification/{notification_card,centre_card_content,notification_centre}.rs.
 use super::{
+    admission::Controller,
     markup::{ProjectionLimits, project_body},
     model::Notification,
     presentation::{BannerKey, CARD_WIDTH, CentreEntry, FramePin, GAP, Stack, centre_entries},
@@ -53,29 +54,51 @@ pub enum Intent {
 }
 pub type Dispatch = Rc<dyn Fn(Intent, &mut App)>;
 impl Intent {
-    /// `frame` must be the currently configured frame of the intent's own surface.
-    /// `visible` contains only configured banner cards, never pending measurements.
+    /// The foreground host must use the actual current admission controller
+    /// and current model row, not a frame copied from an old callback.
+    /// Pending frames, hidden controls and stale model generations are inert.
     pub fn admitted(
         &self,
-        frame: Option<FramePin>,
-        visible: &[BannerKey],
-        current_generation: Option<u64>,
+        controller: &Controller,
+        note: Option<(&Notification, u64)>,
         history_generation: u64,
         dnd: bool,
     ) -> bool {
         match self {
-            Self::Banner {
-                frame: pin, key, ..
-            } => pin.matches(frame, visible, *key) && current_generation == Some(key.generation),
+            Self::Banner { frame, key, op } => {
+                let Some((note, generation)) = note else {
+                    return false;
+                };
+                note.id == key.id
+                    && generation == key.generation
+                    && controller.banner_visible(*frame, *key)
+                    && match op {
+                        BannerOp::Action(action) => {
+                            visible_actions(note).iter().any(|a| &a.key == action)
+                        }
+                        _ => true,
+                    }
+            }
             Self::Centre {
-                frame: pin,
+                frame,
                 generation,
                 op,
             } => {
-                frame == Some(*pin)
-                    && *generation == history_generation
+                *generation == history_generation
+                    && controller.centre_current(*frame, *generation)
                     && match op {
                         CentreOp::SetDnd { expected, .. } => *expected == dnd,
+                        CentreOp::ToggleDetail(index) => {
+                            controller.centre_row_visible(*frame, *generation, *index)
+                        }
+                        CentreOp::Remove(rows) => {
+                            !rows.is_empty()
+                                && rows.iter().all(|index| {
+                                    controller.centre_row_visible(*frame, *generation, *index)
+                                })
+                        }
+                        // Clear applies to the current center as a whole; a
+                        // group toggle only changes its local view projection.
                         _ => true,
                     }
             }
@@ -686,17 +709,7 @@ pub fn centre_panel(
 }
 #[cfg(test)]
 mod tests {
-    use super::super::presentation::Admission;
     use super::*;
-    fn frame(n: u64) -> FramePin {
-        FramePin {
-            admission: Admission {
-                session_epoch: 1,
-                output_epoch: 2,
-            },
-            frame_epoch: n,
-        }
-    }
     #[test]
     fn body_markup_maps_to_inert_native_label_spans_without_mutating_note() {
         let note = Notification {
@@ -739,32 +752,142 @@ mod tests {
         assert_eq!(preview("one\ntwo\nthree", 100, 2), "one\ntwo…");
         assert_eq!(preview("hello", 100, 1), "hello");
     }
+    fn controller() -> (Controller, super::super::admission::Owner) {
+        use super::super::admission::{Output, SessionStamp, SessionStatus};
+        let mut c = Controller::default();
+        let owner = c.attach_authenticated_owner().unwrap();
+        let session = SessionStamp {
+            generation: 1,
+            revision: 1,
+        };
+        assert!(c.observe_session(owner, session, SessionStatus::ActiveUnlocked));
+        assert!(c.observe_output(
+            owner,
+            session,
+            1,
+            Some(Output {
+                identity: 1,
+                display: 1,
+                x: 0,
+                y: 0,
+                width: 1200,
+                height: 900,
+                scale_milli: 1000,
+                transform: 0
+            })
+        ));
+        (c, owner)
+    }
     #[test]
     fn intent_requires_frame_membership_and_current_note_generation() {
+        use super::super::admission::{Content, SessionStamp, SessionStatus};
+        let (mut c, owner) = controller();
         let key = BannerKey {
             id: 1,
             generation: 2,
         };
-        let i = banner_intent(frame(3), key, BannerOp::Click);
-        assert!(i.admitted(Some(frame(3)), &[key], Some(2), 0, false));
-        assert!(!i.admitted(Some(frame(3)), &[], Some(2), 0, false));
-        assert!(!i.admitted(Some(frame(4)), &[key], Some(2), 0, false));
-        assert!(!i.admitted(Some(frame(3)), &[key], Some(3), 0, false));
+        let note = Notification {
+            id: 1,
+            actions: [
+                "default", "Open", "a", "One", "b", "Two", "c", "Three", "d", "Four",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            ..Default::default()
+        };
+        let frame = c
+            .prepare(
+                c.admission().unwrap(),
+                1,
+                c.selected_output().unwrap(),
+                360,
+                200,
+                Content::Banners(vec![key]),
+            )
+            .unwrap();
+        let click = banner_intent(frame.pin, key, BannerOp::Click);
+        assert!(!click.admitted(&c, Some((&note, 2)), 0, false));
+        assert!(c.presented(frame.clone()));
+        assert!(click.admitted(&c, Some((&note, 2)), 0, false));
+        assert!(!click.admitted(&c, Some((&note, 3)), 0, false));
+        assert!(!click.admitted(&c, None, 0, false));
+        let exact = banner_intent(frame.pin, key, BannerOp::Action("c".into()));
+        let hidden = banner_intent(frame.pin, key, BannerOp::Action("d".into()));
+        let default = banner_intent(frame.pin, key, BannerOp::Action("default".into()));
+        assert!(exact.admitted(&c, Some((&note, 2)), 0, false));
+        assert!(note.has_action("d"));
+        assert!(!hidden.admitted(&c, Some((&note, 2)), 0, false));
+        assert!(!default.admitted(&c, Some((&note, 2)), 0, false));
+        let reflow = c
+            .prepare(
+                c.admission().unwrap(),
+                1,
+                c.selected_output().unwrap(),
+                360,
+                200,
+                Content::Banners(vec![key]),
+            )
+            .unwrap();
+        assert!(!click.admitted(&c, Some((&note, 2)), 0, false));
+        assert!(c.presented(reflow.clone()));
+        assert!(!click.admitted(&c, Some((&note, 2)), 0, false));
+        let new_click = banner_intent(reflow.pin, key, BannerOp::Click);
+        assert!(new_click.admitted(&c, Some((&note, 2)), 0, false));
+        assert!(c.observe_session(
+            owner,
+            SessionStamp {
+                generation: 1,
+                revision: 2
+            },
+            SessionStatus::Locked
+        ));
+        assert!(!new_click.admitted(&c, Some((&note, 2)), 0, false));
     }
     #[test]
-    fn centre_intent_requires_current_history_and_dnd() {
-        let i = centre_intent(
-            frame(3),
+    fn centre_intent_requires_current_history_visible_rows_and_dnd() {
+        use super::super::admission::Content;
+        let (mut c, owner) = controller();
+        let center = c
+            .prepare(
+                c.admission().unwrap(),
+                1,
+                c.selected_output().unwrap(),
+                404,
+                600,
+                Content::Centre {
+                    history_generation: 9,
+                    rows: vec![0, 2],
+                },
+            )
+            .unwrap();
+        let dnd = centre_intent(
+            center.pin,
             9,
             CentreOp::SetDnd {
                 expected: false,
                 next: true,
             },
         );
-        assert!(i.admitted(Some(frame(3)), &[], None, 9, false));
-        assert!(!i.admitted(Some(frame(3)), &[], None, 9, true));
-        assert!(!i.admitted(Some(frame(3)), &[], None, 10, false));
-        assert!(!i.admitted(None, &[], None, 9, false));
+        assert!(!dnd.admitted(&c, None, 9, false));
+        assert!(c.presented(center.clone()));
+        assert!(dnd.admitted(&c, None, 9, false));
+        assert!(!dnd.admitted(&c, None, 9, true));
+        assert!(!dnd.admitted(&c, None, 10, false));
+        assert!(
+            centre_intent(center.pin, 9, CentreOp::Remove(vec![0, 2])).admitted(&c, None, 9, false)
+        );
+        assert!(
+            !centre_intent(center.pin, 9, CentreOp::Remove(vec![0, 1]))
+                .admitted(&c, None, 9, false)
+        );
+        assert!(
+            !centre_intent(center.pin, 9, CentreOp::Remove(vec![])).admitted(&c, None, 9, false)
+        );
+        assert!(
+            !centre_intent(center.pin, 9, CentreOp::ToggleDetail(1)).admitted(&c, None, 9, false)
+        );
+        assert!(c.disconnect(owner));
+        assert!(!dnd.admitted(&c, None, 9, false));
     }
 }
 
