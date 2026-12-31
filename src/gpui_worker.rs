@@ -30,6 +30,7 @@ impl SerialWorker for GpuiSerialWorker {
 
 /// Uses the same scheduler clock as GPUI timers (virtual in tests). Wall time
 /// is used only for persisted display timestamps, never to decide expiry.
+#[derive(Clone)]
 pub struct ShellClock {
     executor: BackgroundExecutor,
     start: Instant,
@@ -87,18 +88,20 @@ pub enum Wake {
 impl NotificationLoop {
     /// Does not supply or infer session presentation authority. The caller
     /// must be the single application owner after successful session/Wayland
-    /// preflight. No automatic retry is performed on startup or disconnect.
+    /// preflight. The shared App adapters retain the same monotonic origin;
+    /// their caller must await each module-owned operation. No automatic
+    /// retry is performed on startup or disconnect.
     pub async fn open(
-        executor: &BackgroundExecutor,
+        worker: &GpuiSerialWorker,
+        clock: &ShellClock,
         capabilities: Capabilities,
     ) -> Result<Self, ServiceError> {
-        let worker = GpuiSerialWorker::new(executor);
-        let service = NotificationService::open(&worker, capabilities).await?;
+        let service = NotificationService::open(worker, capabilities).await?;
         Ok(Self {
             service,
-            worker,
-            clock: ShellClock::new(executor),
-            executor: executor.clone(),
+            worker: worker.clone(),
+            clock: clock.clone(),
+            executor: clock.executor.clone(),
         })
     }
     pub fn coordinator(&self) -> Option<&NotificationCoordinator> {
@@ -190,5 +193,10 @@ mod tests {
         assert_eq!(clock.now_ms().1, 0);
         executor.advance_clock(Duration::from_millis(42));
         assert_eq!(clock.now_ms().1, 42);
+        let same_origin = clock.clone();
+        assert_eq!(same_origin.now_ms().1, 42);
+        executor.advance_clock(Duration::from_millis(7));
+        assert_eq!(clock.now_ms().1, 49);
+        assert_eq!(same_origin.now_ms().1, 49);
     }
 }

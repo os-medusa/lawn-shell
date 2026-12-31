@@ -17,17 +17,25 @@ lawn-shell (one process, shared Toolkit/Wayland/UI runtime)
 
 The compositor does not depend on this shell. The shell uses client-side Wayland and Lawn Toolkit, not the compositor source tree. Restarting the shell must not stop the compositor or user applications.
 
+The shared GPUI App installs one dormant ShellModules Global once. It owns
+local module models and one shared application Catalog. Catalog observations
+project the same current generation into Launcher/Dock and read-only existing
+notification settings; there is no duplicate registry scan. With D-Bus support
+the shared scheduler clock and worker retain one App executor and monotonic
+origin. Each owner awaits its own work, not a global unrelated-job lock. No
+service, file, native role or event loop is started by this installation.
+
 ## Components
 
 | Module | Status |
 |---|---|
-| Notifications (banner, center, DND, history, freedesktop API) | Model, D-Bus, history, DND, grouped center and thumbnails implemented and fixture-tested; live session integration pending |
-| OSD | Internal migration in progress |
-| Control Center | Internal migration in progress |
-| Launcher | Internal migration in progress |
-| Clipboard history | Internal migration in progress |
-| Screenshot UI | Internal migration in progress |
-| Dock and Panel | Internal migration in progress; existing external components unchanged |
+| Notifications | Model, D-Bus, history, DND, grouped center and thumbnails; synthetic UI/transport fixtures, live ownership pending |
+| OSD | Floating and attached level/content projections and local gesture fencing; no real role/device dispatch |
+| Control Center | Source-informed state, grouped/expanded layout, stock Toolkit control fixtures; real service adapters and native role pending |
+| Launcher | Internal model, layout/config codec and Classic/FullScreen stock view; catalog/activation/legacy handoff pending |
+| Clipboard history | Local validated codec/picker/store and native synthetic view; actual authorized selection delivery and ownership pending |
+| Screenshot UI | Local capture-mode/selection/result fencing and stock toolbar/selection fixtures; real capture remains compositor-owned |
+| Dock and Panel | Task/status/menu models, native role options, stock strip and calendar/clock fixtures; supervised native integration pending |
 
 The migration is based on the reviewed Lawn Compositor snapshot `3b2dad0c87e13a240acd3f4da1e8bd651538a321`; original Cutefish behavior is a reference for missing functionality. Source attribution and licenses will be retained with the individual transferred modules.
 
@@ -116,12 +124,32 @@ No X11/XWayland, DRM/KMS, window manager, or compositor renderer is implemented 
 
 ### Presentation authority required for migration
 
-The pinned ScreenSaver and GPUI Wayland interfaces do not establish the
-required complete session/output and exact presented-frame lifecycle. The
+The pinned ScreenSaver and GPUI Wayland client integration do not establish
+the required complete session/output and verified per-frame receipt; even
+where compositor presentation protocol exists, the client receipt gap remains. The
 live notification UI remains disabled. See the [notification integration
 contract requirements](docs/notification-integration.md) for the missing
 facts, ownership handoff, shared resource lifecycle, integration gates and
 questions to align with Lawn Auth after the compositor merges.
+
+### Compositor integration contracts
+
+The outstanding contracts are tracked in Lawn Compositor; the shell does not
+implement compositor functionality or replace missing native authority.
+
+| Contract | Issue |
+|---|---|
+| Authenticated session/lock lifecycle | [#14](https://github.com/os-medusa/lawn-compositor/issues/14) |
+| Output identity, scale and workarea | [#15](https://github.com/os-medusa/lawn-compositor/issues/15) |
+| Native role/configure/presentation/input and anchoring | [#16](https://github.com/os-medusa/lawn-compositor/issues/16) |
+| Notification writer handoff | [#17](https://github.com/os-medusa/lawn-compositor/issues/17) |
+| OSD surface/interaction | [#18](https://github.com/os-medusa/lawn-compositor/issues/18) |
+| Clipboard access and delivery | [#19](https://github.com/os-medusa/lawn-compositor/issues/19) |
+| Capture operation/results | [#20](https://github.com/os-medusa/lawn-compositor/issues/20) |
+| Supervised per-role capability on one connection | [#21](https://github.com/os-medusa/lawn-compositor/issues/21) |
+| Dock task snapshots and actions | [#22](https://github.com/os-medusa/lawn-compositor/issues/22) |
+| Panel native protocols | [#23](https://github.com/os-medusa/lawn-compositor/issues/23) |
+| Menu/tray ownership | [#24](https://github.com/os-medusa/lawn-compositor/issues/24) |
 
 ## Module migration and acceptance
 
@@ -132,15 +160,15 @@ startup, native presentation and real system actions remain gated on verified
 session, output, service-ownership and module-specific contracts. An isolated
 model or rendered fixture is not evidence of a deployed desktop integration.
 
-- **OSD:** extract the state, timeout and icon/level presentation from
+- **OSD:** local state, timeout and icon/level presentation follow
   `src/shell/osd/` and retain `org.cutefish.Osd` compatibility. The
   existing owners remain responsible for actual volume, brightness and
   input changes. The module uses the shared UI runtime and session fence.
-- **Control Center:** port state projections and native panel views from
+- **Control Center:** local state projections and Toolkit panel views follow
   `src/shell/controlcenter/` against existing system service APIs. Validate
   each real service's authorization and confirmed state; do not duplicate
   privileged network, audio, power or display services.
-- **Clipboard history:** preserve the source's
+- **Clipboard history:** the local codec, store and picker preserve the source's
   `ClipboardStore`/history projection and picker semantics, its 200-entry
   default and 16 MiB payload cap, including the password-manager hint
   exclusion. Move history storage and UI only; selection access and paste
@@ -149,13 +177,13 @@ model or rendered fixture is not evidence of a deployed desktop integration.
   picker entry must remain current at delivery. No background cross-session
   clipboard reads, file dereferencing from URI lists, or synthetic input
   outside the compositor's existing policy.
-- **Screenshot UI:** transfer selection and toolbar state,
-  destination choice and result notifications from `src/shell/screenshot/`.
+- **Screenshot UI:** local selection and toolbar state,
+  destination choice and result fencing follow `src/shell/screenshot/`.
   Keep capture and output mapping in the compositor and retain the current
   authorization and session-epoch checks. The pinned native runtime only
   supports full-screen capture; partial-screen/recording UI remains
   unavailable until supported capture contracts exist. Do not add a second
   DRM/capture renderer or advertise unsupported modes.
-- **Launcher, Dock, Panel:** independent internal module migrations;
+- **Launcher, Dock, Panel:** independent internal modules;
   preserve the compositor's external surface/task contracts and keep the
   existing component repositories unchanged by this migration.

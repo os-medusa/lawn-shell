@@ -1,0 +1,350 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! One foreground owner for dormant local Shell models. Installing this
+//! Global starts no D-Bus service, filesystem access, Wayland role or task.
+//! Verified host observations must enter each module's existing admission
+//! interface. No shared reset can discard a pending launch/capture receipt.
+#[cfg(feature = "dbus")]
+use crate::gpui_worker::{GpuiSerialWorker, NotificationLoop, ShellClock};
+use crate::{
+    application_catalog::{Catalog, Record, Stamp},
+    clipboard_history::picker::PickerState,
+    control_center::interaction::ControlCenter,
+    dock::model::{DockModel, Scope as DockScope},
+    launcher::{launch::Launcher, model::Layout},
+    notification::{
+        admission::Controller,
+        storage::{Application as NotificationApplication, NotificationSettings},
+    },
+    osd::model::OsdModel,
+    panel::model::PanelModel,
+    screenshot_ui::model::CaptureUi,
+};
+use gpui::{App, Global};
+use std::cmp::Ordering;
+
+/// Local observation result, not a registry authentication/presentation receipt.
+/// If generation exhaustion occurs, the verified host must revoke real
+/// module contexts and withhold dispatch. Host must likewise withhold dispatch
+/// if a current consumer projection was rejected. Never manufacture replacement scopes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CatalogUpdate {
+    pub accepted: bool,
+    pub generation: u64,
+    pub advanced: bool,
+    pub launcher_updated: bool,
+    pub dock_updated: Option<bool>,
+    pub exhausted: bool,
+}
+
+pub struct ShellModules {
+    catalog: Catalog,
+    notification_admission: Controller,
+    // The eventual verified host binds the single actual service. Never
+    // create a second NotificationState/Coordinator while this is live.
+    #[cfg(feature = "dbus")]
+    live_notifications: Option<NotificationLoop>,
+    #[cfg(feature = "dbus")]
+    clock: ShellClock,
+    #[cfg(feature = "dbus")]
+    worker: GpuiSerialWorker,
+    osd: OsdModel,
+    control_center: ControlCenter,
+    launcher: Launcher,
+    clipboard: PickerState,
+    screenshot: CaptureUi,
+    dock: DockModel,
+    panel: PanelModel,
+}
+impl Global for ShellModules {}
+impl ShellModules {
+    /// Only shell_app::install constructs this foreground composition.
+    pub(crate) fn new(cx: &App) -> Self {
+        #[cfg(feature = "dbus")]
+        let executor = cx.background_executor();
+        #[cfg(not(feature = "dbus"))]
+        let _ = cx;
+        Self {
+            catalog: Catalog::default(),
+            notification_admission: Controller::default(),
+            #[cfg(feature = "dbus")]
+            live_notifications: None,
+            #[cfg(feature = "dbus")]
+            clock: ShellClock::new(executor),
+            #[cfg(feature = "dbus")]
+            worker: GpuiSerialWorker::new(executor),
+            osd: OsdModel::default(),
+            control_center: ControlCenter::default(),
+            launcher: Launcher::new(Layout::default()),
+            clipboard: PickerState::default(),
+            screenshot: CaptureUi::default(),
+            dock: DockModel::default(),
+            panel: PanelModel::default(),
+        }
+    }
+    pub fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+    /// Host-only observed registry replacement. No watcher or scanner is
+    /// started. Owner/session authority must come from the verified host.
+    pub fn begin_catalog(&mut self, owner: u64) -> CatalogUpdate {
+        let before = self.catalog.generation();
+        let accepted = self.catalog.begin(owner);
+        self.publish_catalog_projection(before, accepted)
+    }
+    /// A complete already-verified observation. Malformed newer data advances
+    /// the current generation and revokes old consumer catalogs even when
+    /// replace returns false; stale data never changes the current projection.
+    pub fn observe_catalog(&mut self, stamp: Stamp, rows: Vec<Record>) -> CatalogUpdate {
+        let before = self.catalog.generation();
+        let accepted = self.catalog.replace(stamp, rows);
+        self.publish_catalog_projection(before, accepted)
+    }
+    pub fn invalidate_catalog(&mut self, stamp: Stamp) -> CatalogUpdate {
+        let before = self.catalog.generation();
+        let accepted = self.catalog.invalidate(stamp);
+        self.publish_catalog_projection(before, accepted)
+    }
+    fn publish_catalog_projection(&mut self, before: u64, accepted: bool) -> CatalogUpdate {
+        let generation = self.catalog.generation();
+        let advanced = generation != before;
+        let exhausted = self.catalog.exhausted();
+        let mut launcher_updated = false;
+        let mut dock_updated = None;
+        if advanced && !exhausted {
+            launcher_updated = self.catalog.apply_launcher(&mut self.launcher);
+            // Use only the already-admitted exact Dock scope and its retained
+            // pin metadata, not a guessed owner or new filesystem lookup.
+            if let Some(p) = self.dock.project() {
+                let pins = p
+                    .rows
+                    .into_iter()
+                    .filter(|r| r.pinned)
+                    .map(|r| r.id)
+                    .collect();
+                dock_updated = Some(self.catalog.apply_dock(&mut self.dock, p.stamp.scope, pins));
+            }
+        }
+        CatalogUpdate {
+            accepted,
+            generation,
+            advanced,
+            launcher_updated,
+            dock_updated,
+            exhausted,
+        }
+    }
+    /// Re-project the one current catalog into a genuinely admitted new Dock
+    /// scope with the exact persisted pin metadata supplied by its host.
+    /// Does not begin/admit a scope, create pins externally or launch anything.
+    pub fn project_catalog_to_dock(&mut self, scope: DockScope, pins: Vec<String>) -> bool {
+        self.catalog.apply_dock(&mut self.dock, scope, pins)
+    }
+    /// Display projection only, bound to this single current generation.
+    /// No changes to stored settings; lost/incomplete catalog yields no rows.
+    pub fn notification_catalog(
+        &self,
+        settings: &NotificationSettings,
+        compare: impl Fn(&str, &str) -> Ordering,
+    ) -> (u64, Vec<NotificationApplication>) {
+        (
+            self.catalog.generation(),
+            self.catalog.notification_projection(settings, compare),
+        )
+    }
+    pub fn notification_admission(&self) -> &Controller {
+        &self.notification_admission
+    }
+    #[cfg(feature = "dbus")]
+    pub fn live_notifications(&self) -> Option<&NotificationLoop> {
+        self.live_notifications.as_ref()
+    }
+    /// One monotonic origin for future verified foreground jobs. UTC time
+    /// remains display-only. No actual timer is armed by installation.
+    #[cfg(feature = "dbus")]
+    pub fn clock(&self) -> &ShellClock {
+        &self.clock
+    }
+    /// This adapter uses the existing App executor. Cloning it does NOT
+    /// globally serialize unrelated jobs: each module owner must await its
+    /// own current job before another event is applied.
+    #[cfg(feature = "dbus")]
+    pub fn worker(&self) -> &GpuiSerialWorker {
+        &self.worker
+    }
+    pub fn osd(&self) -> &OsdModel {
+        &self.osd
+    }
+    pub fn control_center(&self) -> &ControlCenter {
+        &self.control_center
+    }
+    pub fn launcher(&self) -> &Launcher {
+        &self.launcher
+    }
+    pub fn clipboard(&self) -> &PickerState {
+        &self.clipboard
+    }
+    pub fn screenshot(&self) -> &CaptureUi {
+        &self.screenshot
+    }
+    pub fn dock(&self) -> &DockModel {
+        &self.dock
+    }
+    pub fn panel(&self) -> &PanelModel {
+        &self.panel
+    }
+}
+#[cfg(all(test, feature = "ui-tests"))]
+mod tests {
+    use super::*;
+    use crate::shell_app::{HostError, install};
+    use lawn_toolkit::ui::application::Application;
+    #[gpui::test]
+    fn shared_app_installs_dormant_modules_once_and_does_not_reset(cx: &mut gpui::TestAppContext) {
+        cx.update(|app| {
+            assert!(app.try_global::<ShellModules>().is_none());
+            assert!(install(app).is_ok());
+            assert_eq!(Application::current(app).application_id(), "lawn-shell");
+            let modules = app.global_mut::<ShellModules>();
+            assert!(modules.catalog().current().is_none());
+            assert!(modules.notification_admission().admission().is_none());
+            #[cfg(feature = "dbus")]
+            {
+                assert!(modules.live_notifications().is_none());
+                // The virtual scheduler and both adapters are App-owned; no
+                // task, service or actual clock timer has been started.
+                let mono = modules.clock().now_ms().1;
+                assert_eq!(modules.clock().clone().now_ms().1, mono);
+                let _same_executor = modules.worker().clone();
+            }
+            assert!(modules.osd().snapshot(0).is_none());
+            assert!(modules.control_center().frame().unwrap().is_none());
+            assert!(!modules.launcher().has_catalog());
+            assert!(!modules.launcher().is_busy());
+            assert!(modules.clipboard().rows().is_empty());
+            assert!(modules.clipboard().current_index().is_none());
+            assert!(modules.screenshot().host().is_none());
+            assert!(!modules.screenshot().can_capture());
+            assert!(modules.dock().project().is_none());
+            assert!(modules.panel().project().is_none());
+            // A harmless local, unbound filter proves duplicate install
+            // doesn't reconstruct/reinitialize any module.
+            assert!(modules.clipboard.set_filter("local draft", &[], 0));
+            assert_eq!(install(app), Err(HostError::AlreadyInstalled));
+            assert_eq!(
+                app.global_mut::<ShellModules>().clipboard().filter(),
+                "local draft"
+            );
+        });
+    }
+    #[gpui::test]
+    fn one_catalog_projects_both_consumers_and_revokes_on_invalid_newer(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::{
+            application_catalog::{NotificationDisplay, NotificationLink},
+            dock::model::{Task, TaskId},
+            launcher::{launch::EntryKind, model::App as LauncherApp},
+            notification::model::ApplicationMode,
+        };
+        cx.update(|app| {
+            assert!(install(app).is_ok());
+            let modules = app.global_mut::<ShellModules>();
+            let scope = DockScope {
+                connection: 1,
+                session: 1,
+                epoch: 1,
+            };
+            // Fixture-only observations; no actual session/seat/role claim.
+            assert!(modules.dock.begin(scope));
+            assert!(modules.dock.observe(
+                scope,
+                1,
+                vec![Task {
+                    id: TaskId { scope, binding: 1 },
+                    app: "explicit-mail.desktop".into(),
+                    title: "Synthetic window".into(),
+                    active: false,
+                    minimized: false,
+                    hidden: false,
+                    other_workspace: false,
+                    closeable: true,
+                }]
+            ));
+            let outcome = modules.begin_catalog(1);
+            assert!(outcome.accepted && outcome.advanced && outcome.launcher_updated);
+            assert_eq!(outcome.dock_updated, Some(true));
+            let record = Record {
+                app: LauncherApp {
+                    id: "mail".into(),
+                    name: "Mail".into(),
+                    icon: "mail-icon".into(),
+                    ..Default::default()
+                },
+                kind: EntryKind::Desktop,
+                launcher_visible: true,
+                dock_id: Some("explicit-mail.desktop".into()),
+                notification: Some(NotificationLink {
+                    key: "mail".into(),
+                    display: NotificationDisplay::Shown,
+                }),
+            };
+            let first = Stamp {
+                owner: 1,
+                revision: 1,
+            };
+            let update = modules.observe_catalog(first, vec![record.clone()]);
+            assert!(update.accepted && update.advanced && update.launcher_updated);
+            assert_eq!(update.dock_updated, Some(true));
+            assert!(modules.launcher().has_catalog());
+            assert_eq!(modules.launcher().model().visible_rows()[0].id, "mail");
+            let dock = modules.dock().project().unwrap();
+            assert!(dock.rows[0].installed);
+            assert_eq!(dock.rows[0].label, "Mail");
+            let mut settings = NotificationSettings::default();
+            for key in ["mail", "unknown"] {
+                settings.applications.insert(
+                    key.into(),
+                    NotificationApplication {
+                        key: key.into(),
+                        name: "Stored".into(),
+                        icon: "old".into(),
+                        mode: ApplicationMode::Off,
+                    },
+                );
+            }
+            let (generation, rows) = modules.notification_catalog(&settings, str::cmp);
+            assert_eq!(generation, update.generation);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].name, "Mail");
+            assert_eq!(rows[0].mode, ApplicationMode::Off);
+            assert_eq!(settings.applications["mail"].name, "Stored");
+            let stale = modules.observe_catalog(first, vec![]);
+            assert!(!stale.accepted && !stale.advanced && modules.launcher().has_catalog());
+            let invalid = modules.observe_catalog(
+                Stamp {
+                    owner: 1,
+                    revision: 2,
+                },
+                vec![record.clone(), record],
+            );
+            assert!(!invalid.accepted && invalid.advanced && invalid.launcher_updated);
+            assert_eq!(invalid.dock_updated, Some(true));
+            assert!(!modules.launcher().has_catalog());
+            assert!(!modules.dock().project().unwrap().rows[0].installed);
+            let (generation, rows) = modules.notification_catalog(&settings, str::cmp);
+            assert_eq!(generation, invalid.generation);
+            assert!(rows.is_empty());
+            assert!(modules.dock.withdraw(scope));
+            let new_scope = DockScope { epoch: 2, ..scope };
+            assert!(!modules.project_catalog_to_dock(scope, vec!["explicit-mail.desktop".into()]));
+            assert!(modules.dock.begin(new_scope));
+            assert!(
+                modules.project_catalog_to_dock(new_scope, vec!["explicit-mail.desktop".into()])
+            );
+            let dock = modules.dock().project().unwrap();
+            let row = &dock.rows[0];
+            assert!(row.pinned && !row.installed);
+            assert!(!modules.screenshot().can_capture());
+        });
+    }
+}

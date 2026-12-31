@@ -23,3 +23,6 @@ pub mod dock;
 pub mod panel;
 
 pub mod application_catalog;
+
+#[cfg(feature = "gui")]
+pub mod shell_modules;

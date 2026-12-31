@@ -4,6 +4,7 @@
 //! presentation authority, and this module does not activate notification
 //! names or open any storage. The production entry point must separately
 //! obtain the documented session/output and legacy handoff evidence.
+use crate::shell_modules::ShellModules;
 use gpui::{App, GraphicalEnvironment, QuitMode, WindowingModes, WindowingRequest};
 use lawn_toolkit::ui::application::Application;
 use std::{cell::Cell, os::unix::ffi::OsStrExt, path::Path, rc::Rc};
@@ -78,11 +79,13 @@ pub fn wayland_request(
 /// Install Toolkit state and common application-owned caches exactly once
 /// into the supplied App; no extra platform instance, executor or loop.
 pub fn install(cx: &mut App) -> Result<(), HostError> {
-    if cx.try_global::<Application>().is_some() {
+    if cx.try_global::<Application>().is_some() || cx.try_global::<ShellModules>().is_some() {
         return Err(HostError::AlreadyInstalled);
     }
     Application::default().with_id("lawn-shell").install(cx);
     crate::notification::view::init_notification_icons(cx);
+    let modules = ShellModules::new(cx);
+    cx.set_global(modules);
     Ok(())
 }
 
