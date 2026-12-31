@@ -21,7 +21,7 @@ The compositor does not depend on this shell. The shell uses client-side Wayland
 
 | Module | Status |
 |---|---|
-| Notifications (banner, center, DND, history, freedesktop API) | State, serial D-Bus service, storage lease and presentation fencing implemented; native UI integration in progress |
+| Notifications (banner, center, DND, history, freedesktop API) | Model, D-Bus, history, DND, grouped center and thumbnails implemented and fixture-tested; live session integration pending |
 | OSD | Planned after notification acceptance |
 | Control Center | Planned after OSD |
 | Launcher, clipboard history, screenshot UI, Dock, Panel | Planned; existing external components are unchanged |
@@ -38,6 +38,7 @@ cargo build --locked
 cargo test --locked --no-default-features
 cargo test --locked --no-default-features --features dbus-tests
 cargo test --locked
+cargo test --locked --features ui-tests,dbus-tests
 cargo run --locked -- --version
 ```
 
@@ -50,8 +51,11 @@ the actual native UI lifecycle is verified.
 
 The isolated tests cover model lifecycle, D-Bus wire behavior, serial service
 cancellation and failure, legacy history/settings, installed application
-projection, storage exclusivity and presentation fencing. The test-only
-D-Bus features do not enter the default build. The opt-in migration ownership
+projection, storage exclusivity and presentation fencing. Native GPUI test
+fixtures additionally cover stacked banner geometry, grouped center expansion,
+markup, timestamps, thumbnail layout and the single shared Toolkit host.
+The test-only D-Bus features do not enter the default build. The opt-in
+migration ownership
 fixture requires `dbus-daemon` and Unix-socket support. It spawns its own isolated
 daemon with a unique fixture socket, never the desktop session bus:
 
@@ -93,9 +97,11 @@ No X11/XWayland, DRM/KMS, window manager, or compositor renderer is implemented 
   normalized into private PNG thumbnails. Cache reads and new writes are
   bounded and descriptor-scoped; only exact current-instance files can be
   cleaned after durable history commit. Ambiguous writes may leave orphans.
-  Native image presentation and optional image/link capabilities are not
-  advertised until verified. Historical records never acquire live action
-  authority from persisted IDs or sender strings.
+  Inline thumbnails are rendered from immutable, validated in-memory pixels
+  in native test fixtures; external image paths and URL loading are not
+  supported. Optional image/link capabilities are not advertised in a live
+  service based only on fixture results. Historical records never acquire
+  live action authority from persisted IDs or sender strings.
 
 ### Presentation authority required for migration
 
