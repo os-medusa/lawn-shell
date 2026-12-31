@@ -27,3 +27,5 @@ pub mod admission;
 pub mod view;
 
 pub mod markup;
+
+pub mod friendly_time;
