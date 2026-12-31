@@ -122,6 +122,25 @@ impl ReviewedBrightness {
             .then_some(self.value)
     }
 }
+#[cfg(feature = "dbus")]
+pub struct ReviewedMedia {
+    action: MediaAction,
+    after: FramePin,
+    owner: OwnerRevision,
+}
+#[cfg(feature = "dbus")]
+impl ReviewedMedia {
+    pub(super) fn consume(
+        self,
+        controller: &ControlCenter,
+        book: &ObservationBook,
+        binding: OwnerPin,
+    ) -> Option<MediaAction> {
+        controller
+            .wire_current(book, binding, self.owner, self.after)
+            .then_some(self.action)
+    }
+}
 pub struct ControlCenter {
     instance: Option<u64>,
     observed: ServiceState,
@@ -134,6 +153,8 @@ pub struct ControlCenter {
     privacy_revision: Option<OwnerRevision>,
     #[cfg(feature = "dbus")]
     brightness_revision: Option<OwnerRevision>,
+    #[cfg(feature = "dbus")]
+    media_revision: Option<OwnerRevision>,
     revision: u64,
     page: Option<Page>,
     style: ModulesStyle,
@@ -158,6 +179,8 @@ impl Default for ControlCenter {
             privacy_revision: None,
             #[cfg(feature = "dbus")]
             brightness_revision: None,
+            #[cfg(feature = "dbus")]
+            media_revision: None,
             revision: 0,
             page: None,
             style: ModulesStyle::Grouped,
@@ -190,6 +213,7 @@ impl ControlCenter {
             self.appearance_revision = None;
             self.privacy_revision = None;
             self.brightness_revision = None;
+            self.media_revision = None;
         }
         self.close();
     }
@@ -251,6 +275,9 @@ impl ControlCenter {
                 .and_then(|owner| book.owner_revision(owner));
             self.brightness_revision = book
                 .owner_pin(Domain::Brightness)
+                .and_then(|owner| book.owner_revision(owner));
+            self.media_revision = book
+                .owner_pin(Domain::Media)
                 .and_then(|owner| book.owner_revision(owner));
         }
         self.observe_state(state.clone(), now)
@@ -545,6 +572,7 @@ impl ControlCenter {
             Domain::Appearance => self.appearance_revision,
             Domain::Privacy => self.privacy_revision,
             Domain::Brightness => self.brightness_revision,
+            Domain::Media => self.media_revision,
             _ => None,
         }
     }
@@ -638,6 +666,46 @@ impl ControlCenter {
         };
         Ok(Some(ReviewedBrightness {
             value: *value,
+            after,
+            owner: stamp,
+        }))
+    }
+    /// Only the source's four visible transport buttons for the exact
+    /// current player. No arbitrary MPRIS method or player-name selection.
+    #[cfg(feature = "dbus")]
+    pub fn review_media(
+        &mut self,
+        book: &ObservationBook,
+        owner: OwnerPin,
+        pin: FramePin,
+        action: MediaAction,
+        now: u64,
+    ) -> Result<Option<ReviewedMedia>, ObservationError> {
+        if owner.domain() != Domain::Media
+            || self.book_session != book.session_pin()
+            || book.snapshot() != Some(&self.observed)
+        {
+            return Ok(None);
+        }
+        let Some(stamp) = book.owner_revision(owner) else {
+            return Ok(None);
+        };
+        if self.wire_revision(Domain::Media) != Some(stamp) {
+            return Ok(None);
+        }
+        let Some(dispatch) = self.dispatch(pin, Intent::Media(action), now)? else {
+            return Ok(None);
+        };
+        let [R::Framework(F::Media(action))] = dispatch.requests.as_slice() else {
+            return Ok(None);
+        };
+        let after = FramePin {
+            instance: self.instance.ok_or(ObservationError::RevisionExhausted)?,
+            revision: self.revision,
+            page: self.page.ok_or(ObservationError::InvalidIdentity)?,
+        };
+        Ok(Some(ReviewedMedia {
+            action: *action,
             after,
             owner: stamp,
         }))
