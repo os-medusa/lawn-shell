@@ -194,3 +194,93 @@ fn unavailable_control_duplicate_frame_and_wrong_entry_reject() {
             .any(|i| matches!(i.action, Action::Favorite { .. }))
     );
 }
+
+#[test]
+fn reopened_same_projection_has_distinct_one_shot_menu_ticket() {
+    let m = fixture();
+    let scope = Scope::Root;
+    let ids = vec!["a".into()];
+    let frame = frame(&scope, &ids);
+    let mut owner = MenuOwner::default();
+    let old = owner
+        .open(&frame, &m, None, target(scope.clone(), "a"))
+        .unwrap();
+    let next = owner
+        .open(&frame, &m, None, target(scope.clone(), "a"))
+        .unwrap();
+    let choice = Action::Favorite {
+        id: "a".into(),
+        value: true,
+    };
+    assert_ne!(old.ticket(), next.ticket());
+    assert!(!owner.close(old.ticket(), old.pin()));
+    assert!(
+        owner
+            .select(old.ticket(), &frame, &m, None, &choice)
+            .is_none()
+    );
+    assert_eq!(
+        owner.select(next.ticket(), &frame, &m, None, &choice),
+        Some(choice.clone())
+    );
+    assert!(
+        owner
+            .select(next.ticket(), &frame, &m, None, &choice)
+            .is_none()
+    );
+    assert!(!owner.close(next.ticket(), next.pin()));
+}
+#[test]
+fn stale_current_menu_consumed_without_rebinding_and_revocation_inert() {
+    let m = fixture();
+    let scope = Scope::Root;
+    let ids = vec!["a".into()];
+    let mut f = frame(&scope, &ids);
+    let mut owner = MenuOwner::default();
+    let old = owner
+        .open(&f, &m, None, target(scope.clone(), "a"))
+        .unwrap();
+    f.pin = pin(7);
+    let action = Action::Favorite {
+        id: "a".into(),
+        value: true,
+    };
+    assert!(owner.select(old.ticket(), &f, &m, None, &action).is_none());
+    let next = owner
+        .open(&f, &m, None, target(scope.clone(), "a"))
+        .unwrap();
+    owner.invalidate();
+    assert!(owner.select(next.ticket(), &f, &m, None, &action).is_none());
+}
+
+#[test]
+fn recreated_owner_same_frame_cannot_reuse_old_ticket() {
+    let m = fixture();
+    let scope = Scope::Root;
+    let ids = vec!["a".into()];
+    let f = frame(&scope, &ids);
+    let mut owner = MenuOwner::default();
+    let old = owner
+        .open(&f, &m, None, target(scope.clone(), "a"))
+        .unwrap();
+    drop(owner);
+    let mut replacement = MenuOwner::default();
+    let next = replacement
+        .open(&f, &m, None, target(scope.clone(), "a"))
+        .unwrap();
+    let action = Action::Favorite {
+        id: "a".into(),
+        value: true,
+    };
+    assert_ne!(old.ticket(), next.ticket());
+    assert!(!replacement.close(old.ticket(), old.pin()));
+    assert!(
+        replacement
+            .select(old.ticket(), &f, &m, None, &action)
+            .is_none()
+    );
+    assert_eq!(
+        replacement.select(next.ticket(), &f, &m, None, &action),
+        Some(action)
+    );
+}

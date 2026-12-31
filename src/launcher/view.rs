@@ -9,13 +9,17 @@ use super::{
     folder::{self, BoxF, FolderGeometry},
     indicator::IndicatorGeometry,
     launch::ViewPin,
+    menu::{
+        Action as MenuAction, MenuPresentation, MenuTicket, Scope as MenuScope,
+        Target as MenuTarget,
+    },
     metrics::{Margins, Metrics, Rect, pages_for},
     model::{Model, Row},
 };
 use crate::application_icons::{self, DisplayIcons};
 use gpui::{
-    App, AppContext, Context, Div, Entity, InteractiveElement, IntoElement, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Subscription, Window, div, px,
+    App, AppContext, Context, Div, Entity, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Window, div, px,
 };
 use lawn_toolkit::ui::{
     controls,
@@ -37,10 +41,28 @@ pub enum Op {
     Category(String),
     OpenFolder(String),
     CloseFolder(String),
-    FolderPage { folder: String, page: usize },
-    FolderLaunch { folder: String, app: String },
+    FolderPage {
+        folder: String,
+        page: usize,
+    },
+    FolderLaunch {
+        folder: String,
+        app: String,
+    },
     Launch(String),
     Page(usize),
+    RequestMenu {
+        target: MenuTarget,
+        anchor: (i32, i32),
+    },
+    MenuChoice {
+        ticket: MenuTicket,
+        action: MenuAction,
+    },
+    DismissMenu {
+        ticket: MenuTicket,
+        opened: ViewPin,
+    },
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Intent {
@@ -59,6 +81,12 @@ pub struct FolderSnapshot {
 }
 
 #[derive(Clone)]
+pub struct MenuOverlay {
+    presentation: MenuPresentation,
+    anchor: (i32, i32),
+}
+
+#[derive(Clone)]
 pub struct Snapshot {
     pub pin: ViewPin,
     pub style: Style,
@@ -71,6 +99,7 @@ pub struct Snapshot {
     pub catalog_ready: bool,
     folder: Option<FolderSnapshot>,
     icons: Option<Arc<DisplayIcons>>,
+    menu: Option<MenuOverlay>,
 }
 impl Snapshot {
     pub fn from_model(
@@ -97,7 +126,17 @@ impl Snapshot {
             catalog_ready,
             folder: None,
             icons: None,
+            menu: None,
         }
+    }
+    /// The host supplies a cloneable inert menu projection, owned by its
+    /// exact one-shot MenuOwner. Invalid projection remains modal and inert.
+    pub fn with_menu(mut self, presentation: MenuPresentation, anchor: (i32, i32)) -> Self {
+        self.menu = Some(MenuOverlay {
+            presentation,
+            anchor,
+        });
+        self
     }
     /// Host supplies the shared current verified catalog icon snapshot.
     /// A mismatched catalog or unavailable projection gets stock glyphs.
@@ -168,7 +207,7 @@ impl LauncherView {
             &search,
             window,
             |view, field, event: &InputEvent, window, cx| {
-                if view.snapshot.folder.is_some() {
+                if view.snapshot.folder.is_some() || view.snapshot.menu.is_some() {
                     return;
                 }
                 let value = field.read(cx).value().to_string();
@@ -320,8 +359,199 @@ fn folder_geometry(m: &Metrics, count: usize, w: &Window, cx: &App) -> FolderGeo
     let d = f64::from(f32::from(text.descent(id, size))).abs();
     FolderGeometry::new(m, count, (folder::name_height(m) - a - d) / 2. + a)
 }
+fn menu_position(pos: gpui::Point<gpui::Pixels>) -> Option<(i32, i32)> {
+    let x = f32::from(pos.x);
+    let y = f32::from(pos.y);
+    (x.is_finite() && y.is_finite() && (0. ..=32768.).contains(&x) && (0. ..=32768.).contains(&y))
+        .then_some((x as i32, y as i32))
+}
+fn menu_target_visible(
+    s: &Snapshot,
+    m: &Metrics,
+    w: &Window,
+    cx: &App,
+    target: &MenuTarget,
+) -> bool {
+    if !s.catalog_ready {
+        return false;
+    }
+    match target {
+        MenuTarget::Categories => {
+            s.folder.is_none() && matches!(s.style, Style::Classic) && m.sidebar.w > 0
+        }
+        MenuTarget::Item {
+            scope: MenuScope::Root,
+            id,
+        } => s.folder.is_none() && s.page_rows(m).iter().any(|r| &r.id == id),
+        MenuTarget::Item {
+            scope: MenuScope::Folder(parent),
+            id,
+        } => {
+            let Some((f, row)) = s.folder_projection() else {
+                return false;
+            };
+            if &f.id != parent {
+                return false;
+            }
+            let g = folder_geometry(m, row.children.len(), w, cx);
+            let start = f
+                .page
+                .min(g.pages.saturating_sub(1))
+                .saturating_mul(g.capacity);
+            row.children
+                .iter()
+                .skip(start)
+                .take(g.capacity)
+                .enumerate()
+                .any(|(i, r)| {
+                    let slot = g.cell(m, i, 0.);
+                    &r.id == id
+                        && slot.right() > 0.
+                        && slot.x < f64::from(m.width)
+                        && slot.bottom() > 0.
+                        && slot.y < f64::from(m.height)
+                })
+        }
+    }
+}
 impl LauncherView {
-    fn render_folder(&self, m: &Metrics, window: &mut Window, cx: &App) -> Div {
+    fn inert_root(&self, m: &Metrics, w: &mut Window, cx: &App) -> Div {
+        let s = &self.snapshot;
+        let theme = Theme::current(cx);
+        let mut root = div()
+            .size_full()
+            .relative()
+            .overflow_hidden()
+            .bg(gpui::Rgba::from(theme.background));
+        for (i, row) in s.page_rows(m).iter().enumerate() {
+            root = root.child(
+                place(div(), m.cell_rect(i))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(m.cell_spacing.max(0) as f32))
+                    .child(row_icon(s, row, m.icon_size, w, cx))
+                    .child(label(&row.name, w, cx)),
+            );
+        }
+        root
+    }
+    fn render_menu(&self, m: &Metrics, w: &mut Window, cx: &App) -> Div {
+        let s = &self.snapshot;
+        let root = if s.folder.is_some() {
+            self.render_folder(m, w, cx, false)
+        } else {
+            self.inert_root(m, w, cx)
+        };
+        let Some(menu) = s.menu.as_ref() else {
+            return root;
+        };
+        let p = &menu.presentation;
+        let pin = s.pin;
+        let ticket = p.ticket();
+        let opened = p.pin();
+        let valid = p.pin() == pin && menu_target_visible(s, m, w, cx, p.target());
+        let emit = self.dispatch.clone();
+        let backdrop = div()
+            .id("launcher-menu-dismiss")
+            .absolute()
+            .size_full()
+            .occlude()
+            .on_click(move |_, _, cx| {
+                emit(
+                    Intent {
+                        pin,
+                        operation: Op::DismissMenu { ticket, opened },
+                    },
+                    cx,
+                )
+            });
+        let count = if valid { p.items().len().max(1) } else { 1 };
+        let mw = 220.min(m.width.saturating_sub(12)).max(1);
+        let mh = (count
+            .saturating_mul(30)
+            .saturating_add(12)
+            .min(i32::MAX as usize) as i32)
+            .min(m.height.saturating_sub(12))
+            .max(1);
+        let left = (m.width - mw).clamp(0, 6);
+        let top = (m.height - mh).clamp(0, 6);
+        let right = (m.width - mw - 6).max(left);
+        let bottom = (m.height - mh - 6).max(top);
+        let x = menu.anchor.0.clamp(left, right);
+        let y = menu.anchor.1.clamp(top, bottom);
+        let theme = Theme::current(cx);
+        let mut body = place(div(), Rect::new(x, y, mw, mh))
+            .id("launcher-menu-body")
+            .occlude()
+            .overflow_y_scroll()
+            .rounded(px(theme.medium_radius as f32))
+            .bg(gpui::Rgba::from(theme.second_background))
+            .p(px(6.))
+            .debug_selector(|| "launcher-menu-body".into());
+        if valid {
+            for (index, item) in p.items().iter().enumerate() {
+                let action = item.action.clone();
+                let emit = self.dispatch.clone();
+                body = body.child(
+                    div()
+                        .debug_selector(move || format!("launcher-menu-choice-{index}"))
+                        .child(
+                            controls::button(
+                                format!("launcher-menu-choice-{index}"),
+                                clip(&item.label, 4096),
+                                w,
+                                cx,
+                            )
+                            .w_full()
+                            .h(px(30.))
+                            .on_click(move |_, _, cx| {
+                                emit(
+                                    Intent {
+                                        pin,
+                                        operation: Op::MenuChoice {
+                                            ticket,
+                                            action: action.clone(),
+                                        },
+                                    },
+                                    cx,
+                                )
+                            }),
+                        ),
+                );
+            }
+        } else {
+            body = body.child(label("Menu unavailable", w, cx));
+        }
+        let emit = self.dispatch.clone();
+        root.child(
+            div()
+                .absolute()
+                .size_full()
+                .occlude()
+                .on_key_down(move |e, _, cx| {
+                    if e.keystroke.key == "escape"
+                        && !e.keystroke.modifiers.modified()
+                        && !e.is_held
+                    {
+                        cx.stop_propagation();
+                        emit(
+                            Intent {
+                                pin,
+                                operation: Op::DismissMenu { ticket, opened },
+                            },
+                            cx,
+                        );
+                    }
+                })
+                .child(backdrop)
+                .child(body),
+        )
+    }
+}
+impl LauncherView {
+    fn render_folder(&self, m: &Metrics, window: &mut Window, cx: &App, interactive: bool) -> Div {
         let s = &self.snapshot;
         let theme = Theme::current(cx);
         let mut root = div()
@@ -355,13 +585,15 @@ impl LauncherView {
             .size_full()
             .bg(gpui::Rgba::from(theme.text.with_alpha(0.15)))
             .on_click(move |_, _, cx| {
-                emit(
-                    Intent {
-                        pin,
-                        operation: Op::CloseFolder(folder_id.clone()),
-                    },
-                    cx,
-                )
+                if interactive {
+                    emit(
+                        Intent {
+                            pin,
+                            operation: Op::CloseFolder(folder_id.clone()),
+                        },
+                        cx,
+                    );
+                }
             });
         let mut overlay = div().absolute().size_full().occlude().child(backdrop);
         let emit = self.dispatch.clone();
@@ -370,7 +602,8 @@ impl LauncherView {
         // launch in the bubbling folder key handler. Host-native navigation
         // still needs the current focused-frame/input receipt.
         overlay = overlay.on_key_down(move |event, _, cx| {
-            if event.keystroke.key == "escape"
+            if interactive
+                && event.keystroke.key == "escape"
                 && !event.keystroke.modifiers.modified()
                 && !event.is_held
             {
@@ -423,7 +656,28 @@ impl LauncherView {
             let folder_id = f.id.clone();
             let app = child.id.clone();
             let id = app.clone();
+            let menu_target = MenuTarget::Item {
+                scope: MenuScope::Folder(f.id.clone()),
+                id: app.clone(),
+            };
+            let menu_emit = self.dispatch.clone();
             let tile = controls::Button::new(format!("launcher-folder-tile-{app}"))
+                .disabled(!interactive)
+                .on_mouse_up(MouseButton::Right, move |e, _, cx| {
+                    if interactive && let Some(anchor) = menu_position(e.position) {
+                        cx.stop_propagation();
+                        menu_emit(
+                            Intent {
+                                pin,
+                                operation: Op::RequestMenu {
+                                    target: menu_target.clone(),
+                                    anchor,
+                                },
+                            },
+                            cx,
+                        );
+                    }
+                })
                 .size_full()
                 .flex()
                 .flex_col()
@@ -483,6 +737,7 @@ impl LauncherView {
                 overlay = overlay.child(
                     place(div(), box_rect(hit)).child(
                         controls::Button::new(format!("launcher-folder-page-{index}"))
+                            .disabled(!interactive)
                             .size_full()
                             .flex()
                             .items_center()
@@ -521,8 +776,11 @@ impl LauncherView {
 impl Render for LauncherView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let m = self.metrics(window);
+        if self.snapshot.menu.is_some() {
+            return self.render_menu(&m, window, cx);
+        }
         if self.snapshot.folder.is_some() {
-            return self.render_folder(&m, window, cx);
+            return self.render_folder(&m, window, cx, true);
         }
         let s = &self.snapshot;
         let theme = Theme::current(cx);
@@ -531,7 +789,24 @@ impl Render for LauncherView {
             .relative()
             .bg(gpui::Rgba::from(theme.background));
         if matches!(s.style, Style::Classic) {
+            let menu_emit = self.dispatch.clone();
+            let menu_pin = s.pin;
             let mut side = place(div(), m.sidebar)
+                .on_mouse_up(MouseButton::Right, move |e, _, cx| {
+                    if let Some(anchor) = menu_position(e.position) {
+                        cx.stop_propagation();
+                        menu_emit(
+                            Intent {
+                                pin: menu_pin,
+                                operation: Op::RequestMenu {
+                                    target: MenuTarget::Categories,
+                                    anchor,
+                                },
+                            },
+                            cx,
+                        );
+                    }
+                })
                 .flex()
                 .flex_col()
                 .gap(px(3.))
@@ -606,7 +881,27 @@ impl Render for LauncherView {
                 };
                 let title = clip(&row.name, 512).to_string();
                 let badge = row.new_installed;
+                let menu_target = MenuTarget::Item {
+                    scope: MenuScope::Root,
+                    id: row.id.clone(),
+                };
+                let menu_emit = self.dispatch.clone();
                 let mut tile = controls::Button::new(format!("launcher-tile-{}", row.id))
+                    .on_mouse_up(MouseButton::Right, move |e, _, cx| {
+                        if let Some(anchor) = menu_position(e.position) {
+                            cx.stop_propagation();
+                            menu_emit(
+                                Intent {
+                                    pin,
+                                    operation: Op::RequestMenu {
+                                        target: menu_target.clone(),
+                                        anchor,
+                                    },
+                                },
+                                cx,
+                            );
+                        }
+                    })
                     .flex()
                     .flex_col()
                     .items_center()
@@ -950,5 +1245,197 @@ mod tests {
         )
         .with_display_icons(icons);
         assert!(stale.icons.is_none());
+    }
+    #[gpui::test]
+    fn actual_context_menu_click_emits_exact_one_shot_choice_without_root_launch(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::launcher::menu::{Frame, MenuOwner};
+        cx.update(lawn_toolkit::ui::init);
+        let mut model = Model::new(Layout::default());
+        model.reconcile(vec![InstalledApp {
+            id: "fixture".into(),
+            name: "Fixture".into(),
+            ..Default::default()
+        }]);
+        let pin = ViewPin {
+            context: ContextPin {
+                authority: 1,
+                session: 1,
+                output: 1,
+            },
+            context_revision: 1,
+            catalog: 2,
+            frame: 3,
+        };
+        let snapshot = Snapshot::from_model(pin, Style::Classic, &model, 0, None, true);
+        let emitted = Rc::new(RefCell::new(Vec::new()));
+        let capture = emitted.clone();
+        let (host, visual) = cx.add_window_view(move |w, cx| {
+            LauncherView::new(
+                snapshot,
+                Rc::new(move |event, _| capture.borrow_mut().push(event)),
+                w,
+                cx,
+            )
+        });
+        visual.simulate_accessibility_activation();
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        let tile = visual.debug_bounds("launcher-tile-bounds-fixture").unwrap();
+        let point = point(
+            tile.left() + tile.size.width / 2.,
+            tile.top() + tile.size.height / 2.,
+        );
+        visual.simulate_mouse_down(point, MouseButton::Right, Modifiers::default());
+        visual.simulate_mouse_up(point, MouseButton::Right, Modifiers::default());
+        let target = MenuTarget::Item {
+            scope: MenuScope::Root,
+            id: "fixture".into(),
+        };
+        let first = emitted.borrow().first().cloned().unwrap();
+        let Op::RequestMenu {
+            target: requested,
+            anchor,
+        } = first.operation.clone()
+        else {
+            panic!("{first:?}");
+        };
+        assert_eq!(first.pin, pin);
+        assert_eq!(requested, target);
+        assert_eq!(emitted.borrow().len(), 1);
+        let scope = MenuScope::Root;
+        let visible = vec!["fixture".into()];
+        let frame = Frame {
+            pin,
+            scope: &scope,
+            visible: &visible,
+            has_categories: true,
+            categories_control_visible: true,
+        };
+        let mut owner = MenuOwner::default();
+        let menu = owner.open(&frame, &model, None, target).unwrap();
+        let action = MenuAction::Favorite {
+            id: "fixture".into(),
+            value: true,
+        };
+        let index = menu
+            .items()
+            .iter()
+            .position(|i| i.action == action)
+            .unwrap();
+        let ticket = menu.ticket();
+        let snapshot = Snapshot::from_model(pin, Style::Classic, &model, 0, None, true)
+            .with_menu(menu, anchor);
+        visual.update(|w, cx| host.update(cx, |v, cx| v.replace_snapshot(snapshot, w, cx)));
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(
+            visual
+                .debug_bounds("launcher-tile-bounds-fixture")
+                .is_none()
+        );
+        assert_eq!(index, 2); // Open, New Folder, Add to Favorites in this fixture.
+        let choice = visual.debug_bounds("launcher-menu-choice-2").unwrap();
+        visual.simulate_click(
+            gpui::point(
+                choice.left() + choice.size.width / 2.,
+                choice.top() + choice.size.height / 2.,
+            ),
+            Modifiers::default(),
+        );
+        assert_eq!(emitted.borrow().len(), 2);
+        assert_eq!(
+            emitted.borrow().last(),
+            Some(&Intent {
+                pin,
+                operation: Op::MenuChoice {
+                    ticket,
+                    action: action.clone()
+                }
+            })
+        );
+        assert_eq!(
+            owner.select(ticket, &frame, &model, None, &action),
+            Some(action.clone())
+        );
+        assert!(model.set_favorite("fixture", true));
+        assert!(
+            owner
+                .select(ticket, &frame, &model, None, &action)
+                .is_none()
+        );
+    }
+    #[gpui::test]
+    fn stale_menu_projection_dismisses_exact_original_ticket_from_new_frame(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::launcher::menu::{Frame, MenuOwner};
+        cx.update(lawn_toolkit::ui::init);
+        let mut model = Model::new(Layout::default());
+        model.reconcile(vec![InstalledApp {
+            id: "fixture".into(),
+            name: "Fixture".into(),
+            ..Default::default()
+        }]);
+        let old = ViewPin {
+            context: ContextPin {
+                authority: 1,
+                session: 1,
+                output: 1,
+            },
+            context_revision: 1,
+            catalog: 2,
+            frame: 3,
+        };
+        let current = ViewPin { frame: 4, ..old };
+        let scope = MenuScope::Root;
+        let visible = vec!["fixture".into()];
+        let frame = Frame {
+            pin: old,
+            scope: &scope,
+            visible: &visible,
+            has_categories: true,
+            categories_control_visible: true,
+        };
+        let target = MenuTarget::Item {
+            scope: scope.clone(),
+            id: "fixture".into(),
+        };
+        let mut owner = MenuOwner::default();
+        let menu = owner.open(&frame, &model, None, target.clone()).unwrap();
+        let ticket = menu.ticket();
+        let snapshot = Snapshot::from_model(current, Style::Classic, &model, 0, None, true)
+            .with_menu(menu, (80, 80));
+        let emitted = Rc::new(RefCell::new(Vec::new()));
+        let capture = emitted.clone();
+        let (_, visual) = cx.add_window_view(move |w, cx| {
+            LauncherView::new(
+                snapshot,
+                Rc::new(move |event, _| capture.borrow_mut().push(event)),
+                w,
+                cx,
+            )
+        });
+        visual.simulate_accessibility_activation();
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(visual.debug_bounds("launcher-menu-choice-0").is_none());
+        visual.simulate_click(gpui::point(px(2.), px(2.)), Modifiers::default());
+        assert_eq!(
+            &*emitted.borrow(),
+            &[Intent {
+                pin: current,
+                operation: Op::DismissMenu {
+                    ticket,
+                    opened: old
+                }
+            }]
+        );
+        assert!(owner.close(ticket, old));
+        let next = Frame {
+            pin: current,
+            ..frame
+        };
+        let replacement = owner.open(&next, &model, None, target).unwrap();
+        assert!(!owner.close(ticket, old));
+        assert!(owner.close(replacement.ticket(), current));
     }
 }

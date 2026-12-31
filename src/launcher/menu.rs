@@ -6,7 +6,10 @@ use super::{
     launch::{EntryKind, VerifiedEntry, ViewPin},
     model::{Model, Row},
 };
-use std::collections::BTreeSet;
+use std::{
+    collections::BTreeSet,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Scope {
@@ -73,6 +76,114 @@ impl Menu {
             return None;
         }
         Some(action.clone())
+    }
+}
+/// Local menu incarnation; not a native input token. A reopened menu on
+/// the same underlying frame has a different ticket.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MenuTicket {
+    owner: u64,
+    serial: u64,
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MenuPresentation {
+    ticket: MenuTicket,
+    pin: ViewPin,
+    target: Target,
+    items: Vec<Item>,
+}
+impl MenuPresentation {
+    pub fn ticket(&self) -> MenuTicket {
+        self.ticket
+    }
+    pub fn pin(&self) -> ViewPin {
+        self.pin
+    }
+    pub fn target(&self) -> &Target {
+        &self.target
+    }
+    pub fn items(&self) -> &[Item] {
+        &self.items
+    }
+}
+/// Sole local owner of the one-shot Menu. Views get cloneable inert choices,
+/// not authority to apply them. Host validates actual current input receipt.
+static NEXT_MENU_OWNER: AtomicU64 = AtomicU64::new(1);
+pub struct MenuOwner {
+    owner: u64,
+    high: u64,
+    active: Option<(MenuTicket, Menu)>,
+}
+impl Default for MenuOwner {
+    fn default() -> Self {
+        let owner = NEXT_MENU_OWNER
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .unwrap_or(0);
+        Self {
+            owner,
+            high: 0,
+            active: None,
+        }
+    }
+}
+impl MenuOwner {
+    pub fn open(
+        &mut self,
+        frame: &Frame<'_>,
+        model: &Model,
+        entry: Option<&VerifiedEntry>,
+        target: Target,
+    ) -> Option<MenuPresentation> {
+        if self.owner == 0 {
+            return None;
+        }
+        let menu = project(frame, model, entry, target)?;
+        let Some(next) = self.high.checked_add(1) else {
+            self.active = None;
+            return None;
+        };
+        self.high = next;
+        let ticket = MenuTicket {
+            owner: self.owner,
+            serial: next,
+        };
+        let presentation = MenuPresentation {
+            ticket,
+            pin: menu.pin,
+            target: menu.target.clone(),
+            items: menu.items.clone(),
+        };
+        self.active = Some((ticket, menu));
+        Some(presentation)
+    }
+    pub fn close(&mut self, ticket: MenuTicket, pin: ViewPin) -> bool {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|(t, m)| *t == ticket && m.pin == pin)
+        {
+            self.active = None;
+            true
+        } else {
+            false
+        }
+    }
+    pub fn select(
+        &mut self,
+        ticket: MenuTicket,
+        current: &Frame<'_>,
+        model: &Model,
+        entry: Option<&VerifiedEntry>,
+        action: &Action,
+    ) -> Option<Action> {
+        if self.active.as_ref().is_none_or(|(t, _)| *t != ticket) {
+            return None;
+        }
+        let (_, menu) = self.active.take()?;
+        menu.select(current, model, entry, action)
+    }
+    pub fn invalidate(&mut self) {
+        self.active = None;
     }
 }
 fn valid_frame(f: &Frame<'_>) -> bool {
