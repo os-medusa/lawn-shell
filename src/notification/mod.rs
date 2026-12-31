@@ -10,3 +10,5 @@ pub mod dbus;
 pub mod storage;
 
 pub mod presentation;
+
+pub mod installed_apps;

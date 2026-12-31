@@ -3175,6 +3175,7 @@ dependencies = [
  "gpui-fast-platform",
  "lawn-toolkit",
  "libc",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
