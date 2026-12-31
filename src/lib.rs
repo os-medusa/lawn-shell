@@ -19,3 +19,5 @@ pub mod screenshot_ui;
 pub mod osd;
 
 pub mod dock;
+
+pub mod panel;

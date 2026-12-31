@@ -76,3 +76,13 @@ Copyright 2026 Reion Wong <reionwong@gmail.com>).
 The independent Dock repository's MIT notice is retained in
 `LICENSES/Medusa-MIT.txt`.
 
+
+## Panel
+
+Panel models and view composition are adapted from standalone Lawn Panel
+`0df756f44a76d6649207ac0d00cee4740ded09c2` and the pinned compositor
+`src/shell/menubar/` sources. The independent Panel repository's MIT
+notice is retained in `LICENSES/Medusa-MIT.txt`. Historical
+`panel_strip.rs` and `application_menu.rs` source attribution:
+Copyright 2026 Reion Wong <reionwong@gmail.com>, BSD-3-Clause; original
+terms in `LICENSES/Cutefish-BSD-3-Clause.txt`.
