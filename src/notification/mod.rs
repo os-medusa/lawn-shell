@@ -25,3 +25,5 @@ pub mod admission;
 
 #[cfg(feature = "gui")]
 pub mod view;
+
+pub mod markup;
