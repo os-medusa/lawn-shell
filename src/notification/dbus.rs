@@ -165,6 +165,22 @@ fn int_hint(hints: &Hints, key: &str, fallback: i32) -> i32 {
     }
     fallback
 }
+// The pinned compositor accepts doubles for its non-standard progress hint.
+// Keep this tolerance specific to progress: urgency must not acquire a new
+// malformed-double path to the critical/DND-bypass level.
+fn progress_hint(hints: &Hints) -> i32 {
+    if let Some(value) = hints
+        .get("value")
+        .and_then(|value| f64::try_from(value).ok())
+    {
+        let integral = value.trunc();
+        if integral.is_finite() && (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&integral) {
+            return integral as i32;
+        }
+        return -1;
+    }
+    int_hint(hints, "value", -1)
+}
 impl WireRequest {
     fn parse(mut self, sender: String) -> Result<(Notification, u32, Option<Box<ImageHint>>)> {
         // The service sender is obtained from D-Bus's authenticated message
@@ -218,7 +234,7 @@ impl WireRequest {
                     n @ 0..=2 => n,
                     _ => 1,
                 },
-                value: int_hint(&self.hints, "value", -1),
+                value: progress_hint(&self.hints),
                 ..Default::default()
             },
             self.replaces_id,

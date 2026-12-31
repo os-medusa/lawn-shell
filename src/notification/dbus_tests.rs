@@ -566,3 +566,124 @@ fn isolated_channel_moves_only_valid_inline_image_to_command() {
         assert!(bus.try_command().is_none());
     });
 }
+
+fn progress_wire_values() -> Vec<(OwnedValue, i32)> {
+    vec![
+        (OwnedValue::from(42.75f64), 42),
+        (OwnedValue::from(-3.75f64), -3),
+        (OwnedValue::from(0.0f64), 0),
+        (OwnedValue::from(f64::from(i32::MAX) + 0.75), i32::MAX),
+        (OwnedValue::from(f64::from(i32::MIN) - 0.75), i32::MIN),
+        (OwnedValue::from(f64::from(i32::MAX) + 1.0), -1),
+        (OwnedValue::from(f64::from(i32::MIN) - 1.0), -1),
+        (OwnedValue::from(f64::NAN), -1),
+        (OwnedValue::from(f64::INFINITY), -1),
+        (OwnedValue::from(f64::NEG_INFINITY), -1),
+        (OwnedValue::from(17u8), 17),
+        (OwnedValue::from(-2i16), -2),
+        (OwnedValue::from(99u16), 99),
+        (OwnedValue::from(-17i32), -17),
+        (OwnedValue::from(101u32), 101),
+        (OwnedValue::from(u32::MAX), -1),
+        (OwnedValue::from(42i64), 42),
+        (OwnedValue::from(i64::MIN), -1),
+        (OwnedValue::from(42u64), 42),
+        (OwnedValue::from(u64::MAX), -1),
+        (OwnedValue::from(true), 1),
+        (OwnedValue::from(false), 0),
+        (OwnedValue::from(Str::from("42")), 42),
+        (OwnedValue::from(Str::from("not-a-number")), -1),
+        (OwnedValue::from(Str::from("2147483648")), -1),
+    ]
+}
+fn urgency_wire_values() -> Vec<(OwnedValue, i32)> {
+    vec![
+        (OwnedValue::from(0u8), 0),
+        (OwnedValue::from(2u8), 2),
+        // A double is tolerated for progress only; it must not become a
+        // malformed critical urgency and bypass DND.
+        (OwnedValue::from(2.0f64), 1),
+        (OwnedValue::from(2.75f64), 1),
+        (OwnedValue::from(0.0f64), 1),
+        (OwnedValue::from(3.0f64), 1),
+        (OwnedValue::from(-1.0f64), 1),
+        (OwnedValue::from(f64::NAN), 1),
+        (OwnedValue::from(f64::INFINITY), 1),
+        (OwnedValue::from(true), 1),
+        (OwnedValue::from(false), 0),
+        (OwnedValue::from(Str::from("2")), 2),
+        (OwnedValue::from(u64::MAX), 1),
+    ]
+}
+
+#[test]
+fn numeric_hint_conversion_preserves_valid_truncation_and_normalizes_urgency() {
+    for (value, expected) in progress_wire_values() {
+        let mut r = request("progress");
+        r.hints.insert("value".into(), value);
+        let (note, _, _) = r.parse(":1.4".into()).unwrap();
+        assert_eq!(note.value, expected);
+        assert_eq!(note.urgency, 1);
+    }
+    for (value, expected) in urgency_wire_values() {
+        let mut r = request("urgency");
+        r.hints.insert("urgency".into(), value);
+        let (note, _, _) = r.parse(":1.4".into()).unwrap();
+        assert_eq!(note.urgency, expected);
+        assert_eq!(note.value, -1);
+    }
+}
+
+#[cfg(feature = "dbus-tests")]
+#[test]
+fn isolated_channel_numeric_hints_preserve_wire_types_and_fallbacks() {
+    block_on(async {
+        let (bus, _wire, client) = isolated_bridge().await;
+        bus.activate().unwrap();
+        let proxy = zbus::Proxy::new(&client, ":1.60", PATH, SERVICE)
+            .await
+            .unwrap();
+        // Send actual a{sv} dictionary values (including IEEE doubles) over
+        // the isolated wire, not just hand-written Rust conversions.
+        let cases = progress_wire_values()
+            .into_iter()
+            .map(|(v, n)| ("value", v, n, 1))
+            .chain(
+                urgency_wire_values()
+                    .into_iter()
+                    .map(|(v, n)| ("urgency", v, -1, n)),
+            );
+        for (index, (key, value, progress, urgency)) in cases.enumerate() {
+            let id = u32::try_from(index + 1).unwrap();
+            let body = (
+                "fixture",
+                0u32,
+                "",
+                "numeric hint",
+                "",
+                Vec::<String>::new(),
+                Hints::from([(key.into(), value)]),
+                -1i32,
+            );
+            let call = proxy.call::<_, _, u32>("Notify", &body);
+            let consume = async {
+                let Some(Command::Notify {
+                    notification,
+                    inline_image,
+                    replaces_id,
+                    reply,
+                }) = bus.recv_command().await
+                else {
+                    panic!("expected Notify")
+                };
+                assert_eq!(notification.value, progress, "numeric hint case {index}");
+                assert_eq!(notification.urgency, urgency, "numeric hint case {index}");
+                assert!(inline_image.is_none());
+                assert_eq!(replaces_id, 0);
+                reply.try_send(Ok(id)).unwrap();
+            };
+            let (result, _) = futures_lite::future::zip(call, consume).await;
+            assert_eq!(result.unwrap(), id);
+        }
+    });
+}
