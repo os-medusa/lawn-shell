@@ -8,3 +8,5 @@ pub mod store;
 
 #[cfg(feature = "gui")]
 pub mod view;
+
+pub mod image_preview;

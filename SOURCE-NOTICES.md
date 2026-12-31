@@ -161,3 +161,8 @@ relations and Lawn Toolkit's pinned `ui/icon.rs::ThemeIcon` and icon theme
 resolution/cache. No icon files or theme artwork copied; embedded fallback
 glyphs are the existing Toolkit resources. Pure name admission follows the
 same conservative syntax as this project's notification icon admission.
+
+Clipboard bounded image preview follows original Reion Wong
+`clipboard_picker_images.rs` at the pinned lawn-compositor source
+`3b2dad0c87e13a240acd3f4da1e8bd651538a321`. Existing Cutefish BSD attribution
+retained as above; no actual clipboard or native image transfer is owned.
