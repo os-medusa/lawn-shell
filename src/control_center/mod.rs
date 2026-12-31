@@ -36,4 +36,6 @@ pub mod keyboard_wire;
 pub mod mpris_wire;
 pub mod observations;
 #[cfg(feature = "dbus")]
+pub mod osd_level_wire;
+#[cfg(feature = "dbus")]
 pub mod wire_client;

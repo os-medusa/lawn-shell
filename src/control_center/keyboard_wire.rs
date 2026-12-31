@@ -2,8 +2,8 @@
 //! Shared keyboard backlight wire, pinned compositor 3b2dad0c
 //! src/shell/menubar/brightness.rs KeyboardBrightness: system UPower
 //! KbdBacklight GetMaxBrightness/GetBrightness, BrightnessChangedWithSource.
-//! Source SetBrightness(i32) uses NoReplyExpected; actual setter awaits the
-//! shared OSD serial reviewed batch token, not a raw arbitrary setter.
+//! Source SetBrightness(i32) uses NoReplyExpected; the shared OSD serial
+//! reviewed batch adapter owns the exact write, not a raw arbitrary setter.
 //! No own connections, name claims, system device IO or firmware presentation.
 use super::{
     adapters::Bus,
@@ -66,9 +66,9 @@ pub enum SignalOutcome {
     },
 }
 pub struct KeyboardBinding<'a> {
-    connection: &'a Connection,
-    owner: OwnerPin,
-    destination: OwnedUniqueName,
+    pub(super) connection: &'a Connection,
+    pub(super) owner: OwnerPin,
+    pub(super) destination: OwnedUniqueName,
 }
 fn decode_value(message: &Message) -> Result<i32, ReadFailure> {
     let body = message.body();
