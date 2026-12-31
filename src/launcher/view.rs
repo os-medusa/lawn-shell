@@ -18,13 +18,17 @@ use super::{
     metrics::{Direction, Margins, Metrics, Rect, pages_for},
     model::{Model, Row},
     rename::{self, Presentation as RenamePresentation, Ticket as RenameTicket},
+    search::{
+        Frame as SearchFrame, Outcome as SearchOutcome, Scope as SearchScope,
+        Ticket as SearchTicket,
+    },
     wheel::{Frame as WheelFrame, WheelDelta, WheelGate},
 };
 use crate::application_icons::{self, DisplayIcons};
 use gpui::{
     App, AppContext, Bounds, Context, Div, Entity, FocusHandle, Focusable, InteractiveElement,
     IntoElement, MouseButton, ParentElement, Pixels, Point, Render, StatefulInteractiveElement,
-    Styled, Subscription, Window, div, px,
+    Styled, Subscription, Task, Window, div, px,
 };
 use lawn_toolkit::ui::{
     controls,
@@ -37,6 +41,7 @@ use std::{
     cell::{Cell, RefCell},
     rc::Rc,
     sync::Arc,
+    time::Instant,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -123,6 +128,42 @@ pub struct DragBridge {
     pub drop_at: MoveDrag,
     pub cancel: CancelDrag,
 }
+/// Optional local model bridge. The existing owner supplies the durable
+/// SearchSession and model/navigation state, and must independently validate
+/// current native admission before invoking it. No bridge is installed by
+/// default; the view never creates a second catalog or model. Callbacks may
+/// schedule a fresh projection, but must not synchronously re-enter this
+/// view or the same borrowed owner.
+pub trait SearchHost {
+    fn observe(&mut self, frame: SearchFrame, now: Instant) -> bool;
+    fn revoke_exact(&mut self, frame: &SearchFrame);
+    fn editor_value(&self, frame: &SearchFrame) -> Option<String>;
+    fn edit(
+        &mut self,
+        frame: &SearchFrame,
+        text: &str,
+        composing: bool,
+        now: Instant,
+    ) -> Option<SearchTicket>;
+    fn deadline(&self, frame: &SearchFrame, ticket: SearchTicket) -> Option<Instant>;
+    fn apply(
+        &mut self,
+        frame: &SearchFrame,
+        ticket: SearchTicket,
+        now: Instant,
+        flush: bool,
+        cx: &mut App,
+    ) -> SearchOutcome;
+    fn category(
+        &mut self,
+        frame: &SearchFrame,
+        category: &str,
+        now: Instant,
+        cx: &mut App,
+    ) -> SearchOutcome;
+}
+pub type SearchBridge = Rc<RefCell<dyn SearchHost>>;
+
 struct DragPayload {
     pin: ViewPin,
     scope: MenuScope,
@@ -371,6 +412,7 @@ pub struct Snapshot {
     icons: Option<Arc<DisplayIcons>>,
     menu: Option<MenuOverlay>,
     rename: Option<RenamePresentation>,
+    search_dragging: bool,
 }
 impl Snapshot {
     pub fn from_model(
@@ -399,7 +441,15 @@ impl Snapshot {
             icons: None,
             menu: None,
             rename: None,
+            search_dragging: false,
         }
+    }
+    /// The host's exact current structural drag phase, on a freshly
+    /// projected frame. GPUI's generic active-drag bit only suspends local
+    /// input; it does not prove a Launcher transaction or create a frame.
+    pub fn with_search_dragging(mut self, dragging: bool) -> Self {
+        self.search_dragging = dragging;
+        self
     }
     /// Inert exact draft from RenameOwner; view never persists or renames
     /// until the owner resolves an explicit current Apply intent.
@@ -491,12 +541,103 @@ pub struct LauncherView {
     search_frame: Entity<FieldFrame<InputMode>>,
     dispatch: Dispatch,
     _search_subscription: Subscription,
+    search_bridge: Option<SearchBridge>,
+    search_pending: Option<SearchTicket>,
+    search_task: Option<(SearchTicket, Instant, Task<()>)>,
+    search_blocked: Option<SearchFrame>,
+    search_observed: Option<SearchFrame>,
+    search_active: bool,
+    search_revoked: bool,
+    search_composing: bool,
+    search_expected_query: Option<String>,
+    search_resync: bool,
     drag_bridge: Option<DragBridge>,
     wheel: WheelGate,
     focus: FocusHandle,
     rename_field: Option<RenameField>,
     rename_modal: Option<RenameModal>,
     rename_high: Option<RenameTicket>,
+}
+impl Drop for LauncherView {
+    fn drop(&mut self) {
+        self.search_task = None;
+        if let (Some(bridge), Some(frame)) = (&self.search_bridge, &self.search_observed)
+            && let Ok(mut host) = bridge.try_borrow_mut()
+        {
+            // Best-effort local release only; the native host independently
+            // owns actual surface/input lifetime. No old view can revoke a
+            // replacement projection or panic on a concurrent local borrow.
+            host.revoke_exact(frame);
+        }
+    }
+}
+fn search_entities(
+    query: &str,
+    window: &mut Window,
+    cx: &mut Context<LauncherView>,
+) -> (
+    Entity<InputState>,
+    Entity<FieldFrame<InputMode>>,
+    Subscription,
+) {
+    let prompt = "Search all applications";
+    let search = cx.new(|cx| InputState::new(window, cx).placeholder(prompt));
+    let search_frame = cx.new(|cx| FieldFrame::search(&search, prompt, cx).font_size(px(13.)));
+    search.update(cx, |f, cx| f.set_value(query, window, cx));
+    let subscription = cx.subscribe_in(
+        &search,
+        window,
+        |view, field, event: &InputEvent, window, cx| {
+            if field.entity_id() != view.search.entity_id() {
+                return;
+            }
+            if view.search_bridge.is_some() {
+                view.on_search(event, window, cx);
+                return;
+            }
+            if view.snapshot.folder.is_some()
+                || view.snapshot.menu.is_some()
+                || view.snapshot.rename.is_some()
+            {
+                return;
+            }
+            let value = field.read(cx).value().to_string();
+            match event {
+                InputEvent::Change if value != view.snapshot.query && value.len() <= 4096 => {
+                    let intent = Intent {
+                        pin: view.snapshot.pin,
+                        operation: Op::Search(value),
+                    };
+                    (view.dispatch)(intent, cx);
+                }
+                InputEvent::PressEnter { .. }
+                    if !field.read(cx).is_composing() && value == view.snapshot.query =>
+                {
+                    let m = view.metrics(window);
+                    let selected =
+                        view.snapshot.selected.as_ref().and_then(|id| {
+                            view.snapshot.page_rows(&m).iter().find(|r| &r.id == id)
+                        });
+                    if let Some(row) = selected {
+                        let op = if row.is_folder() {
+                            Op::OpenFolder(row.id.clone())
+                        } else {
+                            Op::Launch(row.id.clone())
+                        };
+                        (view.dispatch)(
+                            Intent {
+                                pin: view.snapshot.pin,
+                                operation: op,
+                            },
+                            cx,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        },
+    );
+    (search, search_frame, subscription)
 }
 impl LauncherView {
     pub fn new(
@@ -505,61 +646,23 @@ impl LauncherView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let prompt = "Search all applications";
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder(prompt));
-        let search_frame = cx.new(|cx| FieldFrame::search(&search, prompt, cx).font_size(px(13.)));
-        search.update(cx, |f, cx| f.set_value(snapshot.query.as_str(), window, cx));
-        let subscription = cx.subscribe_in(
-            &search,
-            window,
-            |view, field, event: &InputEvent, window, cx| {
-                if view.snapshot.folder.is_some()
-                    || view.snapshot.menu.is_some()
-                    || view.snapshot.rename.is_some()
-                {
-                    return;
-                }
-                let value = field.read(cx).value().to_string();
-                match event {
-                    InputEvent::Change if value != view.snapshot.query && value.len() <= 4096 => {
-                        let intent = Intent {
-                            pin: view.snapshot.pin,
-                            operation: Op::Search(value),
-                        };
-                        (view.dispatch)(intent, cx);
-                    }
-                    InputEvent::PressEnter { .. }
-                        if !field.read(cx).is_composing() && value == view.snapshot.query =>
-                    {
-                        let m = view.metrics(window);
-                        let selected = view.snapshot.selected.as_ref().and_then(|id| {
-                            view.snapshot.page_rows(&m).iter().find(|r| &r.id == id)
-                        });
-                        if let Some(row) = selected {
-                            let op = if row.is_folder() {
-                                Op::OpenFolder(row.id.clone())
-                            } else {
-                                Op::Launch(row.id.clone())
-                            };
-                            (view.dispatch)(
-                                Intent {
-                                    pin: view.snapshot.pin,
-                                    operation: op,
-                                },
-                                cx,
-                            );
-                        }
-                    }
-                    _ => {}
-                }
-            },
-        );
+        let (search, search_frame, subscription) = search_entities(&snapshot.query, window, cx);
         let mut view = Self {
             snapshot,
             search,
             search_frame,
             dispatch,
             _search_subscription: subscription,
+            search_bridge: None,
+            search_pending: None,
+            search_task: None,
+            search_blocked: None,
+            search_observed: None,
+            search_active: false,
+            search_revoked: false,
+            search_composing: false,
+            search_expected_query: None,
+            search_resync: false,
             drag_bridge: None,
             wheel: WheelGate::default(),
             focus: cx.focus_handle(),
@@ -589,6 +692,11 @@ impl LauncherView {
         self.drag_bridge = Some(bridge);
         self
     }
+    /// Optional owner-controlled model-only search route, not native authority.
+    pub fn with_search_bridge(mut self, bridge: SearchBridge) -> Self {
+        self.search_bridge = Some(bridge);
+        self
+    }
     /// Host refreshes the exact model projection. No focus is claimed here;
     /// the native frame admission adapter must reject callbacks for pending
     /// or revoked frames, including search changes.
@@ -599,7 +707,9 @@ impl LauncherView {
         cx: &mut Context<Self>,
     ) {
         self.snapshot = snapshot;
-        if self.search.read(cx).value() != self.snapshot.query {
+        if self.search_bridge.is_some() {
+            self.sync_search(window, cx);
+        } else if self.search.read(cx).value() != self.snapshot.query {
             self.search.update(cx, |f, cx| {
                 f.set_value(self.snapshot.query.as_str(), window, cx)
             });
@@ -615,6 +725,410 @@ impl LauncherView {
             Style::Classic => Metrics::classic(width, height),
             Style::Fullscreen(margins) => Metrics::fullscreen(width, height, margins),
         }
+    }
+}
+impl LauncherView {
+    fn current_search_frame(&self, w: &Window) -> Option<SearchFrame> {
+        let s = &self.snapshot;
+        if !s.catalog_ready {
+            return None;
+        }
+        let m = self.metrics(w);
+        let capacity = m.page_count.max(1) as usize;
+        let page = s
+            .page
+            .min(pages_for(s.rows.len(), capacity).saturating_sub(1));
+        // Reject a contradictory projection instead of silently replacing
+        // the host's selected identity or geometry.
+        if page != s.page
+            || s.selected
+                .as_ref()
+                .is_some_and(|id| !s.page_rows(&m).iter().any(|row| &row.id == id))
+        {
+            return None;
+        }
+        let scope = if s.folder.is_some() || s.menu.is_some() || s.rename.is_some() {
+            SearchScope::Covered
+        } else if s.search_dragging {
+            SearchScope::Drag
+        } else {
+            SearchScope::Root
+        };
+        Some(SearchFrame {
+            pin: s.pin,
+            scope,
+            category: s.category.clone(),
+            query: s.query.clone(),
+            page,
+            capacity,
+            selected: s.selected.clone(),
+        })
+    }
+    fn search_results_current(&self, w: &Window, cx: &App) -> bool {
+        self.search_bridge.is_none()
+            || (self.search_active
+                && !cx.has_active_drag()
+                && self.search_pending.is_none()
+                && !self.search.read(cx).is_composing()
+                && self.current_search_frame(w).as_ref() == self.search_observed.as_ref()
+                && self.search_observed.as_ref().is_some_and(|f| {
+                    f.scope == SearchScope::Root
+                        && super::model::normalize_query(self.search.read(cx).value().as_str())
+                            == f.query
+                }))
+    }
+    fn sync_search(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(bridge) = self.search_bridge.clone() else {
+            return;
+        };
+        let Some(frame) = self.current_search_frame(w) else {
+            self.search_task = None;
+            self.search_active = false;
+            if self
+                .search_observed
+                .as_ref()
+                .is_some_and(|old| self.snapshot.pin.frame < old.pin.frame)
+            {
+                // Old invalid projection must not destroy the newer owner draft.
+                return;
+            }
+            if let Some(old) = self.search_observed.as_ref() {
+                bridge.borrow_mut().revoke_exact(old);
+            }
+            self.search_pending = None;
+            self.search_blocked = None;
+            self.search_expected_query = None;
+            self.search_revoked = true;
+            return;
+        };
+        let now = cx.background_executor().now();
+        if !bridge.borrow_mut().observe(frame.clone(), now) {
+            self.search_task = None;
+            self.search_active = false;
+            let harmless = self.search_observed.as_ref().is_some_and(|old| {
+                frame.pin.frame < old.pin.frame
+                    || (old == &frame && self.search_expected_query.is_some())
+            });
+            if !harmless {
+                self.search_revoked = true;
+                self.search_pending = None;
+                self.search_expected_query = None;
+            }
+            return; // no old model text overwrite while waiting for a fresh host frame
+        }
+        let expected = self.search_expected_query.as_deref() == Some(frame.query.as_str());
+        let projection_changed = self
+            .search_observed
+            .as_ref()
+            .is_none_or(|old| old.query != frame.query || old.category != frame.category);
+        let new_route = self.search_observed.as_ref().is_some_and(|old| {
+            old.pin.context != frame.pin.context
+                || old.pin.context_revision != frame.pin.context_revision
+                || old.pin.catalog != frame.pin.catalog
+                || old.category != frame.category
+                || ((old.scope == SearchScope::Covered) != (frame.scope == SearchScope::Covered))
+                || self.search_revoked
+                || (old.query != frame.query && !expected && self.search_composing)
+        });
+        // A detached old entity/subscription must not commit preedit or
+        // queued events into a different route. Same-route reflows keep
+        // the actual editor, including its IME session.
+        if new_route && (self.search_revoked || self.search_observed.as_ref() != Some(&frame)) {
+            let (input, field, subscription) = search_entities(&frame.query, w, cx);
+            self.search = input;
+            self.search_frame = field;
+            self._search_subscription = subscription;
+            self.search_pending = None;
+            self.search_task = None;
+            self.search_blocked = None;
+            self.search_composing = false;
+        }
+        self.search_expected_query = None;
+        self.search_observed = Some(frame.clone());
+        self.search_active = true;
+        self.search_revoked = false;
+        if self
+            .search_blocked
+            .as_ref()
+            .is_some_and(|blocked| blocked != &frame)
+        {
+            self.search_blocked = None;
+        }
+        if frame.scope == SearchScope::Covered {
+            self.search_pending = None;
+            self.search_task = None;
+            self.search_blocked = None;
+            return;
+        }
+        let composing = self.search.read(cx).is_composing();
+        if composing != self.search_composing {
+            let text = self.search.read(cx).value().to_string();
+            let ticket = bridge.borrow_mut().edit(&frame, &text, composing, now);
+            self.search_composing = composing;
+            if !composing {
+                self.search_pending = ticket;
+                self.search_blocked = None;
+            }
+        }
+        let value = bridge.borrow().editor_value(&frame);
+        if !composing
+            && (projection_changed || self.search_resync)
+            && let Some(value) = value
+            && self.search.read(cx).value() != value
+        {
+            self.search
+                .update(cx, |field, cx| field.set_value(value, w, cx));
+        }
+        if !composing {
+            self.search_resync = false;
+        }
+        self.arm_search(&frame, w, cx);
+    }
+    fn arm_search(&mut self, frame: &SearchFrame, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(bridge) = self.search_bridge.as_ref() else {
+            return;
+        };
+        let eligible = frame.scope == SearchScope::Root
+            && !cx.has_active_drag()
+            && !self.search.read(cx).is_composing()
+            && self.search_blocked.as_ref() != Some(frame);
+        let deadline = eligible
+            .then(|| {
+                self.search_pending.and_then(|ticket| {
+                    bridge
+                        .borrow()
+                        .deadline(frame, ticket)
+                        .map(|deadline| (ticket, deadline))
+                })
+            })
+            .flatten();
+        let Some((ticket, deadline)) = deadline else {
+            self.search_task = None;
+            return;
+        };
+        if self
+            .search_task
+            .as_ref()
+            .is_some_and(|(old, at, _)| *old == ticket && *at == deadline)
+        {
+            return;
+        }
+        let now = cx.background_executor().now();
+        let timer = cx
+            .background_executor()
+            .timer(deadline.saturating_duration_since(now));
+        self.search_task = Some((
+            ticket,
+            deadline,
+            cx.spawn_in(w, async move |weak, cx| {
+                timer.await;
+                let _ = weak.update_in(cx, |view, w, cx| {
+                    if view
+                        .search_task
+                        .as_ref()
+                        .is_some_and(|(active, at, _)| *active == ticket && *at == deadline)
+                    {
+                        view.search_task = None;
+                        view.apply_search(ticket, false, w, cx);
+                    }
+                });
+            }),
+        ));
+    }
+    fn on_search(&mut self, event: &InputEvent, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(bridge) = self.search_bridge.clone() else {
+            return;
+        };
+        let Some(frame) = self.current_search_frame(w) else {
+            return;
+        };
+        if frame.scope == SearchScope::Covered
+            || !self.search_active
+            || self.search_observed.as_ref() != Some(&frame)
+        {
+            return;
+        }
+        let now = cx.background_executor().now();
+        let state = self.search.read(cx);
+        let composing = state.is_composing();
+        let value = state.value().to_string();
+        let focused = state.focus_handle(cx).is_focused(w);
+        if !composing && self.search_composing && !matches!(event, InputEvent::Change) {
+            self.search_pending = bridge.borrow_mut().edit(&frame, &value, false, now);
+            self.search_composing = false;
+            self.search_blocked = None;
+        }
+        match event {
+            InputEvent::Change => {
+                // Programmatic model echo is not a new user edit. Match the
+                // exact current owner's value, never an older snapshot.
+                if !composing
+                    && bridge.borrow().editor_value(&frame).as_deref() == Some(value.as_str())
+                {
+                    if self.search_pending.is_some()
+                        && self.search_blocked.as_ref() == Some(&frame)
+                        && !cx.has_active_drag()
+                    {
+                        self.search_blocked = None;
+                        self.arm_search(&frame, w, cx);
+                    }
+                    return;
+                }
+                let ticket = bridge.borrow_mut().edit(&frame, &value, composing, now);
+                self.search_composing = composing;
+                if composing {
+                    self.search_task = None;
+                } else {
+                    self.search_pending = ticket;
+                    self.search_blocked = None;
+                    self.arm_search(&frame, w, cx);
+                }
+            }
+            InputEvent::PressEnter {
+                secondary: false,
+                shift: false,
+            } if !composing && focused => {
+                if let Some(ticket) = self.search_pending {
+                    self.search_task = None;
+                    self.apply_search(ticket, true, w, cx);
+                } else if self.search_results_current(w, cx) {
+                    let m = self.metrics(w);
+                    if let Some(row) = self
+                        .snapshot
+                        .selected
+                        .as_ref()
+                        .and_then(|id| self.snapshot.page_rows(&m).iter().find(|r| &r.id == id))
+                    {
+                        let operation = if row.is_folder() {
+                            Op::OpenFolder(row.id.clone())
+                        } else {
+                            Op::Launch(row.id.clone())
+                        };
+                        (self.dispatch)(
+                            Intent {
+                                pin: frame.pin,
+                                operation,
+                            },
+                            cx,
+                        );
+                    }
+                }
+                // A query flush never chains into activation. A subsequent
+                // explicit Enter requires the separately presented result frame.
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+    fn apply_search(
+        &mut self,
+        ticket: SearchTicket,
+        flush: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bridge) = self.search_bridge.clone() else {
+            return;
+        };
+        let Some(frame) = self.current_search_frame(w) else {
+            return;
+        };
+        if self.search_pending != Some(ticket)
+            || !self.search_active
+            || self.search_observed.as_ref() != Some(&frame)
+        {
+            return;
+        }
+        if frame.scope != SearchScope::Root
+            || cx.has_active_drag()
+            || self.search.read(cx).is_composing()
+        {
+            self.search_blocked = Some(frame);
+            return;
+        }
+        let Some(text) = bridge.borrow().editor_value(&frame) else {
+            return;
+        };
+        if text != self.search.read(cx).value().as_str() {
+            // A newer input change may still be queued in the same event
+            // loop. Never commit an older draft or overwrite that editor.
+            self.search_blocked = Some(frame);
+            return;
+        }
+        let now = cx.background_executor().now();
+        match bridge.borrow_mut().apply(&frame, ticket, now, flush, cx) {
+            SearchOutcome::Waiting => self.search_blocked = Some(frame),
+            SearchOutcome::Changed => {
+                self.search_expected_query = Some(super::model::normalize_query(&text).into());
+                self.search_pending = None;
+                self.search_blocked = None;
+                self.search_active = false;
+            }
+            SearchOutcome::Unchanged => {
+                self.search_pending = None;
+                self.search_blocked = None;
+                self.search_resync = true;
+            }
+            SearchOutcome::Stale => {
+                self.search_pending = None;
+                self.search_blocked = None;
+                self.search_active = false;
+                self.search_revoked = true;
+            }
+        }
+        cx.notify();
+    }
+    fn choose_search_category(
+        &mut self,
+        key: &str,
+        pin: ViewPin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bridge) = self.search_bridge.clone() else {
+            (self.dispatch)(
+                Intent {
+                    pin,
+                    operation: Op::Category(key.into()),
+                },
+                cx,
+            );
+            return;
+        };
+        let Some(frame) = self.current_search_frame(w) else {
+            return;
+        };
+        if frame.pin != pin
+            || frame.scope != SearchScope::Root
+            || cx.has_active_drag()
+            || !self.search_active
+            || self.search_observed.as_ref() != Some(&frame)
+        {
+            return;
+        }
+        let now = cx.background_executor().now();
+        let result = bridge.borrow_mut().category(&frame, key, now, cx);
+        if matches!(result, SearchOutcome::Changed | SearchOutcome::Unchanged) {
+            if result == SearchOutcome::Changed {
+                self.search_expected_query = Some(String::new());
+                self.search_active = false;
+                self.search_revoked = true; // explicit choice retires old input/IME on next projection
+            } else {
+                // Explicit category selection supersedes pending text even
+                // when the category already is current. Detach its old IME
+                // instead of allowing a delayed commit into the new choice.
+                let (input, field, subscription) = search_entities(&frame.query, w, cx);
+                self.search = input;
+                self.search_frame = field;
+                self._search_subscription = subscription;
+                self.search_composing = false;
+            }
+            self.search_pending = None;
+            self.search_task = None;
+            self.search_blocked = None;
+            self.search_resync = true;
+        }
+        cx.notify();
     }
 }
 impl LauncherView {
@@ -1664,6 +2178,9 @@ impl LauncherView {
                     (view.dispatch)(Intent { pin, operation }, cx);
                     return;
                 }
+                if key_scope == MenuScope::Root && !view.search_results_current(w, cx) {
+                    return;
+                }
                 let Some(expected) = key_frame.as_ref() else {
                     return;
                 };
@@ -1716,6 +2233,7 @@ impl LauncherView {
                 || view.snapshot.rename.is_some()
                 || cx.has_active_drag()
                 || view.search.read(cx).is_composing()
+                || (frame.scope == MenuScope::Root && !view.search_results_current(w, cx))
             {
                 view.wheel.suspend(now);
                 cx.stop_propagation();
@@ -1753,6 +2271,7 @@ impl Render for LauncherView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let m = self.metrics(window);
         let now = cx.background_executor().now();
+        self.sync_search(window, cx);
         let mut wheel_frame = self.wheel_frame(&m, window, cx);
         if !self.snapshot.catalog_ready {
             self.wheel.revoke();
@@ -1760,6 +2279,7 @@ impl Render for LauncherView {
         } else if self.snapshot.menu.is_some()
             || self.snapshot.rename.is_some()
             || cx.has_active_drag()
+            || (self.snapshot.folder.is_none() && !self.search_results_current(window, cx))
         {
             self.wheel.suspend(now);
             wheel_frame = None;
@@ -1814,7 +2334,6 @@ impl Render for LauncherView {
                 .overflow_hidden();
             for category in s.categories.iter().take(16) {
                 let key = category.clone();
-                let emit = self.dispatch.clone();
                 let pin = s.pin;
                 let selected = s.category == *category && s.query.is_empty();
                 let mut button = controls::button(
@@ -1826,15 +2345,9 @@ impl Render for LauncherView {
                 .w_full()
                 .accessibility_label(category.clone())
                 .aria_selected(selected)
-                .on_click(move |_, _, cx| {
-                    emit(
-                        Intent {
-                            pin,
-                            operation: Op::Category(key.clone()),
-                        },
-                        cx,
-                    )
-                });
+                .on_click(cx.listener(move |view, _, w, cx| {
+                    view.choose_search_category(&key, pin, w, cx);
+                }));
                 if selected {
                     button = button.bg(gpui::Rgba::from(theme.second_background));
                 }
@@ -1881,7 +2394,6 @@ impl Render for LauncherView {
             );
         } else {
             for (idx, row) in s.page_rows(&m).iter().enumerate() {
-                let emit = self.dispatch.clone();
                 let pin = s.pin;
                 let operation = if row.is_folder() {
                     Op::OpenFolder(row.id.clone())
@@ -1913,23 +2425,28 @@ impl Render for LauncherView {
                     scope: MenuScope::Root,
                     id: row.id.clone(),
                 };
-                let menu_emit = self.dispatch.clone();
                 let mut tile = controls::Button::new(format!("launcher-tile-{}", row.id))
-                    .on_mouse_up(MouseButton::Right, move |e, _, cx| {
-                        if let Some(anchor) = menu_position(e.position) {
-                            cx.stop_propagation();
-                            menu_emit(
-                                Intent {
-                                    pin,
-                                    operation: Op::RequestMenu {
-                                        target: menu_target.clone(),
-                                        anchor,
+                    .on_mouse_up(
+                        MouseButton::Right,
+                        cx.listener(move |view, e: &gpui::MouseUpEvent, w, cx| {
+                            if view.snapshot.pin == pin
+                                && view.search_results_current(w, cx)
+                                && let Some(anchor) = menu_position(e.position)
+                            {
+                                cx.stop_propagation();
+                                (view.dispatch)(
+                                    Intent {
+                                        pin,
+                                        operation: Op::RequestMenu {
+                                            target: menu_target.clone(),
+                                            anchor,
+                                        },
                                     },
-                                },
-                                cx,
-                            );
-                        }
-                    })
+                                    cx,
+                                );
+                            }
+                        }),
+                    )
                     .flex()
                     .flex_col()
                     .items_center()
@@ -1940,15 +2457,20 @@ impl Render for LauncherView {
                     .aria_selected(s.selected.as_ref() == Some(&row.id))
                     .child(icon)
                     .child(label(&title, window, cx))
-                    .on_click(move |_, _, cx| {
-                        emit(
-                            Intent {
-                                pin,
-                                operation: operation.clone(),
-                            },
-                            cx,
-                        )
-                    });
+                    .on_click(cx.listener(move |view, _, w, cx| {
+                        if view.snapshot.pin == pin
+                            && view.search_results_current(w, cx)
+                            && !cx.has_active_drag()
+                        {
+                            (view.dispatch)(
+                                Intent {
+                                    pin,
+                                    operation: operation.clone(),
+                                },
+                                cx,
+                            );
+                        }
+                    }));
                 if badge {
                     tile = tile.child(label("New", window, cx));
                 }
@@ -1988,7 +2510,6 @@ impl Render for LauncherView {
             let mut indicator = place(div(), row).overflow_hidden();
             for index in g.visible(0., f64::from(row.w)) {
                 let r = g.dot_rect(index);
-                let emit = self.dispatch.clone();
                 let pin = s.pin;
                 let hit = (g.dot + g.spacing) as f32;
                 let control = controls::Button::new(format!("launcher-page-{index}"))
@@ -2012,15 +2533,17 @@ impl Render for LauncherView {
                                 theme.disabled_text
                             })),
                     )
-                    .on_click(move |_, _, cx| {
-                        emit(
-                            Intent {
-                                pin,
-                                operation: Op::Page(index),
-                            },
-                            cx,
-                        )
-                    });
+                    .on_click(cx.listener(move |view, _, w, cx| {
+                        if view.snapshot.pin == pin && view.search_results_current(w, cx) {
+                            (view.dispatch)(
+                                Intent {
+                                    pin,
+                                    operation: Op::Page(index),
+                                },
+                                cx,
+                            );
+                        }
+                    }));
                 indicator = indicator.child(control);
             }
             root = root.child(indicator);
@@ -3313,5 +3836,405 @@ mod tests {
             crate::launcher::rename::Outcome::Changed
         );
         assert_eq!(model.row(&folder).unwrap().name, "Keyboard");
+    }
+    struct SearchFixture {
+        gate: crate::launcher::search::SearchSession,
+        model: Model,
+        nav: crate::launcher::navigation::Navigation,
+        selected: crate::launcher::navigation::StableSelection,
+        applied: usize,
+    }
+    impl SearchFixture {
+        fn new() -> Self {
+            let mut model = Model::new(Layout::default());
+            model.reconcile(vec![
+                InstalledApp {
+                    id: "a".into(),
+                    name: "Alpha".into(),
+                    ..Default::default()
+                },
+                InstalledApp {
+                    id: "b".into(),
+                    name: "Needle".into(),
+                    ..Default::default()
+                },
+                InstalledApp {
+                    id: "c".into(),
+                    name: "Zulu".into(),
+                    ..Default::default()
+                },
+            ]);
+            let mut nav = crate::launcher::navigation::Navigation::default();
+            nav.selected = Some(2);
+            let mut selected = crate::launcher::navigation::StableSelection::default();
+            selected.capture(&model.visible_rows(), nav.selected);
+            Self {
+                gate: Default::default(),
+                model,
+                nav,
+                selected,
+                applied: 0,
+            }
+        }
+        fn snapshot(&self, pin: ViewPin, drag: bool) -> Snapshot {
+            let rows = self.model.visible_rows();
+            Snapshot::from_model(
+                pin,
+                Style::Fullscreen(Margins::default()),
+                &self.model,
+                self.nav.page,
+                self.nav
+                    .selected
+                    .and_then(|i| rows.get(i))
+                    .map(|r| r.id.clone()),
+                true,
+            )
+            .with_search_dragging(drag)
+        }
+    }
+    impl SearchHost for SearchFixture {
+        fn observe(&mut self, f: SearchFrame, now: Instant) -> bool {
+            self.gate.observe(f, now)
+        }
+        fn revoke_exact(&mut self, frame: &SearchFrame) {
+            self.gate.revoke_exact(frame);
+        }
+        fn editor_value(&self, f: &SearchFrame) -> Option<String> {
+            self.gate.editor_value(f).map(str::to_owned)
+        }
+        fn edit(
+            &mut self,
+            f: &SearchFrame,
+            text: &str,
+            composing: bool,
+            now: Instant,
+        ) -> Option<SearchTicket> {
+            self.gate.edit(f, text, composing, now)
+        }
+        fn deadline(&self, f: &SearchFrame, t: SearchTicket) -> Option<Instant> {
+            self.gate.deadline(f, t)
+        }
+        fn apply(
+            &mut self,
+            f: &SearchFrame,
+            t: SearchTicket,
+            now: Instant,
+            flush: bool,
+            _: &mut App,
+        ) -> SearchOutcome {
+            let result = self.gate.apply(
+                f,
+                t,
+                now,
+                flush,
+                &mut self.model,
+                &mut self.nav,
+                &mut self.selected,
+                Model::visible_rows,
+            );
+            if result == SearchOutcome::Changed {
+                self.applied += 1;
+            }
+            result
+        }
+        fn category(
+            &mut self,
+            f: &SearchFrame,
+            category: &str,
+            now: Instant,
+            _: &mut App,
+        ) -> SearchOutcome {
+            self.gate.category(
+                f,
+                category,
+                now,
+                &mut self.model,
+                &mut self.nav,
+                &mut self.selected,
+                Model::visible_rows,
+            )
+        }
+    }
+    #[gpui::test]
+    fn search_bridge_preserves_committed_edit_during_drag_stale_echo_and_exact_category_clear(
+        cx: &mut TestAppContext,
+    ) {
+        use std::time::Duration;
+        cx.update(lawn_toolkit::ui::init);
+        let owner = Rc::new(RefCell::new(SearchFixture::new()));
+        let bridge: SearchBridge = owner.clone();
+        let pin = ViewPin {
+            context: ContextPin {
+                authority: 1,
+                session: 1,
+                output: 1,
+            },
+            context_revision: 1,
+            catalog: 2,
+            frame: 3,
+        };
+        let snapshot = owner.borrow().snapshot(pin, false);
+        let intents = Rc::new(RefCell::new(Vec::new()));
+        let capture = intents.clone();
+        let (host, visual) = cx.add_window_view(move |w, cx| {
+            LauncherView::new(
+                snapshot,
+                Rc::new(move |i, _| capture.borrow_mut().push(i)),
+                w,
+                cx,
+            )
+            .with_search_bridge(bridge)
+        });
+        visual.simulate_accessibility_activation();
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        let executor = visual.update(|_, cx| cx.background_executor().clone());
+        let input = visual.update(|w, cx| {
+            let input = host.read(cx).search.clone();
+            let focus = input.read(cx).focus_handle(cx);
+            w.focus(&focus, cx);
+            input.update(cx, |state, cx| state.replace_all("Needle", w, cx));
+            input
+        });
+        // replace_all is the toolkit committed-edit path; set_value intentionally
+        // emits no Change. Explicit draw
+        // and deterministic test scheduler make delayed publication causal.
+        visual.run_until_parked();
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(visual.update(|_, cx| host.read(cx).search_pending.is_some()));
+        let echo = owner.borrow().snapshot(pin, false);
+        visual.update(|w, cx| host.update(cx, |v, cx| v.replace_snapshot(echo, w, cx)));
+        assert_eq!(
+            visual.update(|_, cx| input.read(cx).value().to_string()),
+            "Needle"
+        );
+        executor.advance_clock(Duration::from_millis(149));
+        visual.run_until_parked();
+        assert_eq!(owner.borrow().model.query(), "");
+        let mut older = owner.borrow().snapshot(ViewPin { frame: 2, ..pin }, false);
+        older.catalog_ready = false;
+        visual.update(|w, cx| host.update(cx, |v, cx| v.replace_snapshot(older, w, cx)));
+        let current = owner.borrow().snapshot(pin, false);
+        visual.update(|w, cx| host.update(cx, |v, cx| v.replace_snapshot(current, w, cx)));
+        assert!(visual.update(|_, cx| host.read(cx).search_pending.is_some()));
+        assert_eq!(
+            visual.update(|_, cx| input.read(cx).value().to_string()),
+            "Needle"
+        );
+        assert!(owner.borrow_mut().model.begin_reorder());
+        let drag_pin = ViewPin { frame: 4, ..pin };
+        let drag = owner.borrow().snapshot(drag_pin, true);
+        visual.update(|w, cx| host.update(cx, |v, cx| v.replace_snapshot(drag, w, cx)));
+        executor.advance_clock(Duration::from_millis(500));
+        visual.run_until_parked();
+        assert_eq!(owner.borrow().applied, 0);
+        assert_eq!(
+            visual.update(|_, cx| input.read(cx).value().to_string()),
+            "Needle"
+        );
+        assert!(owner.borrow_mut().model.end_reorder(false));
+        let root_pin = ViewPin { frame: 5, ..pin };
+        let root = owner.borrow().snapshot(root_pin, false);
+        let stale = root.clone();
+        visual.update(|w, cx| host.update(cx, |v, cx| v.replace_snapshot(root, w, cx)));
+        executor.advance_clock(Duration::from_millis(1));
+        visual.run_until_parked();
+        assert_eq!(owner.borrow().applied, 1);
+        assert_eq!(owner.borrow().model.query(), "Needle");
+        assert!(intents.borrow().is_empty()); // no automatic activation
+        // Same old frame after the transaction is rejected, no stale model
+        // echo can overwrite the committed input.
+        visual.update(|w, cx| host.update(cx, |v, cx| v.replace_snapshot(stale, w, cx)));
+        assert_eq!(
+            visual.update(|_, cx| input.read(cx).value().to_string()),
+            "Needle"
+        );
+        let search_pin = ViewPin { frame: 6, ..pin };
+        let projected = owner.borrow().snapshot(search_pin, false);
+        visual.update(|w, cx| host.update(cx, |v, cx| v.replace_snapshot(projected, w, cx)));
+        visual.update(|w, cx| {
+            host.update(cx, |v, cx| {
+                v.choose_search_category(crate::launcher::model::ALL, search_pin, w, cx)
+            })
+        });
+        let owner_ref = owner.borrow();
+        assert_eq!(owner_ref.model.query(), "");
+        assert_eq!(owner_ref.nav.selected, Some(2));
+        assert_eq!(owner_ref.model.visible_rows()[2].id, "c");
+        assert!(intents.borrow().is_empty());
+    }
+    #[gpui::test]
+    fn search_bridge_ime_is_not_overwritten_and_old_editor_cannot_commit_new_catalog(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::EntityInputHandler;
+        use std::time::Duration;
+        cx.update(lawn_toolkit::ui::init);
+        let owner = Rc::new(RefCell::new(SearchFixture::new()));
+        let bridge: SearchBridge = owner.clone();
+        let pin = ViewPin {
+            context: ContextPin {
+                authority: 1,
+                session: 1,
+                output: 1,
+            },
+            context_revision: 1,
+            catalog: 2,
+            frame: 3,
+        };
+        let snapshot = owner.borrow().snapshot(pin, false);
+        let intents = Rc::new(RefCell::new(Vec::new()));
+        let capture = intents.clone();
+        let (host, visual) = cx.add_window_view(move |w, cx| {
+            LauncherView::new(
+                snapshot,
+                Rc::new(move |i, _| capture.borrow_mut().push(i)),
+                w,
+                cx,
+            )
+            .with_search_bridge(bridge)
+        });
+        visual.simulate_accessibility_activation();
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        let executor = visual.update(|_, cx| cx.background_executor().clone());
+        let old = visual.update(|w, cx| {
+            let input = host.read(cx).search.clone();
+            let focus = input.read(cx).focus_handle(cx);
+            w.focus(&focus, cx);
+            input.update(cx, |state, cx| {
+                state.replace_and_mark_text_in_range(None, "仮", None, w, cx);
+                assert!(state.is_composing());
+            });
+            input
+        });
+        visual.run_until_parked();
+        let echo = owner.borrow().snapshot(pin, false);
+        visual.update(|w, cx| host.update(cx, |v, cx| v.replace_snapshot(echo, w, cx)));
+        executor.advance_clock(Duration::from_millis(600));
+        visual.run_until_parked();
+        assert!(visual.update(|_, cx| old.read(cx).is_composing()));
+        assert_eq!(owner.borrow().model.query(), "");
+        let old_frame = visual.update(|_, cx| host.read(cx).search_observed.clone().unwrap());
+        let replacement = ViewPin {
+            catalog: 3,
+            frame: 4,
+            ..pin
+        };
+        let projection = owner.borrow().snapshot(replacement, false);
+        visual.update(|w, cx| host.update(cx, |v, cx| v.replace_snapshot(projection, w, cx)));
+        assert_ne!(
+            visual.update(|_, cx| host.read(cx).search.entity_id()),
+            old.entity_id()
+        );
+        let current_frame = visual.update(|_, cx| host.read(cx).search_observed.clone().unwrap());
+        owner.borrow_mut().revoke_exact(&old_frame);
+        assert_eq!(
+            owner.borrow().editor_value(&current_frame).as_deref(),
+            Some("")
+        );
+        visual.update(|w, cx| {
+            old.update(cx, |state, cx| {
+                state.unmark_text(w, cx);
+                state.replace_all("Needle", w, cx);
+                cx.emit(InputEvent::PressEnter {
+                    secondary: false,
+                    shift: false,
+                });
+            })
+        });
+        executor.advance_clock(Duration::from_millis(600));
+        visual.run_until_parked();
+        assert_eq!(owner.borrow().applied, 0);
+        assert_eq!(owner.borrow().model.query(), "");
+        let category_editor = visual.update(|w, cx| {
+            let input = host.read(cx).search.clone();
+            input.update(cx, |state, cx| {
+                state.replace_and_mark_text_in_range(None, "仮", None, w, cx)
+            });
+            input
+        });
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(visual.update(|_, cx| category_editor.read(cx).is_composing()));
+        visual.update(|w, cx| {
+            host.update(cx, |v, cx| {
+                v.choose_search_category(crate::launcher::model::ALL, replacement, w, cx)
+            })
+        });
+        assert_ne!(
+            visual.update(|_, cx| host.read(cx).search.entity_id()),
+            category_editor.entity_id()
+        );
+        visual.update(|w, cx| category_editor.update(cx, |state, cx| state.unmark_text(w, cx)));
+        executor.advance_clock(Duration::from_millis(600));
+        visual.run_until_parked();
+        assert_eq!(owner.borrow().applied, 0);
+        assert_eq!(owner.borrow().model.query(), "");
+        assert!(intents.borrow().is_empty());
+    }
+    #[gpui::test]
+    fn active_local_gpui_drag_before_host_reprojection_blocks_search_enter(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(lawn_toolkit::ui::init);
+        let owner = Rc::new(RefCell::new(SearchFixture::new()));
+        let bridge: SearchBridge = owner.clone();
+        let pin = ViewPin {
+            context: ContextPin {
+                authority: 1,
+                session: 1,
+                output: 1,
+            },
+            context_revision: 1,
+            catalog: 2,
+            frame: 3,
+        };
+        let snapshot = owner.borrow().snapshot(pin, false);
+        // A GPUI drag can appear before the actual Launcher owner accepts
+        // the proposal and publishes a new Drag frame. No fabricated ticket.
+        let drag = DragBridge {
+            begin: Rc::new(|_, _| None),
+            hover: Rc::new(|_, _| {}),
+            drop_at: Rc::new(|_, _| {}),
+            cancel: Rc::new(|_, _| {}),
+        };
+        let intents = Rc::new(RefCell::new(Vec::new()));
+        let capture = intents.clone();
+        let (host, visual) = cx.add_window_view(move |w, cx| {
+            LauncherView::new(
+                snapshot,
+                Rc::new(move |i, _| capture.borrow_mut().push(i)),
+                w,
+                cx,
+            )
+            .with_search_bridge(bridge)
+            .with_drag_bridge(drag)
+        });
+        visual.simulate_accessibility_activation();
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        let a = visual.debug_bounds("launcher-drag-icon-a").unwrap();
+        let start = gpui::point(a.left() + a.size.width / 2., a.top() + a.size.height / 2.);
+        let moved = gpui::point(start.x + px(30.), start.y);
+        visual.simulate_mouse_move(start, None, Modifiers::default());
+        visual.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+        visual.simulate_mouse_move(moved, MouseButton::Left, Modifiers::default());
+        visual.update(|w, cx| {
+            assert!(cx.has_active_drag());
+            let focus = host.read(cx).search.read(cx).focus_handle(cx);
+            w.focus(&focus, cx);
+            assert!(focus.is_focused(w));
+            assert!(!host.read(cx).search_results_current(w, cx));
+            host.update(cx, |view, cx| {
+                view.on_search(
+                    &InputEvent::PressEnter {
+                        secondary: false,
+                        shift: false,
+                    },
+                    w,
+                    cx,
+                )
+            });
+        });
+        assert!(intents.borrow().is_empty());
+        visual.simulate_mouse_up(moved, MouseButton::Left, Modifiers::default());
+        assert!(intents.borrow().is_empty());
     }
 }
