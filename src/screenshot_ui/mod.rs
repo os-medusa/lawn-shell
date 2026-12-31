@@ -3,3 +3,6 @@
 //! Real capture, authorization, secure surface exclusion, selected-window
 //! picking, saving, clipboard, recording and results remain compositor-owned.
 pub mod model;
+
+#[cfg(feature = "gui")]
+pub mod view;

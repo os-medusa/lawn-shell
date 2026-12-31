@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use super::*;
+use gpui::{Context, Modifiers, Render, TestAppContext, point};
+
+fn synthetic_host(modes: [bool; 6]) -> HostSnapshot {
+    HostSnapshot {
+        stamp: HostStamp {
+            connection: 1,
+            session: 2,
+            output_revision: 3,
+            revision: 1,
+        },
+        active_unlocked: true,
+        capabilities: Capabilities {
+            modes,
+            choose_folder: false,
+            microphone: false,
+            stop_recording: false,
+        },
+        outputs: vec![Output {
+            id: 1,
+            label: "Fixture output".into(),
+            bounds: Rect {
+                x: 0,
+                y: 0,
+                width: 1000,
+                height: 800,
+            },
+        }],
+        microphones: vec![],
+        recording: false,
+    }
+}
+struct Fixture {
+    ui: CaptureUi,
+    emitted: Rc<RefCell<Vec<ViewAction>>>,
+    preview: Rc<RefCell<PreviewState>>,
+    whole_panel: bool,
+}
+impl Render for Fixture {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let emitted = self.emitted.clone();
+        let dispatch: Dispatch = Rc::new(move |action, _| emitted.borrow_mut().push(action));
+        if self.whole_panel {
+            panel(&self.ui, false, self.preview.clone(), dispatch, 0, w, cx)
+        } else {
+            toolbar(&self.ui, false, dispatch, w, cx)
+        }
+    }
+}
+fn fixture(ui: CaptureUi, emitted: Rc<RefCell<Vec<ViewAction>>>, whole_panel: bool) -> Fixture {
+    Fixture {
+        ui,
+        emitted,
+        preview: Rc::new(RefCell::new(PreviewState::default())),
+        whole_panel,
+    }
+}
+
+#[gpui::test]
+fn unknown_host_has_six_actual_disabled_mode_controls(cx: &mut TestAppContext) {
+    cx.update(lawn_toolkit::ui::init);
+    let emitted = Rc::new(RefCell::new(Vec::new()));
+    let capture = emitted.clone();
+    let (_, visual) = cx.add_window_view(move |_, _| fixture(CaptureUi::default(), capture, false));
+    visual.simulate_accessibility_activation();
+    visual.update(|w, cx| w.draw(cx).clear(cx));
+    let tree = visual.update(|w, _| w.debug_a11y_tree_json().unwrap());
+    let json: serde_json::Value = serde_json::from_str(&tree).unwrap();
+    let nodes = json["nodes"].as_object().unwrap();
+    for mode in MODES {
+        assert!(
+            nodes.values().any(|n| n["aria"]["label"] == mode.label()),
+            "{}",
+            mode.label()
+        );
+    }
+    let disabled = visual.debug_bounds("capture-mode-bounds-0").unwrap();
+    visual.simulate_click(
+        point(
+            disabled.left() + disabled.size.width / 2.,
+            disabled.top() + disabled.size.height / 2.,
+        ),
+        Modifiers::default(),
+    );
+    assert!(emitted.borrow().is_empty());
+}
+
+#[gpui::test]
+fn exact_view_revision_rejects_same_mode_event_after_options_change(cx: &mut TestAppContext) {
+    cx.update(lawn_toolkit::ui::init);
+    let emitted = Rc::new(RefCell::new(Vec::new()));
+    let capture = emitted.clone();
+    let mut ui = CaptureUi::default();
+    assert!(ui.observe_host(synthetic_host([true, false, false, false, false, false])));
+    assert!(ui.select_mode(MODES[0]));
+    let (host, visual) = cx.add_window_view(move |_, _| fixture(ui, capture, false));
+    visual.update(|w, cx| w.draw(cx).clear(cx));
+    let disabled = visual.debug_bounds("capture-mode-bounds-2").unwrap();
+    visual.simulate_click(
+        point(
+            disabled.left() + disabled.size.width / 2.,
+            disabled.top() + disabled.size.height / 2.,
+        ),
+        Modifiers::default(),
+    );
+    assert!(emitted.borrow().is_empty());
+    let enabled = visual.debug_bounds("capture-mode-bounds-0").unwrap();
+    visual.simulate_click(
+        point(
+            enabled.left() + enabled.size.width / 2.,
+            enabled.top() + enabled.size.height / 2.,
+        ),
+        Modifiers::default(),
+    );
+    let action = emitted.borrow().first().unwrap().clone();
+    assert_eq!(action.op, UiOp::Mode(MODES[0]));
+    host.update(visual, |h, cx| {
+        assert!(action.matches(&h.ui));
+        assert!(h.ui.set_timer(Timer::Five));
+        assert!(!action.matches(&h.ui));
+        cx.notify();
+    });
+}
+
+#[gpui::test]
+fn schematic_drag_emits_one_exact_finished_region_not_capture(cx: &mut TestAppContext) {
+    cx.update(lawn_toolkit::ui::init);
+    let emitted = Rc::new(RefCell::new(Vec::new()));
+    let capture = emitted.clone();
+    let mut ui = CaptureUi::default();
+    assert!(ui.observe_host(synthetic_host([false, false, true, false, false, false])));
+    let (host, visual) = cx.add_window_view(move |_, _| fixture(ui, capture, true));
+    visual.update(|w, cx| w.draw(cx).clear(cx));
+    let preview = visual.debug_bounds("capture-selection-preview").unwrap();
+    let start = point(preview.left() + px(8.), preview.top() + px(8.));
+    let end = point(preview.left() + px(80.), preview.top() + px(70.));
+    visual.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+    visual.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::default());
+    visual.update(|w, cx| w.draw(cx).clear(cx));
+    assert!(
+        emitted.borrow().is_empty(),
+        "drag preview never submits capture"
+    );
+    assert!(visual.debug_bounds("capture-region-bounds").is_some());
+    visual.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+    let actions = emitted.borrow();
+    assert_eq!(actions.len(), 1);
+    let action = actions.first().unwrap().clone();
+    drop(actions);
+    let UiOp::FinishRegion(region) = &action.op else {
+        panic!("expected region")
+    };
+    let region = *region;
+    assert!(region.valid());
+    assert!(region.width > 2 && region.height > 2);
+    host.update(visual, |h, _| {
+        assert!(action.matches(&h.ui));
+        assert!(h.ui.selected_bounds().unwrap().contains_rect(region));
+        // Fixture does not call activate or submit to any native owner.
+    });
+}

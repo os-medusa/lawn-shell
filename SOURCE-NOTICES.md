@@ -119,3 +119,11 @@ lawn-dock `34de19fb` catalog adapters, plus the existing descriptor-safe
 notification settings resolver. It is a new GPL-3.0-only local projection;
 no registry scanner, process launch code, or external identity guessing is
 copied.
+
+### Screenshot toolbar artwork
+
+The six capture/record screen/window/selection SVGs in
+src/screenshot_ui/icons/ are exact files from the pinned compositor
+3b2dad0c87e13a240acd3f4da1e8bd651538a321 data/shell/.
+No external resources or screen pixels are included. The original
+Cutefish BSD-3-Clause attribution above applies.
