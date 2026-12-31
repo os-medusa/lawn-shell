@@ -22,3 +22,6 @@ pub mod storage_lease;
 pub mod service;
 
 pub mod admission;
+
+#[cfg(feature = "gui")]
+pub mod view;
