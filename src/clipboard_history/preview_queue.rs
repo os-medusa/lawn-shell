@@ -173,6 +173,18 @@ impl PreviewQueue {
             // same key, frame and store generation, and only while visible.
             self.thumbnails.retain(|key, _| next.visible.contains(key));
             self.unavailable.retain(|key| next.contains(key));
+            // The verified selected detail already owns its thumbnail.
+            // Scrolling its row away prunes the list cache, not the exact
+            // current selected pixels. Restore only when that row is
+            // actually visible again; never schedule another decode.
+            if same_selected
+                && let Some(pixels) = self.selected.as_ref()
+                && next.visible.contains(pixels.request().key())
+            {
+                self.thumbnails
+                    .entry(pixels.request().key().to_owned())
+                    .or_insert_with(|| pixels.thumbnail().clone());
+            }
         } else {
             self.thumbnails.clear();
             self.unavailable.clear();
