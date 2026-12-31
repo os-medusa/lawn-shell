@@ -189,3 +189,11 @@ including Passive visibility, attention icon/pixmap fallback and network ARGB
 to straight RGBA selection. Copyright (c) 2026 Medusa OS contributors, MIT;
 retained `LICENSES/Medusa-MIT.txt`. No new watcher, owner, icon file lookup
 or native action authority.
+
+Launcher page and cell motion are adapted from lawn-launcher
+`543924e46a8a50b5faa59fe6758534d07fefe81b`, `src/motion.rs` and
+`src/cell_motion.rs` (original Cutefish windowed b9331fe/fullscreen 1140e
+and Lawn Rust port 86927660 as noted upstream). Original BSD-3-Clause
+notice retained. Pure measured-coordinate/monotonic caller animation only;
+high-rate sample count bounded, backward input rejected. No native capture,
+global input, activation or process authority.
