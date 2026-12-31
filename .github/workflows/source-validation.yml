@@ -1,0 +1,159 @@
+name: Stock source validation
+
+on:
+  push:
+    branches:
+      - 'validation/lawn-shell-*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_BUILD_JOBS: '2'
+
+jobs:
+  core:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust and signed core build dependencies
+        shell: bash
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+          rustc +1.100.1 --version
+          cargo +1.100.1 --version
+          apt_options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=45 -o Acquire::https::Timeout=45)
+          sudo apt-get "${apt_options[@]}" update
+          sudo apt-get "${apt_options[@]}" install -y --no-install-recommends build-essential pkg-config libfontconfig1 dbus-daemon
+      - name: Fresh locked neutral and core tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LC_ALL=C TZ=UTC
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git show -s --format='Validation source: %H' HEAD
+          scratch="$(mktemp -d "$RUNNER_TEMP/lawn-core.XXXXXXXX")"
+          trap 'rm -rf -- "$scratch"' EXIT
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+          export HOME="$scratch/home" XDG_RUNTIME_DIR="$scratch/runtime" XDG_CONFIG_HOME="$scratch/config" XDG_DATA_HOME="$scratch/data" XDG_CACHE_HOME="$scratch/cache" XDG_STATE_HOME="$scratch/state"
+          mkdir -m 700 "$HOME" "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME"
+          unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET XDG_ACTIVATION_TOKEN DBUS_STARTER_ADDRESS DBUS_STARTER_BUS_TYPE
+          # Never resolve a runner's real session or system bus. Channel
+          # fixtures use their own isolated transport; ignored daemon tests
+          # are not enabled here.
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/no-session-bus"
+          export DBUS_SYSTEM_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/no-system-bus"
+          cargo +1.100.1 fmt --all --check
+
+          check_suite() {
+            local log="$1" minimum="$2"
+            awk -v minimum="$minimum" '
+              /^running [0-9]+ tests$/ { total=$2; runs++ }
+              /^test result: ok[.] [0-9]+ passed; 0 failed; [0-9]+ ignored; 0 measured; 0 filtered out; finished in [0-9.]+s$/ {
+                summaries++
+                if ($4 < minimum || $4 + $8 != total) bad=1
+              }
+              END { if (runs != 1 || summaries != 1 || bad) exit 1 }
+            ' "$log"
+          }
+          suite() {
+            local label="$1" minimum="$2"
+            shift 2
+            # Distinct fresh target directories: never accept stale output
+            # merely because archive mtimes or feature graphs happen to match.
+            export CARGO_TARGET_DIR="$scratch/target-$label"
+            cargo +1.100.1 test --locked "$@" --lib --no-run 2>&1 | tee "$scratch/$label-build.log"
+            grep -F 'Compiling lawn-shell v0.1.0' "$scratch/$label-build.log"
+            timeout -k 10s 8m cargo +1.100.1 test --locked --offline "$@" --lib -- --test-threads=1 | tee "$scratch/$label-test.log"
+            check_suite "$scratch/$label-test.log" "$minimum"
+            grep -Fx 'test screenshot_ui::naming::tests::source_png_mp4_prefix_and_collision_ordinals ... ok' "$scratch/$label-test.log"
+            grep -Fx 'test dock::model::tests::one_shot_live_pin_pending_then_confirmed_empty_never_proposes_duplicate_launch ... ok' "$scratch/$label-test.log"
+            cargo +1.100.1 clippy --locked --offline "$@" --lib --tests -- -D warnings
+          }
+          # Known verified floors, not a claim about the exact future
+          # count. A changed suite must deliberately update these witnesses.
+          suite neutral 357 --no-default-features
+          suite dbus 459 --no-default-features --features dbus-tests
+          grep -Fx 'test notification::dbus::tests::isolated_channel_numeric_hints_preserve_wire_types_and_fallbacks ... ok' "$scratch/dbus-test.log"
+          git diff --exit-code -- Cargo.toml Cargo.lock
+
+  stock-gui:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust and signed stock Wayland build dependencies
+        shell: bash
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+          rustc +1.100.1 --version
+          cargo +1.100.1 --version
+          apt_options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=45 -o Acquire::https::Timeout=45)
+          sudo apt-get "${apt_options[@]}" update
+          # Same stock font/Wayland/render build prerequisites as the
+          # Launcher CI; X11-specific SDK packages are not needed by this
+          # Wayland-only graph. No compositor, portal or desktop service start.
+          sudo apt-get "${apt_options[@]}" install -y --no-install-recommends build-essential binutils pkg-config libfontconfig-dev libfreetype-dev fonts-dejavu-core fontconfig libxkbcommon-dev libwayland-dev libudev-dev libgl-dev libegl-dev libvulkan1 dbus-daemon
+      - name: Fresh locked stock GPUI TestPlatform fixtures and lint
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LC_ALL=C TZ=UTC
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git show -s --format='Validation source: %H' HEAD
+          scratch="$(mktemp -d "$RUNNER_TEMP/lawn-stock.XXXXXXXX")"
+          trap 'rm -rf -- "$scratch"' EXIT
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+          export HOME="$scratch/home" XDG_RUNTIME_DIR="$scratch/runtime" XDG_CONFIG_HOME="$scratch/config" XDG_DATA_HOME="$scratch/data" XDG_CACHE_HOME="$scratch/cache" XDG_STATE_HOME="$scratch/state"
+          mkdir -m 700 "$HOME" "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME"
+          export CARGO_TARGET_DIR="$scratch/stock-target"
+          unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET XDG_ACTIVATION_TOKEN DBUS_STARTER_ADDRESS DBUS_STARTER_BUS_TYPE
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/no-session-bus"
+          export DBUS_SYSTEM_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/no-system-bus"
+          cargo +1.100.1 fmt --all --check
+
+          # Show exact public Toolkit and stock GPUI graph before compiling;
+          # fail closed on an accidental native-frame or GPUI X11 feature.
+          cargo +1.100.1 tree --locked --features ui-tests,dbus-tests -e features -i lawn-toolkit | tee "$scratch/toolkit-graph.log"
+          grep -E 'lawn-toolkit v0[.]1[.]0 .*#6ba55a86' "$scratch/toolkit-graph.log"
+          cargo +1.100.1 tree --locked --features ui-tests,dbus-tests -e features > "$scratch/stock-graph.log"
+          grep -E 'gpui-fast v0[.]1[.]24([[:space:]]|$)' "$scratch/stock-graph.log"
+          if grep -E '(lawn-shell|lawn-toolkit|gpui-fast|gpui-fast-platform|gpui-fast-linux) feature "(native-frame-presentation|x11)"' "$scratch/stock-graph.log"; then
+            echo 'Unexpected opt-in native-frame/X11 feature in stock validation' >&2
+            exit 1
+          fi
+          cargo +1.100.1 test --locked --features ui-tests,dbus-tests --lib --no-run 2>&1 | tee "$scratch/build.log"
+          grep -F 'Compiling lawn-shell v0.1.0' "$scratch/build.log"
+          timeout -k 10s 8m cargo +1.100.1 test --locked --offline --features ui-tests,dbus-tests --lib -- --test-threads=1 | tee "$scratch/test.log"
+          awk '
+            /^running [0-9]+ tests$/ { total=$2; runs++ }
+            /^test result: ok[.] [0-9]+ passed; 0 failed; [0-9]+ ignored; 0 measured; 0 filtered out; finished in [0-9.]+s$/ {
+              summaries++
+              if ($4 < 559 || $4 + $8 != total) bad=1
+            }
+            END { if (runs != 1 || summaries != 1 || bad) exit 1 }
+          ' "$scratch/test.log"
+          grep -Fx 'test shell_modules::tests::shared_app_installs_dormant_modules_once_and_does_not_reset ... ok' "$scratch/test.log"
+          grep -Fx 'test shell_modules::tests::explicit_locale_is_used_before_the_shared_catalog_generation_is_consumed ... ok' "$scratch/test.log"
+          grep -Fx 'test dock::view::native_tests::actual_pending_unavailable_and_filtered_task_rows_never_emit_launch ... ok' "$scratch/test.log"
+          grep -Fx 'test screenshot_ui::view::tests::source_safe_result_status_never_displays_saved_locator_or_name ... ok' "$scratch/test.log"
+          cargo +1.100.1 clippy --locked --offline --features ui-tests,dbus-tests --lib --tests -- -D warnings
+          git diff --exit-code -- Cargo.toml Cargo.lock
