@@ -322,7 +322,10 @@ impl RosterV3 {
         {
             return self.reject_current(model);
         }
-        self.pending.as_mut().unwrap().begin = Some(Begin { revision: rev, count });
+        self.pending.as_mut().unwrap().begin = Some(Begin {
+            revision: rev,
+            count,
+        });
         Step::Accepted
     }
 
@@ -344,9 +347,10 @@ impl RosterV3 {
         let Some(begin) = &p.begin else {
             return self.reject_current(model);
         };
-        let exact_live = p.expected.get(&row.handle).is_some_and(|expected| {
-            Some(*expected) == live && expected.task == row.task
-        });
+        let exact_live = p
+            .expected
+            .get(&row.handle)
+            .is_some_and(|expected| Some(*expected) == live && expected.task == row.task);
         if !exact_live
             || p.seen.contains(&row.handle)
             || p.seen.len() >= begin.count as usize
