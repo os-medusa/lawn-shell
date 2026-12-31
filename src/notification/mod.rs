@@ -43,3 +43,6 @@ pub mod cache_image;
 
 #[cfg(feature = "gui")]
 pub mod thumbnails;
+
+#[cfg(feature = "gui")]
+pub mod frame_assets;

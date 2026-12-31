@@ -208,6 +208,8 @@ impl ThumbnailBuilder {
     pub fn finish(self) -> ThumbnailSnapshot {
         ThumbnailSnapshot {
             admission: self.admission,
+            projection_epoch: self.projection_epoch,
+            history_generation: self.history_generation,
             rows: self.rows,
         }
     }
@@ -217,9 +219,20 @@ impl ThumbnailBuilder {
 /// rendering. Never swap in a late result just because its height matches.
 pub struct ThumbnailSnapshot {
     admission: Admission,
+    projection_epoch: u64,
+    history_generation: u64,
     rows: Vec<Row>,
 }
 impl ThumbnailSnapshot {
+    pub fn admission(&self) -> Admission {
+        self.admission
+    }
+    pub fn projection_epoch(&self) -> u64 {
+        self.projection_epoch
+    }
+    pub fn history_generation(&self) -> u64 {
+        self.history_generation
+    }
     fn lookup(
         &self,
         admission: Admission,

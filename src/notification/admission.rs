@@ -205,6 +205,14 @@ impl Controller {
             && self.admission() == Some(frame.pin.admission)
             && self.pending[frame.role.index()].as_ref() == Some(frame)
     }
+    pub fn is_admitted_owner(&self, owner: Owner, admission: Admission) -> bool {
+        self.owner == Some(owner) && self.admission() == Some(admission)
+    }
+    pub fn is_current(&self, owner: Owner, frame: &Frame) -> bool {
+        self.owner == Some(owner)
+            && self.admission() == Some(frame.pin.admission)
+            && self.configured[frame.role.index()].as_ref() == Some(frame)
+    }
     pub fn selected_output(&self) -> Option<Output> {
         self.admission()?;
         self.output.map(|(o, _)| o)
