@@ -160,6 +160,35 @@ impl fmt::Display for NotifyError {
 }
 impl std::error::Error for NotifyError {}
 
+/// Admission failure is distinct from a caller's image preparation failure.
+/// Neither consumes an admitted ID/generation or mutates notification state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PreparedNotifyError<E> {
+    Admission(NotifyError),
+    Preparation(E),
+}
+impl<E> From<NotifyError> for PreparedNotifyError<E> {
+    fn from(error: NotifyError) -> Self {
+        Self::Admission(error)
+    }
+}
+impl<E: fmt::Display> fmt::Display for PreparedNotifyError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Admission(error) => error.fmt(f),
+            Self::Preparation(error) => write!(f, "Notification image preparation failed: {error}"),
+        }
+    }
+}
+impl<E: std::error::Error + 'static> std::error::Error for PreparedNotifyError<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Admission(error) => Some(error),
+            Self::Preparation(error) => Some(error),
+        }
+    }
+}
+
 struct Banner {
     note: Notification,
     generation: u64,
@@ -394,14 +423,39 @@ impl NotificationState {
     /// a fresh ID. IDs are never reused during this process lifetime.
     pub fn notify(
         &mut self,
-        mut n: Notification,
+        n: Notification,
         replaces_id: u32,
         policy: Policy,
         wall_ms: i64,
         monotonic_ms: u64,
     ) -> Result<(u32, Vec<Event>), NotifyError> {
+        match self.notify_prepared(n, replaces_id, policy, wall_ms, monotonic_ms, || {
+            Ok::<_, std::convert::Infallible>(None)
+        }) {
+            Ok(result) => Ok(result),
+            Err(PreparedNotifyError::Admission(error)) => Err(error),
+            Err(PreparedNotifyError::Preparation(never)) => match never {},
+        }
+    }
+
+    /// Uses the same admission path as `notify`. Run the caller's one-shot
+    /// preparation only for an admitted notification, after the repeat, Off,
+    /// owner, ID and generation checks but before any notification mutation.
+    /// A preparation error leaves the model (including counters, timers,
+    /// history and repeat state) unchanged. External preparation side effects
+    /// remain the caller's responsibility. Some(image) sets ONLY image; None
+    /// keeps the original input field, including in the legacy notify wrapper.
+    pub fn notify_prepared<E>(
+        &mut self,
+        mut n: Notification,
+        replaces_id: u32,
+        policy: Policy,
+        wall_ms: i64,
+        monotonic_ms: u64,
+        prepare_image: impl FnOnce() -> Result<Option<String>, E>,
+    ) -> Result<(u32, Vec<Event>), PreparedNotifyError<E>> {
         if n.service.is_empty() {
-            return Err(NotifyError::MissingSender);
+            return Err(NotifyError::MissingSender.into());
         }
         let replaced = self
             .open(replaces_id)
@@ -439,6 +493,9 @@ impl NotificationState {
         let generation = self
             .next_generation
             .ok_or(NotifyError::GenerationExhausted)?;
+        if let Some(image) = prepare_image().map_err(PreparedNotifyError::Preparation)? {
+            n.image = image;
+        }
         self.next_generation = generation.checked_add(1);
         if replaced.is_none() {
             self.next_id = id.checked_add(1);

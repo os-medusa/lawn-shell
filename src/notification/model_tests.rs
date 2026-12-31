@@ -427,3 +427,235 @@ fn next_expiry_delay_tracks_only_current_visible_unhovered_timers() {
     assert_eq!(s.next_expiry_delay_ms(7100), None);
     assert!(s.open(persistent).is_some());
 }
+
+fn must_not_prepare() -> Result<Option<String>, &'static str> {
+    panic!("image preparation must not run for a non-admitted request")
+}
+
+#[test]
+fn prepared_notify_skips_rejected_suppressed_and_coalesced_requests() {
+    let mut s = NotificationState::default();
+    let normal = Policy::default();
+    let off = Policy {
+        application_mode: ApplicationMode::Off,
+        ..normal
+    };
+    assert_eq!(
+        s.notify_prepared(n("", "App", "missing"), 0, normal, 0, 0, must_not_prepare),
+        Err(PreparedNotifyError::Admission(NotifyError::MissingSender))
+    );
+    let (id, _) = submit(&mut s, n(":1.1", "App", "old"), 0, normal, 0);
+    let generation = s.banner_generation(id);
+    assert_eq!(
+        s.notify_prepared(n(":1.1", "App", "old"), 0, normal, 1, 1, must_not_prepare),
+        Ok((id, Vec::new()))
+    );
+    assert_eq!(
+        s.notify_prepared(
+            n(":1.1", "App", "Off replacement"),
+            id,
+            off,
+            2,
+            2,
+            must_not_prepare
+        ),
+        Ok((id, Vec::new()))
+    );
+    assert_eq!(s.banner_generation(id), generation);
+    assert_eq!(s.open(id).unwrap().summary, "old");
+    let (off_id, events) = s
+        .notify_prepared(n(":1.1", "App", "Off new"), 0, off, 3, 3, must_not_prepare)
+        .unwrap();
+    assert_ne!(off_id, id);
+    assert!(events.is_empty());
+    assert!(s.open(off_id).is_none());
+    s.next_id = None;
+    assert_eq!(
+        s.notify_prepared(n(":1.1", "App", "new"), 0, normal, 4, 4, must_not_prepare),
+        Err(PreparedNotifyError::Admission(NotifyError::IdExhausted))
+    );
+    s.next_generation = None;
+    assert_eq!(
+        s.notify_prepared(
+            n(":1.1", "App", "replace"),
+            id,
+            normal,
+            5,
+            5,
+            must_not_prepare
+        ),
+        Err(PreparedNotifyError::Admission(
+            NotifyError::GenerationExhausted
+        ))
+    );
+    assert_eq!(s.banner_generation(id), generation);
+}
+
+#[test]
+fn prepared_notify_foreign_replacement_admits_once_with_fresh_exact_owner() {
+    let mut s = NotificationState::default();
+    let normal = Policy::default();
+    let (owner, _) = submit(&mut s, n(":1.1", "App", "same"), 0, normal, 0);
+    let mut calls = 0;
+    let (new, events) = s
+        .notify_prepared(n(":1.2", "App", "same"), owner, normal, 1, 1, || {
+            calls += 1;
+            Ok::<_, &str>(Some("fixture.png".into()))
+        })
+        .unwrap();
+    assert_eq!(calls, 1);
+    assert_ne!(new, owner);
+    assert_eq!(s.open(owner).unwrap().service, ":1.1");
+    assert!(s.open(owner).unwrap().image.is_empty());
+    let accepted = s.open(new).unwrap();
+    assert_eq!(accepted.service, ":1.2");
+    assert_eq!(accepted.image, "fixture.png");
+    assert_eq!(events, [Event::Added(accepted.clone())]);
+    assert_eq!(s.revoke(":1.2", owner), None);
+}
+
+#[test]
+fn prepared_notify_error_preserves_active_timer_history_last_and_counters() {
+    let mut s = NotificationState::default();
+    let normal = Policy::default();
+    let mut first = n(":1.1", "App", "old");
+    first.image = "old.png".into();
+    let (id, _) = submit(&mut s, first.clone(), 0, normal, 0);
+    let generation = s.banner_generation(id).unwrap();
+    s.set_banner_visible(id, generation, true, 0);
+    let before = s.open(id).unwrap().clone();
+    let history_generation = s.history_generation();
+    let next_id = s.next_id;
+    let next_generation = s.next_generation;
+    let last = s.last;
+    let deadline = s.next_expiry_delay_ms(100);
+    let mut calls = 0;
+    for (replacement, policy) in [(id, normal), (0, center())] {
+        assert_eq!(
+            s.notify_prepared(
+                n(":1.1", "App", "changed"),
+                replacement,
+                policy,
+                100,
+                100,
+                || {
+                    calls += 1;
+                    Err::<Option<String>, _>("image preparation failed")
+                }
+            ),
+            Err(PreparedNotifyError::Preparation("image preparation failed"))
+        );
+        assert_eq!(s.open(id), Some(&before));
+        assert_eq!(s.banner_generation(id), Some(generation));
+        assert_eq!(s.next_expiry_delay_ms(100), deadline);
+        assert_eq!(s.history_generation(), history_generation);
+        assert!(s.history().is_empty());
+        assert_eq!(s.next_id, next_id);
+        assert_eq!(s.next_generation, next_generation);
+        assert_eq!(s.last, last);
+    }
+    assert_eq!(calls, 2);
+    // Failed preparation must not consume repeat state, ID or generation.
+    assert_eq!(
+        s.notify_prepared(first, 0, normal, 101, 101, must_not_prepare),
+        Ok((id, Vec::new()))
+    );
+    let (new, _) = s
+        .notify_prepared(n(":1.1", "App", "new"), 0, normal, 102, 102, || {
+            Ok::<_, &str>(Some("new.png".into()))
+        })
+        .unwrap();
+    assert_eq!(Some(new), next_id);
+    assert_eq!(s.banner_generation(new), next_generation);
+}
+
+#[test]
+fn prepared_notify_only_sets_accepted_image_and_preserves_other_fields() {
+    let mut s = NotificationState::default();
+    let normal = Policy::default();
+    let mut note = n(":1.1", "App", "Title");
+    note.body = "Body".into();
+    note.app_icon = "stock-icon".into();
+    note.desktop_entry = "org.fixture.App".into();
+    note.image = "original.png".into();
+    note.actions = vec!["open".into(), "Open".into()];
+    note.timeout = 4321;
+    note.urgency = 2;
+    note.value = 60;
+    let (id, events) = s
+        .notify_prepared(note.clone(), 0, normal, 10, 10, || {
+            Ok::<_, &str>(Some("accepted.png".into()))
+        })
+        .unwrap();
+    let mut expected = note.clone();
+    expected.id = id;
+    expected.created = Some(10);
+    expected.image = "accepted.png".into();
+    assert_eq!(s.open(id), Some(&expected));
+    assert_eq!(events, [Event::Added(expected.clone())]);
+    note.summary = "Replace".into();
+    let (same, events) = s
+        .notify_prepared(note.clone(), id, normal, 11, 11, || {
+            Ok::<_, &str>(Some("replacement.png".into()))
+        })
+        .unwrap();
+    assert_eq!(same, id);
+    expected.summary = "Replace".into();
+    expected.updated = Some(11);
+    expected.image = "replacement.png".into();
+    assert_eq!(s.open(id), Some(&expected));
+    assert_eq!(events, [Event::Replaced(expected)]);
+    // None preserves the provided image, not the previous replacement.
+    let (_, events) = s
+        .notify_prepared(note.clone(), id, normal, 12, 12, || Ok::<_, &str>(None))
+        .unwrap();
+    assert!(matches!(&events[..],[Event::Replaced(v)] if v.image=="original.png"));
+    assert_eq!(s.open(id).unwrap().image, "original.png");
+}
+
+#[test]
+fn prepared_notify_center_history_and_exhaustion_error_retry_have_exact_image() {
+    let mut s = NotificationState {
+        next_id: Some(u32::MAX),
+        ..NotificationState::default()
+    };
+    let mut note = n(":1.1", "App", "Center");
+    note.actions = vec!["default".into(), "Open".into()];
+    assert_eq!(
+        s.notify_prepared(
+            note.clone(),
+            0,
+            center(),
+            0,
+            0,
+            || Err::<Option<String>, _>("fail")
+        ),
+        Err(PreparedNotifyError::Preparation("fail"))
+    );
+    assert_eq!(s.next_id, Some(u32::MAX));
+    assert_eq!(s.next_generation, Some(1));
+    assert!(s.history().is_empty());
+    let (id, events) = s
+        .notify_prepared(note.clone(), 0, center(), 1, 1, || {
+            Ok::<_, &str>(Some("center.png".into()))
+        })
+        .unwrap();
+    assert_eq!(id, u32::MAX);
+    assert_eq!(s.next_id, None);
+    assert_eq!(s.open(id).unwrap().image, "center.png");
+    assert_eq!(s.history()[0].image, "center.png");
+    assert!(s.history()[0].actions.is_empty());
+    assert!(matches!(&events[..],[Event::Added(v),Event::HistoryChanged] if v.image=="center.png"));
+    note.summary = "Replacement".into();
+    let (_, events) = s
+        .notify_prepared(note, id, center(), 2, 2, || {
+            Ok::<_, &str>(Some("center-new.png".into()))
+        })
+        .unwrap();
+    assert_eq!(s.open(id).unwrap().image, "center-new.png");
+    assert_eq!(s.history().len(), 1);
+    assert_eq!(s.history()[0].image, "center-new.png");
+    assert!(
+        matches!(&events[..],[Event::Replaced(v),Event::HistoryChanged] if v.image=="center-new.png")
+    );
+}
