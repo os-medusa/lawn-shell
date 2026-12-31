@@ -223,6 +223,9 @@ impl ControlCenter {
     fn bump(&mut self) -> Result<(), ObservationError> {
         #[cfg(feature = "dbus")]
         self.retire_write();
+        self.reserve_revision()
+    }
+    fn reserve_revision(&mut self) -> Result<(), ObservationError> {
         if self.stopped {
             return Err(ObservationError::RevisionExhausted);
         }
@@ -496,7 +499,9 @@ impl ControlCenter {
         };
         // Reserve the new revision before mutating/publishing a request;
         // exhausting a revision cannot leave a stale frame actionable.
-        self.bump()?;
+        // A rejected local intent does not retire a live write: no resulting
+        // frame or request is published during this synchronous decision.
+        self.reserve_revision()?;
         let result = match intent {
             Intent::Close => {
                 self.close();
@@ -615,6 +620,10 @@ impl ControlCenter {
         // other still-visible callbacks. Accepted actions get a new frame.
         if result.is_none() {
             self.revision = pin.revision;
+        }
+        #[cfg(feature = "dbus")]
+        if result.is_some() {
+            self.retire_write();
         }
         Ok(result)
     }
@@ -813,5 +822,29 @@ impl ControlCenter {
                 Some(Dispatch::framework(F::SetPowerProfile(profile)))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod revision_tests {
+    use super::*;
+
+    #[test]
+    fn exhausted_revision_still_withdraws_page_and_live_write() {
+        let mut c = ControlCenter::default();
+        c.open_main(ModulesStyle::Grouped).unwrap();
+        c.revision = u64::MAX;
+        #[cfg(feature = "dbus")]
+        let lease = c.start_write().unwrap();
+        let pin = c.frame().unwrap().unwrap().pin;
+        // Even an otherwise rejected intent cannot roll back exhaustion.
+        assert!(matches!(
+            c.dispatch(pin, Intent::Toggle(true), 0),
+            Err(ObservationError::RevisionExhausted)
+        ));
+        assert!(c.frame().unwrap().is_none());
+        assert!(c.stopped);
+        #[cfg(feature = "dbus")]
+        assert!(lease.is_closed());
     }
 }
