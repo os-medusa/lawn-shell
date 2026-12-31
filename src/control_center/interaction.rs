@@ -74,6 +74,9 @@ impl Dispatch {
 
 pub struct ControlCenter {
     observed: ServiceState,
+    book_session: Option<super::observations::SessionPin>,
+    network_owner: Option<super::observations::OwnerPin>,
+    bluetooth_owner: Option<super::observations::OwnerPin>,
     revision: u64,
     page: Option<Page>,
     style: ModulesStyle,
@@ -85,6 +88,9 @@ impl Default for ControlCenter {
     fn default() -> Self {
         Self {
             observed: ServiceState::default(),
+            book_session: None,
+            network_owner: None,
+            bluetooth_owner: None,
             revision: 0,
             page: None,
             style: ModulesStyle::Grouped,
@@ -109,6 +115,9 @@ impl ControlCenter {
     }
     fn clear(&mut self) {
         self.observed = ServiceState::default();
+        self.book_session = None;
+        self.network_owner = None;
+        self.bluetooth_owner = None;
         self.close();
     }
     fn close(&mut self) {
@@ -122,7 +131,59 @@ impl ControlCenter {
         self.clear();
         self.bump()
     }
+    /// Current shared observer state only. Compare exact lifecycle identity,
+    /// not just optional or equal visible data: the host may have revoked and
+    /// reconnected between two sync calls without a sampled empty snapshot.
+    pub fn sync_observations(
+        &mut self,
+        book: &super::observations::ObservationBook,
+        now: u64,
+    ) -> Result<Dispatch, ObservationError> {
+        use super::observations::Domain;
+        let Some(session) = book.session_pin() else {
+            self.invalidate()?;
+            return Ok(Dispatch::default());
+        };
+        let Some(state) = book.snapshot() else {
+            self.invalidate()?;
+            return Ok(Dispatch::default());
+        };
+        let network = book.owner_pin(Domain::Network);
+        let bluetooth = book.owner_pin(Domain::Bluetooth);
+        if self.book_session != Some(session) {
+            self.invalidate()?;
+            self.book_session = Some(session);
+        } else {
+            if self.network_owner != network {
+                // Old scheduled scan belongs to the retired owner. If a
+                // fresh confirmed enabled owner now exists and this page is
+                // still shown, observe_state starts a NEW scan interval.
+                self.scan_due = None;
+                self.observed.network = None;
+            }
+            if self.bluetooth_owner != bluetooth {
+                self.bluetooth_pending = None;
+                self.observed.bluetooth = None;
+            }
+        }
+        self.network_owner = network;
+        self.bluetooth_owner = bluetooth;
+        self.observe_state(state.clone(), now)
+    }
+    /// Raw local snapshots remain usable by detached model fixtures, but
+    /// replacing a bound observer with an unscoped snapshot retires its
+    /// previous page, pending controls and lifecycle.
     pub fn observe(&mut self, state: ServiceState, now: u64) -> Result<Dispatch, ObservationError> {
+        if self.book_session.is_some() {
+            self.invalidate()?;
+        }
+        self.observe_state(state, now)
+    }
+    fn observe_state(
+        &mut self,
+        state: ServiceState,
+        now: u64,
+    ) -> Result<Dispatch, ObservationError> {
         if let Err(e) = state.validate() {
             self.invalidate()?;
             return Err(e);

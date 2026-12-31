@@ -27,3 +27,5 @@ pub mod artwork;
 pub mod power_view;
 #[cfg(feature = "gui")]
 mod privacy_view;
+
+pub mod observations;
