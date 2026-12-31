@@ -15,3 +15,5 @@ pub mod launcher;
 pub mod clipboard_history;
 
 pub mod screenshot_ui;
+
+pub mod osd;
