@@ -80,6 +80,13 @@ Copyright 2026 Reion Wong <reionwong@gmail.com>).
 The independent Dock repository's MIT notice is retained in
 `LICENSES/Medusa-MIT.txt`.
 
+Read-only v3 roster validation follows `protocols/lawn-toplevel-task-v1.xml`
+and `src/wayland/protocols/toplevel_task_roster.rs` from lawn-compositor develop
+`5757c9f54384757bef04885754a2164df63c7f91` (protocol Copyright 2026 Lawn contributors,
+BSD-3-Clause; notice retained). The local GPL-3-only adapter validates existing
+one-shot observation events; it does not copy compositor runtime, create a
+Wayland connection or confer native task/launch authority.
+
 
 ## Panel
 
