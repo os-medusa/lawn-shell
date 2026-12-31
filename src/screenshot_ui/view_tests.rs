@@ -161,6 +161,66 @@ fn schematic_drag_emits_one_exact_finished_region_not_capture(cx: &mut TestAppCo
     });
 }
 
+#[gpui::test]
+fn retired_preview_callbacks_cannot_consume_current_drag_or_replace_bounds(
+    cx: &mut TestAppContext,
+) {
+    cx.update(lawn_toolkit::ui::init);
+    let emitted = Rc::new(RefCell::new(Vec::new()));
+    let capture = emitted.clone();
+    let mut ui = CaptureUi::default();
+    assert!(ui.observe_host(synthetic_host([false, false, true, false, false, false])));
+    let (host, visual) = cx.add_window_view(move |_, _| fixture(ui, capture, true));
+    visual.update(|w, cx| w.draw(cx).clear(cx));
+    let old_context = host.update(visual, |h, cx| {
+        let old = h.preview.borrow().context.unwrap();
+        assert!(h.ui.set_timer(Timer::Five));
+        cx.notify();
+        old
+    });
+    visual.update(|w, cx| w.draw(cx).clear(cx));
+    let preview = visual.debug_bounds("capture-selection-preview").unwrap();
+    let start = point(preview.left() + px(8.), preview.top() + px(8.));
+    let end = point(preview.left() + px(80.), preview.top() + px(70.));
+    visual.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+    visual.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::default());
+    visual.update(|w, cx| w.draw(cx).clear(cx));
+    host.update(visual, |h, _| {
+        let mut state = h.preview.borrow_mut();
+        let current = state.context.unwrap();
+        assert_ne!(current, old_context);
+        let bounds = state.bounds.unwrap();
+        let gesture = state.gesture.unwrap();
+        assert_eq!(gesture.ctx, current);
+
+        // Invoke the exact transition used by both release handlers, plus
+        // the measurement callback, with the captured retired context.
+        let displaced = Bounds {
+            origin: point(bounds.origin.x + px(100.), bounds.origin.y),
+            size: bounds.size,
+        };
+        state.record_bounds(old_context, displaced);
+        assert_eq!(state.bounds, Some(bounds));
+        assert!(state.take_gesture(old_context).is_none());
+        assert!(state.take_gesture(old_context).is_none());
+        let retained = state.gesture.unwrap();
+        assert_eq!(retained.ctx, current);
+        assert_eq!(retained.anchor, gesture.anchor);
+        assert_eq!(retained.draft, gesture.draft);
+    });
+    assert!(emitted.borrow().is_empty());
+    visual.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+    let actions = emitted.borrow();
+    assert_eq!(actions.len(), 1);
+    let action = actions.first().unwrap().clone();
+    drop(actions);
+    assert!(matches!(&action.op, UiOp::FinishRegion(r) if r.valid()));
+    host.update(visual, |h, _| {
+        assert!(action.matches(&h.ui));
+        assert!(h.preview.borrow().gesture.is_none());
+    });
+}
+
 #[test]
 fn source_safe_result_status_never_displays_saved_locator_or_name() {
     let mut saved = CaptureUi::default();

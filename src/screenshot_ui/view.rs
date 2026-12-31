@@ -405,6 +405,21 @@ pub struct PreviewState {
     bounds: Option<Bounds<Pixels>>,
     gesture: Option<Gesture>,
 }
+impl PreviewState {
+    fn record_bounds(&mut self, context: PreviewContext, bounds: Bounds<Pixels>) {
+        if self.context == Some(context) {
+            self.bounds = Some(bounds);
+        }
+    }
+
+    // Check before taking: a retired callback must not consume a newer drag.
+    fn take_gesture(&mut self, context: PreviewContext) -> Option<Gesture> {
+        if self.context != Some(context) || self.gesture.is_none_or(|g| g.ctx != context) {
+            return None;
+        }
+        self.gesture.take()
+    }
+}
 fn preview_context(ui: &CaptureUi) -> Option<PreviewContext> {
     let host = ui.host()?;
     Some(PreviewContext {
@@ -510,7 +525,7 @@ pub fn selection_preview(
     let measured = retained.clone();
     preview = preview.child(
         canvas(
-            move |bounds, _, _| measured.borrow_mut().bounds = Some(bounds),
+            move |bounds, _, _| measured.borrow_mut().record_bounds(context, bounds),
             |_, _, _, _| {},
         )
         .absolute()
@@ -571,7 +586,7 @@ pub fn selection_preview(
         })
         .on_mouse_up(MouseButton::Left, move |event, w, cx| {
             let mut s = up.borrow_mut();
-            let Some(g) = s.gesture.take().filter(|g| g.ctx == context) else {
+            let Some(g) = s.take_gesture(context) else {
                 return;
             };
             let Some(p) = s
@@ -588,8 +603,9 @@ pub fn selection_preview(
             }
         })
         .on_mouse_up_out(MouseButton::Left, move |_, w, _| {
-            out.borrow_mut().gesture = None;
-            w.refresh();
+            if out.borrow_mut().take_gesture(context).is_some() {
+                w.refresh();
+            }
         });
     div().child(preview)
 }
