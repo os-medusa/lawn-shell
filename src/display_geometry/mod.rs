@@ -11,3 +11,6 @@ pub use model::{GeometryRead, MAX_DESTINATIONS, MAX_OUTPUTS, MAX_TEXT_BYTES, Out
 pub mod wire;
 
 pub mod mapping;
+
+#[cfg(all(test, feature = "dbus"))]
+mod wire_mapping_tests;

@@ -316,6 +316,18 @@ impl GeometryGate {
         self.retire(Permit::WaitUpdate);
         true
     }
+    /// A recognized signal from the independently verified current source
+    /// could not be decoded. Withdraw local geometry without inventing a
+    /// revision or permitting a retry after a successful source withdrawal.
+    /// Wrong-source or unrelated signals must never reach this method.
+    pub fn malformed_current_hint(&mut self, scope: Scope) -> bool {
+        if self.scope != Some(scope) {
+            return false;
+        }
+        self.reject_current_update();
+        true
+    }
+
     /// Exact current owner invalidation hint, never geometry data.
     pub fn geometry_invalidated(&mut self, scope: Scope, revision: u64) -> bool {
         if self.scope != Some(scope) {
