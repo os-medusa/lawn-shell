@@ -243,6 +243,12 @@ pub struct PanelModel {
     active: bool,
     snapshot: Option<Observation>,
     menu_witness: MenuWitness,
+    // The tray-only cut withdraws the aggregate projection, not the
+    // independently observed menu witness. Move, rather than copy, that
+    // confirmation until the next genuine aggregate observation.
+    menu_after_tray_cut: Option<Menu>,
+    #[cfg(feature = "dbus")]
+    tray_liveness: Option<super::tray_source::TrayLiveness>,
 }
 impl PanelModel {
     pub fn begin(&mut self, session: Session) -> bool {
@@ -255,7 +261,7 @@ impl PanelModel {
         self.session = Some(session);
         self.revision = 0;
         self.active = true;
-        self.snapshot = None;
+        self.clear_snapshot();
         self.menu_witness = MenuWitness::default();
         true
     }
@@ -264,7 +270,7 @@ impl PanelModel {
             return false;
         }
         self.active = false;
-        self.snapshot = None;
+        self.clear_snapshot();
         true
     }
     /// Whole snapshot from shared shell adapter, never a second tray watcher.
@@ -272,14 +278,74 @@ impl PanelModel {
     /// unrelated status/clock/tray rows remain available. Malformed other data
     /// still withdraws the whole projection. A newer aggregate revision cannot
     /// renew a stale menu revision or a retired source incarnation.
+    pub(crate) fn current_session(&self, session: Session) -> bool {
+        self.session == Some(session) && self.active
+    }
+
+    pub(crate) fn accepts(&self, session: Session, revision: u64) -> bool {
+        self.current_session(session) && revision > self.revision
+    }
+
+    /// Only tray evidence was withdrawn. Do not manufacture a new revision
+    /// or let a prior aggregate stamp authorize anything. An independently
+    /// confirmed menu may repeat unchanged in the next genuine observation.
+    pub(crate) fn invalidate_tray_snapshot(&mut self) {
+        if let Some(old) = self.snapshot.take() {
+            self.menu_after_tray_cut = old.menu;
+        }
+        #[cfg(feature = "dbus")]
+        {
+            self.tray_liveness = None;
+        }
+    }
+
+    fn clear_snapshot(&mut self) {
+        self.snapshot = None;
+        self.menu_after_tray_cut = None;
+        #[cfg(feature = "dbus")]
+        {
+            self.tray_liveness = None;
+        }
+    }
+
+    pub(crate) fn stop(&mut self) {
+        self.active = false;
+        self.clear_snapshot();
+    }
+
+    #[cfg(feature = "dbus")]
+    pub(crate) fn set_tray_liveness(&mut self, live: Option<super::tray_source::TrayLiveness>) {
+        self.tray_liveness = live;
+    }
+
+    #[cfg(feature = "dbus")]
+    pub(crate) fn tray_liveness(&self) -> Option<super::tray_source::TrayLiveness> {
+        self.tray_liveness.clone()
+    }
+
+    pub(crate) fn tray_is_live(&self) -> bool {
+        #[cfg(feature = "dbus")]
+        if self
+            .tray_liveness
+            .as_ref()
+            .is_some_and(|live| !live.is_live())
+        {
+            return false;
+        }
+        true
+    }
     pub fn observe(&mut self, session: Session, revision: u64, mut next: Observation) -> bool {
-        if self.session != Some(session) || !self.active || revision <= self.revision {
+        if !self.accepts(session, revision) {
             return false;
         }
         self.revision = revision;
+        let cut_menu = self.menu_after_tray_cut.take();
         let menu_valid = self.menu_witness.observe(
             next.menu.as_ref(),
-            self.snapshot.as_ref().and_then(|s| s.menu.as_ref()),
+            self.snapshot
+                .as_ref()
+                .and_then(|s| s.menu.as_ref())
+                .or(cut_menu.as_ref()),
         );
         if !menu_valid {
             next.menu = None;
@@ -304,7 +370,7 @@ impl PanelModel {
         valid && menu_valid
     }
     pub fn project(&self) -> Option<Projection> {
-        if !self.active {
+        if !self.active || !self.tray_is_live() {
             return None;
         }
         Some(Projection {

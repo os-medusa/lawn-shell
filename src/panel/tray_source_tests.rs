@@ -197,3 +197,49 @@ mod bus {
         });
     }
 }
+
+#[cfg(feature = "dbus-tests")]
+#[test]
+fn superseding_or_retiring_the_actual_read_closes_its_wait() {
+    use futures_lite::future::{block_on, poll_once};
+    use std::pin::pin;
+    block_on(async {
+        let (_peer, bus) = local_fixture::pair().await;
+        let mut source = TraySource::new(bus);
+        let first = source.begin().unwrap();
+        let next = source.begin().unwrap();
+        assert!(first.cancelled.is_closed());
+        assert!(!next.cancelled.is_closed());
+        let old = pin!(first.read());
+        let completed = poll_once(old)
+            .await
+            .expect("closed ticket did not resolve immediately");
+        assert!(completed.sample.is_none());
+        assert!(matches!(source.finish(completed), Err(Superseded)));
+
+        source.retire_scope();
+        assert!(next.cancelled.is_closed());
+        let pending = pin!(next.read());
+        let completed = poll_once(pending)
+            .await
+            .expect("retired scope did not wake pending read");
+        assert!(completed.sample.is_none());
+        assert!(matches!(source.finish(completed), Err(Superseded)));
+
+        let signals = source.subscribe().unwrap().await.unwrap();
+        let reading = source.begin().unwrap();
+        assert!(
+            reading
+                .subscription
+                .as_ref()
+                .is_some_and(|s| !s.is_closed())
+        );
+        drop(signals);
+        assert!(reading.subscription.as_ref().unwrap().is_closed());
+        let read = pin!(reading.read());
+        let result = poll_once(read)
+            .await
+            .expect("dropped subscriber did not stop the read");
+        assert!(result.sample.is_none());
+    });
+}

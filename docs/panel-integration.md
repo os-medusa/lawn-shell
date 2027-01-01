@@ -30,7 +30,7 @@ modules; see panel-calendar.md. Native popup, clock service and locale-
 specific ICU skeleton integration remain unverified.
 
 In native startup the Panel can sample the existing SNI watcher through
-`ShellModules::panel_tray`, on the session bus already supplied by its host.
+`ShellModules::panel_snapshot`, on the session bus already supplied by its host.
 It requests only registration and visual metadata, from the current unique
 owners. It does not register a host, create a watcher, activate items,
 open menus, or migrate the old watcher. A timed-out/failed observation is
@@ -40,6 +40,14 @@ then call `changed` to discard outdated reads on watcher-owner, roster, or
 current-item changes. On a terminal hint, retire the reader rather than
 retrying. No subscription starts until requested by the Panel host. This
 does not establish native input or that a Panel frame was presented.
+
+The local `PanelSnapshot` owner takes the externally observed Session and
+aggregate revision, the non-tray source facts, and exact current tray read.
+It binds immutable matching rows and artwork only to a caller-supplied
+FramePin. Source replacement/accepted invalidation withdraws the preceding
+snapshot and callbacks. This is not the native role/session host or a
+presentation receipt; the host must retire the scope and remove the
+corresponding native surfaces/input on actual role loss.
 
 Tray watcher migration remains [Shell/session-owned](https://github.com/os-medusa/lawn-compositor/issues/24#issuecomment-8254631319).
 On a private fixture bus, keep a client from the target KStatusNotifierItem

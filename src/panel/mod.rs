@@ -27,3 +27,6 @@ pub use hosted_clock_probe::run as run_isolated_clock_smoke;
 
 #[cfg(feature = "dbus")]
 pub mod tray_source;
+
+#[cfg(feature = "gui")]
+pub mod snapshot;

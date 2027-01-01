@@ -22,7 +22,7 @@ use crate::{
         storage::{Application as NotificationApplication, NotificationSettings},
     },
     osd::model::OsdModel,
-    panel::model::PanelModel,
+    panel::{model::PanelModel, snapshot::PanelSnapshot},
     screenshot_ui::model::CaptureUi,
 };
 use gpui::{App, Global};
@@ -83,9 +83,7 @@ pub struct ShellModules {
     screenshot: CaptureUi,
     dock: DockModel,
     dock_coordinator: DockCoordinator,
-    panel: PanelModel,
-    #[cfg(feature = "dbus")]
-    panel_tray: Option<crate::panel::tray_source::TraySource>,
+    panel: PanelSnapshot,
 }
 impl Global for ShellModules {}
 impl ShellModules {
@@ -144,9 +142,7 @@ impl ShellModules {
             screenshot: CaptureUi::default(),
             dock: DockModel::default(),
             dock_coordinator: DockCoordinator::default(),
-            panel: PanelModel::default(),
-            #[cfg(feature = "dbus")]
-            panel_tray: None,
+            panel: PanelSnapshot::default(),
         }
     }
     /// The existing foreground host's single native output observer. It starts
@@ -542,27 +538,21 @@ impl ShellModules {
     pub fn dock(&self) -> &DockModel {
         &self.dock
     }
-    /// Borrow the passive SNI reader only after this host supplied its session
-    /// bus. The Panel host is responsible for invalidating pending reads on loss
-    /// and binding display-only rows to its own current admitted frame.
-    #[cfg(feature = "dbus")]
-    pub fn panel_tray(&mut self) -> Option<&mut crate::panel::tray_source::TraySource> {
-        self.panel_tray.as_mut()
+    /// Existing Panel host must supply its actual current session/role and
+    /// presented-frame observations to this source-only coordinator.
+    pub fn panel_snapshot(&mut self) -> &mut PanelSnapshot {
+        &mut self.panel
     }
     #[cfg(all(feature = "dbus", feature = "native-output-inventory"))]
     pub(crate) fn install_panel_tray(&mut self, bus: zbus::Connection) -> bool {
-        if self.panel_tray.is_some() {
-            return false;
-        }
-        self.panel_tray = Some(crate::panel::tray_source::TraySource::new(bus));
-        true
+        self.panel.install_source(bus)
     }
     #[cfg(all(feature = "dbus", feature = "native-output-inventory"))]
     pub(crate) fn retire_panel_tray(&mut self) {
-        self.panel_tray.take();
+        self.panel.stop();
     }
     pub fn panel(&self) -> &PanelModel {
-        &self.panel
+        self.panel.model()
     }
 }
 #[cfg(all(test, feature = "ui-tests"))]

@@ -45,7 +45,7 @@ struct Asset {
     image: Option<ImageView>,
 }
 impl Asset {
-    fn new(item: Presented) -> Self {
+    fn new(item: &Presented) -> Self {
         let image = item.pixmap.as_ref().and_then(|p| {
             let words: Vec<u32> = p
                 .rgba
@@ -62,8 +62,8 @@ impl Asset {
             (view.status() == ImageStatus::Ready).then_some(view)
         });
         Self {
-            row: item.row,
-            name: item.icon_name,
+            row: item.row.clone(),
+            name: item.icon_name.clone(),
             image,
         }
     }
@@ -118,12 +118,19 @@ fn pixmap_bytes(p: &Pixmap) -> Option<usize> {
 pub struct TrayVisuals {
     high: u64,
     guard: Rc<Cell<Option<FramePin>>>,
+    #[cfg(feature = "dbus")]
+    liveness: Option<super::tray_source::TrayLiveness>,
     rows: Vec<TrayItem>,
     assets: Vec<Asset>,
 }
 impl TrayVisuals {
     fn clear(&mut self) {
         self.guard.set(None);
+        #[cfg(feature = "dbus")]
+        {
+            self.liveness = None;
+        }
+
         for a in &self.assets {
             a.clear();
         }
@@ -144,6 +151,14 @@ impl TrayVisuals {
     /// A newer malformed frame clears all old assets/intent callbacks; an
     /// older frame cannot retire a replacement or resurrect itself.
     pub fn bind(&mut self, model: &PanelModel, pin: FramePin, data: Vec<Presented>) -> bool {
+        self.bind_snapshot(model, pin, &data)
+    }
+    pub(crate) fn bind_snapshot(
+        &mut self,
+        model: &PanelModel,
+        pin: FramePin,
+        data: &[Presented],
+    ) -> bool {
         if pin.serial <= self.high {
             return false;
         }
@@ -162,7 +177,7 @@ impl TrayVisuals {
             return false;
         }
         let mut total = 0usize;
-        for item in &data {
+        for item in data {
             if let Some(pixmap) = &item.pixmap {
                 let Some(bytes) = pixmap_bytes(pixmap) else {
                     return false;
@@ -179,7 +194,11 @@ impl TrayVisuals {
             }
         }
         self.rows = projection.observation.tray;
-        self.assets = data.into_iter().take(MAX_DRAWN).map(Asset::new).collect();
+        self.assets = data.iter().take(MAX_DRAWN).map(Asset::new).collect();
+        #[cfg(feature = "dbus")]
+        {
+            self.liveness = model.tray_liveness();
+        }
         self.guard.set(Some(pin));
         true
     }
@@ -195,6 +214,10 @@ impl TrayVisuals {
         {
             return Vec::new();
         }
+        #[cfg(feature = "dbus")]
+        if self.liveness.as_ref().is_some_and(|live| !live.is_live()) {
+            return Vec::new();
+        }
         // Source panel shows first 32 visible items in reverse trailing order.
         self.assets
             .iter()
@@ -205,6 +228,8 @@ impl TrayVisuals {
                 let id = format!("panel-tray-{}-{}", key.service_epoch, key.binding);
                 let emit = dispatch.clone();
                 let guard = self.guard.clone();
+                #[cfg(feature = "dbus")]
+                let liveness = self.liveness.clone();
                 let button = controls::Button::new(id.clone())
                     .accessibility_label(asset.row.name.clone())
                     .w(px(TRAY_WIDTH))
@@ -216,6 +241,10 @@ impl TrayVisuals {
                     .on_click(move |_, _, cx| {
                         // The same existing local proposal only, not a new native or
                         // D-Bus action. Stale retained callbacks cannot emit.
+                        #[cfg(feature = "dbus")]
+                        if liveness.as_ref().is_some_and(|live| !live.is_live()) {
+                            return;
+                        }
                         if guard.get() == Some(pin) {
                             emit(
                                 Intent {

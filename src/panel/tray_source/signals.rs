@@ -17,15 +17,41 @@ enum Hint {
 }
 pub struct TrayChange {
     source: Arc<()>,
-    lease: std::sync::Weak<()>,
+    lease: std::sync::Weak<SignalLease>,
     hint: Hint,
 }
 pub struct TraySignals {
     retired: async_channel::Receiver<()>,
-    _lease: Arc<()>,
+    lease: Arc<SignalLease>,
     source: Arc<()>,
     bus: Connection,
     events: Pin<Box<dyn Stream<Item = zbus::Result<Message>> + Send>>,
+}
+
+/// Exact subscription lifetime, not a service registration or UI grant.
+pub(super) struct SignalLease {
+    bus: Connection,
+    pub(super) stop: async_channel::Receiver<()>,
+}
+impl SignalLease {
+    fn is_live(&self) -> bool {
+        !self.stop.is_closed() && !self.bus.is_closed()
+    }
+}
+impl Drop for SignalLease {
+    fn drop(&mut self) {
+        self.stop.close();
+    }
+}
+
+/// A passive weak observation of one current subscription. Retained pixels
+/// or callbacks cannot prolong the connection or resume that subscription.
+#[derive(Clone)]
+pub(crate) struct TrayLiveness(std::sync::Weak<SignalLease>);
+impl TrayLiveness {
+    pub(crate) fn is_live(&self) -> bool {
+        self.0.upgrade().is_some_and(|lease| lease.is_live())
+    }
 }
 
 impl TraySource {
@@ -33,15 +59,21 @@ impl TraySource {
     /// future/receiver releases the slot. No bus traffic before it is polled.
     pub fn subscribe(
         &mut self,
-    ) -> Option<impl Future<Output = zbus::Result<TraySignals>> + 'static> {
+    ) -> Option<impl Future<Output = zbus::Result<TraySignals>> + 'static + use<>> {
         if self.signals.upgrade().is_some() || self.bus.is_closed() {
             return None;
         }
-        let lease = Arc::new(());
-        self.signals = Arc::downgrade(&lease);
+        self.invalidate();
+        self.targets = None;
         let source = self.identity.clone();
         let bus = self.bus.clone();
-        let retired = self.retired.clone();
+        let (lifetime, retired) = async_channel::bounded(1);
+        self.signal_lifetime = Some(lifetime);
+        let lease = Arc::new(SignalLease {
+            bus: bus.clone(),
+            stop: retired.clone(),
+        });
+        self.signals = Arc::downgrade(&lease);
         Some(async move {
             futures_lite::future::or(
                 async {
@@ -82,7 +114,7 @@ impl TraySource {
                     ));
                     Ok(TraySignals {
                         retired: retired.clone(),
-                        _lease: lease,
+                        lease,
                         source,
                         bus,
                         events,
@@ -93,10 +125,20 @@ impl TraySource {
         })
     }
 
+    /// Only a resolved, still-current subscription can drive the combined
+    /// Panel observation owner. A dropped/replaced receiver is not current.
+    pub(crate) fn owns_subscription(&self, signals: &TraySignals) -> bool {
+        Arc::ptr_eq(&self.identity, &signals.source)
+            && same_lease(&self.signals, &Arc::downgrade(&signals.lease))
+            && signals.lease.is_live()
+    }
+
     /// Accepted hints supersede in-flight work. Unrelated session-bus churn
     /// neither withdraws a good tray nor interrupts a new item's first read.
     pub fn changed(&mut self, change: TrayChange) -> bool {
-        if !Arc::ptr_eq(&self.identity, &change.source) || !live_lease(&self.signals, &change.lease)
+        if !Arc::ptr_eq(&self.identity, &change.source)
+            || !same_lease(&self.signals, &change.lease)
+            || (!change.terminal() && !TrayLiveness(self.signals.clone()).is_live())
         {
             return false;
         }
@@ -107,7 +149,7 @@ impl TraySource {
             || self
                 .pending
                 .as_ref()
-                .is_some_and(|p| p.lock().is_ok_and(|t| change.hint.affects(&t)))
+                .is_some_and(|p| p.targets.lock().is_ok_and(|t| change.hint.affects(&t)))
             || matches!(&change.hint, Hint::Owner(n) if n == WATCHER)
             || matches!(&change.hint, Hint::Lost)
             || (self.targets.is_none() && matches!(&change.hint, Hint::Roster(_)));
@@ -117,7 +159,7 @@ impl TraySource {
         relevant
     }
 }
-fn live_lease(current: &std::sync::Weak<()>, received: &std::sync::Weak<()>) -> bool {
+fn same_lease<T>(current: &std::sync::Weak<T>, received: &std::sync::Weak<T>) -> bool {
     current.upgrade().is_some() && std::sync::Weak::ptr_eq(current, received)
 }
 impl Hint {
@@ -172,6 +214,9 @@ impl TrayChange {
     }
 }
 impl TraySignals {
+    pub(crate) fn liveness(&self) -> TrayLiveness {
+        TrayLiveness(Arc::downgrade(&self.lease))
+    }
     /// Wait for a hint from this session bus. On error/closed, invalidate and
     /// drop this reader (do not retry in a loop on a disconnected bus).
     pub async fn next(&mut self) -> TrayChange {
@@ -197,9 +242,12 @@ impl TraySignals {
                 break hint;
             }
         };
+        if matches!(hint, Hint::Lost) {
+            self.lease.stop.close();
+        }
         TrayChange {
             source: self.source.clone(),
-            lease: Arc::downgrade(&self._lease),
+            lease: Arc::downgrade(&self.lease),
             hint,
         }
     }
@@ -213,11 +261,11 @@ mod tests {
     fn queued_change_does_not_resurrect_a_dropped_subscription() {
         let owner = Arc::new(());
         let lease = Arc::downgrade(&owner);
-        assert!(live_lease(&lease, &lease));
+        assert!(same_lease(&lease, &lease));
         drop(owner);
-        assert!(!live_lease(&lease, &lease));
+        assert!(!same_lease(&lease, &lease));
         let new = Arc::new(());
-        assert!(!live_lease(&Arc::downgrade(&new), &lease));
+        assert!(!same_lease(&Arc::downgrade(&new), &lease));
     }
 
     #[test]

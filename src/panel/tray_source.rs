@@ -28,6 +28,7 @@ const MAX_ITEM_REPLY: usize = 4 * 1024 * 1024;
 const MAX_BATCH_BYTES: usize = 16 * 1024 * 1024;
 
 mod signals;
+pub(super) use signals::TrayLiveness;
 pub use signals::{TrayChange, TraySignals};
 
 type Properties = HashMap<String, OwnedValue>;
@@ -41,14 +42,22 @@ pub struct TraySource {
     bus: Connection,
     identity: Arc<()>,
     epoch: u64,
-    signals: std::sync::Weak<()>,
+    signals: std::sync::Weak<signals::SignalLease>,
+    signal_lifetime: Option<async_channel::Sender<()>>,
     targets: Option<Targets>,
-    pending: Option<Arc<Mutex<Targets>>>,
+    pending: Option<PendingRead>,
 }
 /// A read is tied to its source and cannot be applied after a later read
 /// or host invalidation. Only display metadata leaves this adapter.
+struct PendingRead {
+    targets: Arc<Mutex<Targets>>,
+    _cancellation: async_channel::Sender<()>,
+}
+
 pub struct TrayRead {
     retired: async_channel::Receiver<()>,
+    cancelled: async_channel::Receiver<()>,
+    subscription: Option<async_channel::Receiver<()>>,
     bus: Connection,
     identity: Arc<()>,
     epoch: u64,
@@ -65,6 +74,7 @@ struct Sample {
     rows: Vec<Presented>,
 }
 pub struct TrayResult {
+    subscription: Option<async_channel::Receiver<()>>,
     identity: Arc<()>,
     epoch: u64,
     sample: Option<Sample>,
@@ -83,6 +93,7 @@ impl TraySource {
             identity: Arc::new(()),
             epoch: 0,
             signals: Default::default(),
+            signal_lifetime: None,
             targets: None,
             pending: None,
         }
@@ -93,9 +104,15 @@ impl TraySource {
             return None;
         }
         let targets = Arc::new(Mutex::new(Targets::default()));
-        self.pending = Some(targets.clone());
+        let (cancellation, cancelled) = async_channel::bounded(1);
+        self.pending = Some(PendingRead {
+            targets: targets.clone(),
+            _cancellation: cancellation,
+        });
         Some(TrayRead {
             retired: self.retired.clone(),
+            cancelled,
+            subscription: self.signals.upgrade().map(|s| s.stop.clone()),
             targets,
             bus: self.bus.clone(),
             identity: self.identity.clone(),
@@ -107,6 +124,14 @@ impl TraySource {
         self.epoch = self.epoch.saturating_add(1);
         self.pending = None;
     }
+    /// Scope replacement/loss invalidates in-flight reads and the exact
+    /// subscription. The same source may later serve another admitted scope.
+    pub(crate) fn retire_scope(&mut self) {
+        self.invalidate();
+        self.targets = None;
+        self.signals = Default::default();
+        self.signal_lifetime.take();
+    }
     /// No actions or item addresses are exported. None means withhold/clear
     /// the tray; an absent watcher is not a known empty tray.
     pub fn finish(&mut self, result: TrayResult) -> Result<Option<Vec<Presented>>, Superseded> {
@@ -114,7 +139,9 @@ impl TraySource {
             return Err(Superseded);
         }
         self.pending = None;
-        let sample = result.sample.filter(|_| !self.bus.is_closed());
+        let sample = result.sample.filter(|_| {
+            !self.bus.is_closed() && result.subscription.as_ref().is_none_or(|s| !s.is_closed())
+        });
         let (targets, rows) = sample.map(|s| (s.targets, s.rows)).unzip();
         self.targets = targets;
         Ok(rows)
@@ -122,11 +149,35 @@ impl TraySource {
 }
 impl TrayRead {
     pub async fn read(self) -> TrayResult {
+        // None of these clocks or cancellation sources issues another read.
+        // Cancelling a consumed or superseded ticket closes its own receiver,
+        // while source/signal-scope replacement and transport loss also wake it.
+        let cancel = async {
+            futures_lite::future::or(
+                async {
+                    let _ = self.retired.recv().await;
+                },
+                futures_lite::future::or(
+                    async {
+                        let _ = self.cancelled.recv().await;
+                    },
+                    futures_lite::future::or(
+                        async {
+                            if let Some(stop) = &self.subscription {
+                                let _ = stop.recv().await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        },
+                        self.bus.closed(),
+                    ),
+                ),
+            )
+            .await;
+            None
+        };
         let sample = futures_lite::future::or(
-            async {
-                let _ = self.retired.recv().await;
-                None
-            },
+            cancel,
             futures_lite::future::or(snapshot(&self.bus, self.epoch, &self.targets), async {
                 async_io::Timer::after(Duration::from_secs(3)).await;
                 None
@@ -134,6 +185,7 @@ impl TrayRead {
         )
         .await;
         TrayResult {
+            subscription: self.subscription,
             identity: self.identity,
             epoch: self.epoch,
             sample,
@@ -349,6 +401,50 @@ async fn snapshot(bus: &Connection, epoch: u64, reading: &Mutex<Targets>) -> Opt
         },
         rows,
     })
+}
+
+/// In-memory peer fixture: no real session bus, names, watcher or host
+/// actions. Inject only test visual data into the exact already-issued read.
+#[cfg(all(test, feature = "dbus-tests"))]
+pub(super) mod local_fixture {
+    use super::*;
+    use zbus::{
+        Guid,
+        connection::{Builder, socket::Channel},
+    };
+
+    pub async fn pair() -> (Connection, Connection) {
+        let (a, b) = Channel::pair();
+        let guid = Guid::generate();
+        let peer = Builder::authenticated_socket(a, guid.clone())
+            .unwrap()
+            .p2p()
+            .unique_name(":1.70")
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let client = Builder::authenticated_socket(b, guid)
+            .unwrap()
+            .p2p()
+            .unique_name(":1.71")
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        (peer, client)
+    }
+    pub fn visual_sample(read: TrayRead, rows: Vec<Presented>) -> TrayResult {
+        TrayResult {
+            subscription: read.subscription,
+            identity: read.identity,
+            epoch: read.epoch,
+            sample: Some(Sample {
+                targets: Targets::default(),
+                rows,
+            }),
+        }
+    }
 }
 
 #[cfg(test)]
