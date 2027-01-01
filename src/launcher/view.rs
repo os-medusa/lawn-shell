@@ -23,7 +23,7 @@ use super::{
         Frame as SearchFrame, Outcome as SearchOutcome, Scope as SearchScope,
         Ticket as SearchTicket,
     },
-    wheel::{Frame as WheelFrame, PointerEnd, RootSwipe, WheelDelta, WheelGate},
+    wheel::{Frame as WheelFrame, PointerEnd, PageSwipe, WheelDelta, WheelGate},
 };
 use crate::application_icons::{self, DisplayIcons};
 use gpui::{
@@ -274,11 +274,30 @@ fn icon_marker(grid: PaintGrid, index: usize) -> impl IntoElement {
 /// One completed local render's measured blank-background hit regions.
 /// This is not a compositor input/presentation receipt.
 #[derive(Clone, PartialEq)]
+enum BlankSurface {
+    Root,
+    Folder {
+        id: String,
+        geometry: FolderGeometry,
+    },
+}
+impl BlankSurface {
+    fn matches_scope(&self, scope: &MenuScope) -> bool {
+        match (self, scope) {
+            (Self::Root, MenuScope::Root) => true,
+            (Self::Folder { id, .. }, MenuScope::Folder(current)) => id == current,
+            _ => false,
+        }
+    }
+}
+#[derive(Clone, PartialEq)]
 struct BlankFrame {
     pin: ViewPin,
     style: Style,
     metrics: Metrics,
+    surface: BlankSurface,
     root: Bounds<Pixels>,
+    zone: Bounds<Pixels>,
     blocked: Vec<Bounds<Pixels>>,
 }
 impl BlankFrame {
@@ -296,20 +315,24 @@ impl BlankFrame {
             && point.y < bounds.bottom()
     }
     fn inside(&self, point: Point<Pixels>) -> bool {
-        Self::contains(&self.root, point)
+        Self::contains(&self.root, point) && Self::contains(&self.zone, point)
     }
     fn local_x(&self, point: Point<Pixels>) -> f64 {
-        f64::from(f32::from(point.x - self.root.left()))
+        f64::from(f32::from(point.x - self.zone.left()))
     }
 }
 struct BlankPaint {
     pin: ViewPin,
     style: Style,
     metrics: Metrics,
+    surface: BlankSurface,
     root: Cell<Option<Bounds<Pixels>>>,
     search: Cell<Option<Bounds<Pixels>>>,
     search_field: Cell<Option<Bounds<Pixels>>>,
     indicator: Cell<Option<Bounds<Pixels>>>,
+    folder_panel: Cell<Option<Bounds<Pixels>>>,
+    folder_title: Cell<Option<Bounds<Pixels>>>,
+    folder_dots: RefCell<Vec<Option<Bounds<Pixels>>>>,
     tiles: PaintGrid,
 }
 impl BlankPaint {
@@ -329,16 +352,38 @@ impl BlankPaint {
             return None;
         }
         let mut blocked = Vec::new();
-        // Search is rendered even on degenerate fullscreen layouts. Never
-        // infer blank space when its interactive bounds are unavailable.
-        if self.metrics.search_row.is_empty() {
-            return None;
-        }
-        blocked.push(self.search.get()?);
-        blocked.push(self.search_field.get()?);
-        if !self.metrics.indicator_row.is_empty() {
-            blocked.push(self.indicator.get()?);
-        }
+        let zone = match &self.surface {
+            BlankSurface::Root => {
+                // Search is rendered even on degenerate fullscreen layouts.
+                // Never infer blank when interactive bounds are unavailable.
+                if self.metrics.search_row.is_empty() {
+                    return None;
+                }
+                blocked.push(self.search.get()?);
+                blocked.push(self.search_field.get()?);
+                if !self.metrics.indicator_row.is_empty() {
+                    blocked.push(self.indicator.get()?);
+                }
+                root
+            }
+            BlankSurface::Folder { geometry, .. } => {
+                let panel = self.folder_panel.get()?;
+                let expected = box_rect(geometry.panel);
+                if !valid(&panel)
+                    || panel.left() != root.left() + px(expected.x as f32)
+                    || panel.top() != root.top() + px(expected.y as f32)
+                    || panel.size.width != px(expected.w as f32)
+                    || panel.size.height != px(expected.h as f32)
+                {
+                    return None;
+                }
+                blocked.push(self.folder_title.get()?);
+                for dot in self.folder_dots.borrow().iter() {
+                    blocked.push((*dot)?);
+                }
+                panel
+            }
+        };
         for tile in &self.tiles.borrow().tiles {
             blocked.push(tile.slot?);
         }
@@ -349,7 +394,9 @@ impl BlankPaint {
             pin: self.pin,
             style: self.style,
             metrics: self.metrics.clone(),
+            surface: self.surface.clone(),
             root,
+            zone,
             blocked,
         })
     }
@@ -357,7 +404,7 @@ impl BlankPaint {
 struct BlankPress {
     frame: BlankFrame,
     start: Point<Pixels>,
-    swipe: Option<RootSwipe>,
+    swipe: Option<PageSwipe>,
 }
 impl BlankPress {
     fn matches_click(&self, frame: &BlankFrame, point: Point<Pixels>) -> bool {
@@ -373,6 +420,9 @@ enum BlankZone {
     SearchRow,
     SearchField,
     Indicator,
+    FolderPanel,
+    FolderTitle,
+    FolderDot(usize),
 }
 fn blank_zone(paint: Rc<BlankPaint>, zone: BlankZone) -> impl IntoElement {
     gpui::canvas(
@@ -381,6 +431,13 @@ fn blank_zone(paint: Rc<BlankPaint>, zone: BlankZone) -> impl IntoElement {
             BlankZone::SearchRow => paint.search.set(Some(bounds)),
             BlankZone::SearchField => paint.search_field.set(Some(bounds)),
             BlankZone::Indicator => paint.indicator.set(Some(bounds)),
+            BlankZone::FolderPanel => paint.folder_panel.set(Some(bounds)),
+            BlankZone::FolderTitle => paint.folder_title.set(Some(bounds)),
+            BlankZone::FolderDot(index) => {
+                if let Some(dot) = paint.folder_dots.borrow_mut().get_mut(index) {
+                    *dot = Some(bounds);
+                }
+            }
         },
     )
     .absolute()
@@ -927,26 +984,44 @@ impl LauncherView {
     }
 }
 impl LauncherView {
-    fn blank_eligible(&self, w: &Window, cx: &App) -> bool {
+    fn blank_surface(&self, metrics: &Metrics, w: &Window, cx: &App) -> Option<BlankSurface> {
         let s = &self.snapshot;
-        matches!(s.style, Style::Fullscreen(_))
-            && s.pin.context.authority != 0
-            && s.pin.context.session != 0
-            && s.pin.context.output != 0
-            && s.pin.context_revision != 0
-            && s.pin.catalog != 0
-            && s.pin.frame != 0
-            && s.folder.is_none()
-            && s.menu.is_none()
-            && s.rename.is_none()
-            && !s.search_dragging
-            && !cx.has_active_drag()
-            && !self.search.read(cx).is_composing()
+        if s.pin.context.authority == 0
+            || s.pin.context.session == 0
+            || s.pin.context.output == 0
+            || s.pin.context_revision == 0
+            || s.pin.catalog == 0
+            || s.pin.frame == 0
+            || s.menu.is_some()
+            || s.rename.is_some()
+            || s.search_dragging
+            || cx.has_active_drag()
+            || self.search.read(cx).is_composing()
+            || self.search_pending.is_some()
+            || self.wheel.has_pending()
+        {
+            return None;
+        }
+        if s.folder.is_some() {
+            let (folder, row) = s.folder_projection()?;
+            let geometry = folder_geometry(metrics, row.children.len(), w, cx);
+            let wheel = self.wheel_frame(metrics, w, cx)?;
+            if geometry.pages < 2
+                || !self.wheel.matches_current(&wheel)
+                || !matches!(&wheel.scope, MenuScope::Folder(id) if id == &folder.id)
+            {
+                return None;
+            }
+            return Some(BlankSurface::Folder {
+                id: folder.id.clone(),
+                geometry,
+            });
+        }
+        (matches!(s.style, Style::Fullscreen(_))
             && super::model::normalize_query(self.search.read(cx).value().as_str()) == s.query
-            && self.search_pending.is_none()
-            && !self.wheel.has_pending()
             && self.current_search_frame(w).is_some()
-            && self.search_results_current(w, cx)
+            && self.search_results_current(w, cx))
+        .then_some(BlankSurface::Root)
     }
 
     fn prepare_blank(
@@ -956,11 +1031,11 @@ impl LauncherView {
         w: &Window,
         cx: &App,
     ) -> Option<Rc<BlankPaint>> {
-        if !self.blank_eligible(w, cx) {
+        let Some(surface) = self.blank_surface(metrics, w, cx) else {
             self.blank_paint = None;
             self.blank_press = None;
             return None;
-        }
+        };
         // A redraw can preserve a held press only if the previous completed
         // paint still matches it. A→B→A geometry must not revive the press.
         if self.blank_press.as_ref().is_some_and(|press| {
@@ -972,6 +1047,7 @@ impl LauncherView {
                 || press.frame.pin != self.snapshot.pin
                 || press.frame.style != self.snapshot.style
                 || &press.frame.metrics != metrics
+                || press.frame.surface != surface
         }) {
             self.blank_press = None;
         }
@@ -979,10 +1055,14 @@ impl LauncherView {
             pin: self.snapshot.pin,
             style: self.snapshot.style,
             metrics: metrics.clone(),
+            surface,
             root: Cell::new(None),
             search: Cell::new(None),
             search_field: Cell::new(None),
             indicator: Cell::new(None),
+            folder_panel: Cell::new(None),
+            folder_title: Cell::new(None),
+            folder_dots: RefCell::new(Vec::new()),
             tiles,
         });
         self.blank_paint = Some(paint.clone());
@@ -997,10 +1077,10 @@ impl LauncherView {
 
     fn blank_frame(&self, paint: &Rc<BlankPaint>, w: &Window, cx: &App) -> Option<BlankFrame> {
         if !self.current_blank_paint(paint)
-            || !self.blank_eligible(w, cx)
             || self.snapshot.pin != paint.pin
             || self.snapshot.style != paint.style
             || self.metrics(w) != paint.metrics
+            || self.blank_surface(&paint.metrics, w, cx).as_ref() != Some(&paint.surface)
         {
             return None;
         }
@@ -1027,13 +1107,19 @@ impl LauncherView {
         else {
             return false;
         };
-        let swipe = self.wheel_frame(&paint.metrics, w, cx).and_then(|wheel| {
-            self.wheel.begin_pointer(
-                &wheel,
-                frame.local_x(event.position),
-                cx.background_executor().now(),
-            )
-        });
+        let swipe = self
+            .wheel_frame(&paint.metrics, w, cx)
+            .filter(|wheel| frame.surface.matches_scope(&wheel.scope))
+            .and_then(|wheel| {
+                self.wheel.begin_pointer(
+                    &wheel,
+                    frame.local_x(event.position),
+                    cx.background_executor().now(),
+                )
+            });
+        if matches!(&frame.surface, BlankSurface::Folder { .. }) && swipe.is_none() {
+            return false;
+        }
         self.blank_press = Some(BlankPress {
             frame,
             start: event.position,
@@ -1076,7 +1162,7 @@ impl LauncherView {
             false
         };
         // A click remains strictly blank. A genuine threshold-crossing swipe
-        // owns pointer movement inside this exact root, including over tiles.
+        // owns pointer movement inside this exact surface, including over tiles.
         if moving || press.matches_click(&frame, event.position) {
             self.blank_press = Some(press);
             return moving;
@@ -1102,8 +1188,8 @@ impl LauncherView {
         if press.frame != frame || !frame.inside(event.position) {
             return None;
         }
-        let dismiss = || BlankRelease {
-            intent: Some(Intent {
+        let click = || BlankRelease {
+            intent: matches!(&frame.surface, BlankSurface::Root).then_some(Intent {
                 pin: frame.pin,
                 operation: Op::DismissLauncher,
             }),
@@ -1115,17 +1201,39 @@ impl LauncherView {
                 cx.background_executor().now(),
             ) {
                 PointerEnd::Ignored => None,
-                PointerEnd::Click => press.matches_click(&frame, event.position).then(dismiss),
+                PointerEnd::Click => press.matches_click(&frame, event.position).then(click),
                 PointerEnd::Settled(target) => Some(BlankRelease {
                     intent: target.map(|target| Intent {
                         pin: target.pin,
-                        operation: Op::Page(target.page),
+                        operation: match target.scope {
+                            MenuScope::Root => Op::Page(target.page),
+                            MenuScope::Folder(folder) => Op::FolderPage {
+                                folder,
+                                page: target.page,
+                            },
+                        },
                     }),
                 }),
             }
         } else {
-            press.matches_click(&frame, event.position).then(dismiss)
+            press.matches_click(&frame, event.position).then(click)
         }
+    }
+
+    fn bind_blank_capture(
+        mut root: Div,
+        blank: Option<&Rc<BlankPaint>>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        if let Some(paint) = blank {
+            let key_paint = paint.clone();
+            root = root
+                .child(blank_capture(paint.clone(), cx.weak_entity()))
+                .capture_key_down(cx.listener(move |view, _: &gpui::KeyDownEvent, _, _| {
+                    view.cancel_blank(&key_paint);
+                }));
+        }
+        root
     }
 
     fn cancel_blank(&mut self, paint: &Rc<BlankPaint>) {
@@ -1896,7 +2004,7 @@ impl LauncherView {
     fn render_menu(&self, m: &Metrics, w: &mut Window, cx: &App) -> Div {
         let s = &self.snapshot;
         let root = if s.folder.is_some() {
-            self.render_folder(m, w, cx, false)
+            self.render_folder(m, w, cx, false, None)
         } else {
             self.inert_root(m, w, cx)
         };
@@ -2004,7 +2112,14 @@ impl LauncherView {
     }
 }
 impl LauncherView {
-    fn render_folder(&self, m: &Metrics, window: &mut Window, cx: &App, interactive: bool) -> Div {
+    fn render_folder(
+        &self,
+        m: &Metrics,
+        window: &mut Window,
+        cx: &App,
+        interactive: bool,
+        blank: Option<&Rc<BlankPaint>>,
+    ) -> Div {
         let s = &self.snapshot;
         let theme = Theme::current(cx);
         let mut root = div()
@@ -2092,7 +2207,7 @@ impl LauncherView {
             .drag_bridge
             .as_ref()
             .filter(|_| interactive && s.query.is_empty() && s.category == super::model::ALL);
-        let painted = PaintGrid::default();
+        let painted = blank.map_or_else(PaintGrid::default, |paint| paint.tiles.clone());
         let grid_rect = BoxF::new(
             g.grid.x - g.panel.x,
             g.grid.y - g.panel.y,
@@ -2106,6 +2221,9 @@ impl LauncherView {
             .rounded(px((f64::from(m.icon_size) * 0.3).round() as f32))
             .bg(gpui::Rgba::from(theme.second_background))
             .debug_selector(|| "launcher-folder-panel".into());
+        if let Some(paint) = blank {
+            panel = panel.child(blank_zone(paint.clone(), BlankZone::FolderPanel));
+        }
         if drag_bridge.is_some() {
             panel =
                 panel.child(place(div(), box_rect(grid_rect)).child(grid_marker(painted.clone())));
@@ -2203,7 +2321,7 @@ impl LauncherView {
             let mut wrapper = place(div(), box_rect(rect))
                 .debug_selector(move || format!("launcher-folder-leaf-{id}"))
                 .child(tile);
-            if drag_bridge.is_some() {
+            if drag_bridge.is_some() || blank.is_some() {
                 wrapper = wrapper.child(slot_marker(painted.clone(), drag_index));
             }
             panel = panel.child(wrapper);
@@ -2211,31 +2329,33 @@ impl LauncherView {
         let folder_id = f.id.clone();
         let rename_emit = self.dispatch.clone();
         let title_can_rename = interactive && s.query.is_empty() && s.category == super::model::ALL;
-        overlay = overlay.child(panel).child(
-            place(div(), box_rect(g.title))
-                .id("launcher-folder-title")
-                .occlude()
-                .flex()
-                .items_center()
-                .justify_center()
-                .debug_selector(|| "launcher-folder-title".into())
-                .child({
-                    let mut title = Label::new(clip(&row.name, 512));
-                    title.set_font_size(f64::from(folder::name_font(m)));
-                    title.element(window, cx)
-                })
-                .on_click(move |_, _, cx| {
-                    if title_can_rename && !cx.has_active_drag() {
-                        rename_emit(
-                            Intent {
-                                pin,
-                                operation: Op::RequestRename(folder_id.clone()),
-                            },
-                            cx,
-                        );
-                    }
-                }),
-        );
+        let mut title = place(div(), box_rect(g.title))
+            .id("launcher-folder-title")
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .debug_selector(|| "launcher-folder-title".into())
+            .child({
+                let mut title = Label::new(clip(&row.name, 512));
+                title.set_font_size(f64::from(folder::name_font(m)));
+                title.element(window, cx)
+            })
+            .on_click(move |_, _, cx| {
+                if title_can_rename && !cx.has_active_drag() {
+                    rename_emit(
+                        Intent {
+                            pin,
+                            operation: Op::RequestRename(folder_id.clone()),
+                        },
+                        cx,
+                    );
+                }
+            });
+        if let Some(paint) = blank {
+            title = title.child(blank_zone(paint.clone(), BlankZone::FolderTitle));
+        }
+        overlay = overlay.child(panel).child(title);
 
         if g.pages > 1 {
             let indicator_geometry =
@@ -2253,40 +2373,48 @@ impl LauncherView {
                     indicator_geometry.dot + indicator_geometry.spacing,
                     g.indicator.h,
                 );
-                overlay = overlay.child(
-                    place(div(), box_rect(hit)).child(
-                        controls::Button::new(format!("launcher-folder-page-{index}"))
-                            .disabled(!interactive)
-                            .size_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .aria_selected(index == page)
-                            .accessibility_label(format!("Folder page {}", index + 1))
-                            .child(
-                                div()
-                                    .size(px(indicator_geometry.dot as f32))
-                                    .rounded_full()
-                                    .bg(gpui::Rgba::from(if index == page {
-                                        theme.highlight
-                                    } else {
-                                        theme.disabled_text
-                                    })),
-                            )
-                            .on_click(move |_, _, cx| {
-                                emit(
-                                    Intent {
-                                        pin,
-                                        operation: Op::FolderPage {
-                                            folder: folder_id.clone(),
-                                            page: index,
-                                        },
+                let mut dot = place(div(), box_rect(hit)).child(
+                    controls::Button::new(format!("launcher-folder-page-{index}"))
+                        .disabled(!interactive)
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .aria_selected(index == page)
+                        .accessibility_label(format!("Folder page {}", index + 1))
+                        .child(
+                            div()
+                                .size(px(indicator_geometry.dot as f32))
+                                .rounded_full()
+                                .bg(gpui::Rgba::from(if index == page {
+                                    theme.highlight
+                                } else {
+                                    theme.disabled_text
+                                })),
+                        )
+                        .on_click(move |_, _, cx| {
+                            emit(
+                                Intent {
+                                    pin,
+                                    operation: Op::FolderPage {
+                                        folder: folder_id.clone(),
+                                        page: index,
                                     },
-                                    cx,
-                                )
-                            }),
-                    ),
+                                },
+                                cx,
+                            )
+                        }),
                 );
+                if let Some(paint) = blank {
+                    let index = {
+                        let mut dots = paint.folder_dots.borrow_mut();
+                        let index = dots.len();
+                        dots.push(None);
+                        index
+                    };
+                    dot = dot.child(blank_zone(paint.clone(), BlankZone::FolderDot(index)));
+                }
+                overlay = overlay.child(dot);
             }
         }
         bind_drag_grid(
@@ -2302,7 +2430,7 @@ impl LauncherView {
     fn render_rename(&self, m: &Metrics, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let s = &self.snapshot;
         let root = if s.folder.is_some() {
-            self.render_folder(m, w, cx, false)
+            self.render_folder(m, w, cx, false, None)
         } else {
             self.inert_root(m, w, cx)
         };
@@ -2685,10 +2813,10 @@ impl LauncherView {
             if view.snapshot.pin != pin {
                 return;
             }
-            // A retained callback for old fullscreen paint must not cancel or
-            // supersede a newer background gesture, even with the same pin.
-            if frame.scope == MenuScope::Root
-                && matches!(view.snapshot.style, Style::Fullscreen(_))
+            // A retained callback for old fullscreen/folder paint must not
+            // cancel a newer background gesture, even with the same pin.
+            if (matches!(frame.scope, MenuScope::Folder(_))
+                || matches!(view.snapshot.style, Style::Fullscreen(_)))
                 && match (&pointer_paint, &view.blank_paint) {
                     (Some(old), Some(current)) => !Rc::ptr_eq(old, current),
                     (None, None) => false,
@@ -2771,24 +2899,21 @@ impl Render for LauncherView {
             return self.render_menu(&m, window, cx).track_focus(&self.focus);
         }
         if self.snapshot.folder.is_some() {
-            let root = self.render_folder(&m, window, cx, true);
+            let root = self.render_folder(&m, window, cx, true, blank.as_ref());
+            let root = Self::bind_blank_capture(root, blank.as_ref(), cx);
             return self.bind_navigation(root, wheel_frame, window, cx);
         }
 
         let s = &self.snapshot;
         let theme = Theme::current(cx);
-        let mut root = div()
-            .size_full()
-            .relative()
-            .bg(gpui::Rgba::from(theme.background));
-        if let Some(paint) = blank.as_ref() {
-            let key_paint = paint.clone();
-            root = root
-                .child(blank_capture(paint.clone(), cx.weak_entity()))
-                .capture_key_down(cx.listener(move |view, _: &gpui::KeyDownEvent, _, _| {
-                    view.cancel_blank(&key_paint);
-                }));
-        }
+        let mut root = Self::bind_blank_capture(
+            div()
+                .size_full()
+                .relative()
+                .bg(gpui::Rgba::from(theme.background)),
+            blank.as_ref(),
+            cx,
+        );
         if matches!(s.style, Style::Classic) {
             let menu_emit = self.dispatch.clone();
             let menu_pin = s.pin;
@@ -3271,10 +3396,14 @@ mod tests {
                 pin: paint.pin,
                 style: paint.style,
                 metrics,
+                surface: paint.surface.clone(),
                 root: Cell::new(paint.root.get()),
                 search: Cell::new(paint.search.get()),
                 search_field: Cell::new(paint.search_field.get()),
                 indicator: Cell::new(paint.indicator.get()),
+                folder_panel: Cell::new(None),
+                folder_title: Cell::new(None),
+                folder_dots: RefCell::new(Vec::new()),
                 tiles: paint.tiles.clone(),
             };
             assert!(degenerate.frame().is_none());
@@ -3589,6 +3718,265 @@ mod tests {
                 operation: Op::DismissLauncher,
             }]
         );
+    }
+
+    fn exercise_folder_panel_swipe(cx: &mut TestAppContext, style: Style) {
+        use std::time::Duration;
+        cx.update(lawn_toolkit::ui::init);
+        let mut model = Model::new(Layout::default());
+        model.reconcile(
+            (0..37)
+                .map(|i| InstalledApp {
+                    id: format!("fixture-{i:02}"),
+                    name: format!("Fixture {i:02}"),
+                    ..Default::default()
+                })
+                .collect(),
+        );
+        let folder = model.create_folder("fixture-00", "Many").unwrap();
+        for i in 1..36 {
+            assert!(model.move_to_folder(&format!("fixture-{i:02}"), &folder));
+        }
+        let single = model.create_folder("fixture-36", "Single").unwrap();
+        let pin = ViewPin {
+            context: ContextPin {
+                authority: 1,
+                session: 2,
+                output: 3,
+            },
+            context_revision: 4,
+            catalog: 5,
+            frame: 6,
+        };
+        let boot = ViewPin { frame: 5, ..pin };
+        let snapshot = Snapshot::from_model(boot, style, &model, 0, None, true)
+            .with_folder(folder.clone(), 0, None);
+        let emitted = Rc::new(RefCell::new(Vec::new()));
+        let capture = emitted.clone();
+        let (host, visual) = cx.add_window_view(move |w, cx| {
+            LauncherView::new(
+                snapshot,
+                Rc::new(move |event, _| capture.borrow_mut().push(event)),
+                w,
+                cx,
+            )
+        });
+        // Actual initial window and subsequent resize are different frames.
+        visual.simulate_resize(gpui::size(px(1000.), px(600.)));
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        let snapshot = Snapshot::from_model(pin, style, &model, 0, None, true)
+            .with_folder(folder.clone(), 0, None);
+        visual.update(|w, cx| host.update(cx, |v, cx| v.replace_snapshot(snapshot, w, cx)));
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        let executor = visual.update(|_, cx| cx.background_executor().clone());
+        let (left, right, leaf, title, dot, outside) = visual.update(|w, cx| {
+            let view = host.read(cx);
+            let wheel = view.wheel_frame(&view.metrics(w), w, cx).unwrap();
+            assert_eq!(wheel.scope, MenuScope::Folder(folder.clone()));
+            assert!(wheel.pages > 1);
+            assert!(view.wheel.matches_current(&wheel));
+            let paint = view.blank_paint.as_ref().unwrap();
+            let frame = paint.frame().unwrap();
+            assert!(frame.surface.matches_scope(&wheel.scope));
+            let panel = paint.folder_panel.get().unwrap();
+            let y = panel.top() + px(2.);
+            let left = point(panel.left() + panel.size.width / 4., y);
+            let right = point(panel.right() - panel.size.width / 4., y);
+            assert!(frame.hit(left));
+            assert!(frame.hit(right));
+            let center = |b: Bounds<Pixels>| {
+                point(b.left() + b.size.width / 2., b.top() + b.size.height / 2.)
+            };
+            let leaf = center(paint.tiles.borrow().tiles[0].slot.unwrap());
+            let title = center(paint.folder_title.get().unwrap());
+            let dot = center(paint.folder_dots.borrow()[1].unwrap());
+            assert!(!frame.hit(leaf));
+            assert!(!frame.hit(title));
+            assert!(!frame.hit(dot));
+            let outside = point(frame.root.left() + px(2.), frame.root.top() + px(2.));
+            assert!(!frame.inside(outside));
+            (left, right, leaf, title, dot, outside)
+        });
+        let no_mod = Modifiers::default();
+        visual.simulate_click(left, no_mod);
+        assert!(emitted.borrow().is_empty()); // Panel click never dismisses.
+        visual.simulate_click(leaf, no_mod);
+        assert_eq!(
+            emitted.borrow().last(),
+            Some(&Intent {
+                pin,
+                operation: Op::FolderLaunch {
+                    folder: folder.clone(),
+                    app: "fixture-00".into(),
+                },
+            })
+        );
+        visual.simulate_click(title, no_mod);
+        assert_eq!(
+            emitted.borrow().last(),
+            Some(&Intent {
+                pin,
+                operation: Op::RequestRename(folder.clone()),
+            })
+        );
+        visual.simulate_click(dot, no_mod);
+        assert_eq!(
+            emitted.borrow().last(),
+            Some(&Intent {
+                pin,
+                operation: Op::FolderPage {
+                    folder: folder.clone(),
+                    page: 1,
+                },
+            })
+        );
+        visual.simulate_click(outside, no_mod);
+        assert_eq!(
+            emitted.borrow().last(),
+            Some(&Intent {
+                pin,
+                operation: Op::CloseFolder(folder.clone()),
+            })
+        );
+        emitted.borrow_mut().clear();
+
+        // No input over a leaf/title/indicator can own the blank-panel swipe.
+        for start in [leaf, title, dot] {
+            visual.simulate_mouse_down(start, MouseButton::Left, no_mod);
+            assert!(visual.update(|_, cx| host.read(cx).blank_press.is_none()));
+            visual.simulate_mouse_move(left, MouseButton::Left, no_mod);
+            visual.simulate_mouse_up(left, MouseButton::Left, no_mod);
+        }
+        assert!(emitted.borrow().is_empty());
+
+        visual.simulate_mouse_down(right, MouseButton::Left, no_mod);
+        visual.simulate_mouse_move(point(right.x - px(20.), right.y), MouseButton::Left, no_mod);
+        visual.simulate_mouse_move(outside, MouseButton::Left, no_mod);
+        visual.simulate_mouse_up(outside, MouseButton::Left, no_mod);
+        assert!(emitted.borrow().is_empty());
+
+        fn flick(
+            visual: &mut gpui::VisualTestContext,
+            executor: &gpui::BackgroundExecutor,
+            host: &Entity<LauncherView>,
+            from: Point<Pixels>,
+            to: Point<Pixels>,
+            admitted: bool,
+        ) {
+            let no_mod = Modifiers::default();
+            visual.simulate_mouse_down(from, MouseButton::Left, no_mod);
+            assert_eq!(
+                visual.update(|_, cx| {
+                    host.read(cx)
+                        .blank_press
+                        .as_ref()
+                        .is_some_and(|press| press.swipe.is_some())
+                }),
+                admitted
+            );
+            executor.advance_clock(Duration::from_millis(10));
+            let first = point(from.x + (to.x - from.x) / 10., from.y);
+            visual.simulate_mouse_move(first, MouseButton::Left, no_mod);
+            executor.advance_clock(Duration::from_millis(10));
+            visual.simulate_mouse_move(to, MouseButton::Left, no_mod);
+            executor.advance_clock(Duration::from_millis(10));
+            visual.simulate_mouse_up(to, MouseButton::Left, no_mod);
+        }
+        flick(visual, &executor, &host, right, left, true);
+        assert_eq!(
+            &*emitted.borrow(),
+            &[Intent {
+                pin,
+                operation: Op::FolderPage {
+                    folder: folder.clone(),
+                    page: 1,
+                },
+            }]
+        );
+        assert!(visual.update(|_, cx| host.read(cx).wheel.has_pending()));
+        assert_eq!(
+            visual.update(|_, cx| host.read(cx).snapshot.folder.as_ref().unwrap().page),
+            0
+        );
+        flick(visual, &executor, &host, right, left, false);
+        visual.simulate_event(gpui::ScrollEvent {
+            position: left,
+            delta: gpui::ScrollDelta::Pages(gpui::point(0., -1.)),
+            modifiers: no_mod,
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+        assert_eq!(emitted.borrow().len(), 1);
+
+        let next = ViewPin { frame: 7, ..pin };
+        let snapshot = Snapshot::from_model(next, style, &model, 0, None, true)
+            .with_folder(folder.clone(), 1, None);
+        visual.update(|w, cx| host.update(cx, |v, cx| v.replace_snapshot(snapshot, w, cx)));
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        executor.advance_clock(Duration::from_millis(400));
+        flick(visual, &executor, &host, left, right, true);
+        assert_eq!(
+            emitted.borrow().last(),
+            Some(&Intent {
+                pin: next,
+                operation: Op::FolderPage {
+                    folder: folder.clone(),
+                    page: 0,
+                },
+            })
+        );
+        assert_eq!(emitted.borrow().len(), 2);
+
+        let home = ViewPin { frame: 8, ..pin };
+        let snapshot = Snapshot::from_model(home, style, &model, 0, None, true)
+            .with_folder(folder.clone(), 0, None);
+        visual.update(|w, cx| host.update(cx, |v, cx| v.replace_snapshot(snapshot, w, cx)));
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        executor.advance_clock(Duration::from_millis(400));
+        flick(visual, &executor, &host, left, right, true); // Edge.
+        assert_eq!(emitted.borrow().len(), 2);
+
+        // Same-pin reflow retires the captured panel; returning to its
+        // original geometry cannot revive the old gesture.
+        visual.simulate_mouse_down(right, MouseButton::Left, no_mod);
+        visual.simulate_mouse_move(point(right.x - px(20.), right.y), MouseButton::Left, no_mod);
+        assert!(visual.update(|_, cx| host.read(cx).blank_press.is_some()));
+        visual.simulate_resize(gpui::size(px(500.), px(400.)));
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        visual.simulate_resize(gpui::size(px(1000.), px(600.)));
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        visual.simulate_mouse_up(left, MouseButton::Left, no_mod);
+        assert_eq!(emitted.borrow().len(), 2);
+        let fresh = ViewPin { frame: 9, ..pin };
+        let snapshot = Snapshot::from_model(fresh, style, &model, 0, None, true)
+            .with_folder(folder.clone(), 0, None);
+        visual.update(|w, cx| host.update(cx, |v, cx| v.replace_snapshot(snapshot, w, cx)));
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+
+        // Retire an actual in-flight gesture on owner/folder replacement.
+        visual.simulate_mouse_down(right, MouseButton::Left, no_mod);
+        visual.simulate_mouse_move(point(right.x - px(20.), right.y), MouseButton::Left, no_mod);
+        assert!(visual.update(|_, cx| host.read(cx).blank_press.is_some()));
+        let replacement = ViewPin { frame: 10, ..pin };
+        let snapshot = Snapshot::from_model(replacement, style, &model, 0, None, true)
+            .with_folder(single, 0, None);
+        visual.update(|w, cx| host.update(cx, |v, cx| v.replace_snapshot(snapshot, w, cx)));
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(visual.update(|_, cx| host.read(cx).blank_paint.is_none()));
+        visual.simulate_mouse_up(left, MouseButton::Left, no_mod);
+        assert_eq!(emitted.borrow().len(), 2);
+    }
+
+    #[gpui::test]
+    fn classic_folder_panel_swipe_preserves_controls_and_exact_page_owner(cx: &mut TestAppContext) {
+        exercise_folder_panel_swipe(cx, Style::Classic);
+    }
+
+    #[gpui::test]
+    fn fullscreen_folder_panel_swipe_preserves_controls_and_exact_page_owner(
+        cx: &mut TestAppContext,
+    ) {
+        exercise_folder_panel_swipe(cx, Style::Fullscreen(Margins::default()));
     }
 
     #[gpui::test]
