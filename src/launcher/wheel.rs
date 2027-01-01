@@ -40,14 +40,14 @@ pub struct PageIntent {
 }
 /// One view-owned pointer gesture. Only PageMotion can choose its terminal
 /// target; the shared gate verifies the exact frame before proposing it.
-pub struct RootSwipe {
+pub struct PageSwipe {
     frame: Frame,
     epoch: Arc<()>,
     motion: PageMotion,
     last: Instant,
     retired: bool,
 }
-impl RootSwipe {
+impl PageSwipe {
     pub fn update(&mut self, x: f64, now: Instant) -> Option<bool> {
         if self.retired
             || !x.is_finite()
@@ -176,10 +176,10 @@ impl WheelGate {
     pub fn revoke(&mut self) {
         self.state = None;
     }
-    /// Detached current-root gesture, with no optimistic page projection.
+    /// Detached current root/folder gesture, with no optimistic page projection.
     /// The view must drop this token on any retired paint/input context.
-    pub fn begin_pointer(&mut self, frame: &Frame, x: f64, now: Instant) -> Option<RootSwipe> {
-        if frame.scope != Scope::Root
+    pub fn begin_pointer(&mut self, frame: &Frame, x: f64, now: Instant) -> Option<PageSwipe> {
+        if matches!(&frame.scope, Scope::Folder(id) if id.is_empty() || frame.pages < 2)
             || !self.matches_current(frame)
             || self.has_pending()
             || !x.is_finite()
@@ -195,7 +195,7 @@ impl WheelGate {
         }
         let state = self.state.as_mut().expect("exact current frame");
         state.pointer_epoch = Arc::new(());
-        Some(RootSwipe {
+        Some(PageSwipe {
             frame: frame.clone(),
             epoch: state.pointer_epoch.clone(),
             motion,
@@ -208,7 +208,7 @@ impl WheelGate {
     /// slot. An edge/return-to-origin flick is consumed without dismissal or
     /// a new page. The sampled motion is retained only for settle timing;
     /// the view still renders the owner's committed page.
-    pub fn end_pointer(&mut self, mut swipe: RootSwipe, x: f64, now: Instant) -> PointerEnd {
+    pub fn end_pointer(&mut self, mut swipe: PageSwipe, x: f64, now: Instant) -> PointerEnd {
         if swipe.retired
             || !x.is_finite()
             || !(0. ..swipe.frame.width).contains(&x)
