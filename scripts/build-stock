@@ -4,6 +4,10 @@ set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
 if [[ $# == 1 && $1 == --sync-only ]]; then
+    # A clean source checkout gets exactly one canonical resolution.
+    if [[ ! -e Cargo.lock ]]; then
+        exec cargo generate-lockfile
+    fi
     exec cargo fetch --target host-tuple
 fi
 
@@ -19,6 +23,12 @@ done
 # Do not prefetch unrelated optional/dev dependencies for offline builds.
 # Strict invocations never repair their input lockfile.
 if [[ $direct == true ]]; then exec cargo build "$@"; fi
+if [[ ! -e Cargo.lock ]]; then
+    # Resolve once from current manifests. Do not immediately chase another
+    # branch tip or regenerate the fresh lock on this same invocation.
+    cargo generate-lockfile
+    exec cargo build --locked "$@"
+fi
 cargo fetch --target host-tuple
 
 # Refresh only the first-party main-branch dependency explicitly approved

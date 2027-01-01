@@ -41,8 +41,9 @@ The migration is based on the reviewed Lawn Compositor snapshot `3b2dad0c87e13a2
 
 ## Build and run
 
-The workspace pins Rust 1.100.1. Lawn Toolkit follows its Git `main` branch;
-`Cargo.lock` records the exact commit for a reproducible build. Ordinary builds use
+The workspace pins Rust 1.100.1. Lawn Toolkit follows its Git `main` branch.
+The local, generated `Cargo.lock` records the exact dependency graph and Git
+commit; it is not tracked in source control. Ordinary builds use
 stock GPUI Fast 0.1.24; native frame feedback and exact output inventory are
 not enabled by default. On Linux with the
 standard GPUI Fast Wayland build dependencies installed:
@@ -56,9 +57,10 @@ cargo test --locked --features ui-tests,dbus-tests
 cargo run --locked -- --version
 ```
 
-For development, `./scripts/build-stock` (Bash and Python 3.11+) reconciles the
-tracked `Cargo.lock` when `Cargo.toml` requires it, then runs `cargo build --locked`.
-Normal online development builds compare the locked Toolkit commit with its
+For development, `./scripts/build-stock` (Bash and Python 3.11+) generates the
+local `Cargo.lock` once on a clean checkout, otherwise reconciles it only when
+`Cargo.toml` requires it. It then runs `cargo build --locked`.
+On subsequent normal online builds it compares the locked Toolkit commit with its
 published `main` branch. When it has moved, Cargo refreshes that dependency
 with a source-qualified `cargo update -p … --precise <observed-commit>`.
 An unchanged upstream does not trigger a new resolution.
@@ -72,14 +74,20 @@ Cargo, avoiding downloads for unselected features. Offline builds may reconcile
 a stale manifest from the cache; locked/frozen builds never change the lock.
 Plain `cargo build` reconciles stale manifests but does not refresh a moving
 Git dependency already in the lockfile.
-Commit the resulting lock with the source change. The helper's `--sync-only`
-checks manifest consistency without chasing moving branches; source validation
-rejects any lock drift from the source commit. Releases use that committed lock,
-not the latest branch at package-build time. Native GPUI uses a separate disposable
-[overlay lock](docs/native-frame-presentation.md), never copied into the source tree.
+Do not commit the local lock. `./scripts/build-stock --sync-only` creates it
+when absent, or reconciles the existing lock without chasing moving branches.
+Stock source validation resolves once in a dedicated job, stores the exact lock
+with its source commit, tree and digest, and supplies that same artifact to both build
+jobs; all locked steps compare back to it. To rerun resolution, rerun all jobs.
+For a packaged release, retain the generated lock with its original source commit, tree and SHA-256
+as an exact build input and publication receipt; verify them before reproducible locked
+builds rather than resolving again. The package publisher must support this
+handoff before using lockless sources. Native GPUI uses a separate disposable
+[overlay lock](docs/native-frame-presentation.md), never copied into the
+canonical local or released lock.
 
 For the optional original native short-date formatter, install ICU4C development files and pkg-config (Debian/Ubuntu: `libicu-dev`, `pkg-config`), then run `./scripts/build-stock --features native-locale` for development, or
-`cargo build --locked --features native-locale` to reproduce the committed lock. Its deterministic native tests use `TZ=UTC LC_ALL=C cargo test --locked --no-default-features --features native-locale`.
+`cargo build --locked --features native-locale` to reproduce the retained lock. Its deterministic native tests use `TZ=UTC LC_ALL=C cargo test --locked --no-default-features --features native-locale`.
 
 The optional, unmounted [native frame feedback adapter](docs/native-frame-presentation.md)
 and optional `native-output-inventory` require explicitly prepared GPUI
@@ -116,8 +124,9 @@ intermittent multi-test P2P stalls. The separate
 runs each in its own process with a timeout and no retries. The
 [hosted isolated job](https://github.com/os-medusa/lawn-shell/actions/runs/53024721837/job/164186267098)
 for validation commit `6f1402f` passed all 15/15: 14 private in-memory
-Channel tests and the migration ownership fixture. Both workflows can
-be dispatched manually or triggered on their dedicated validation branches.
+Channel tests and the migration ownership fixture. The historical private-transport and notification-migration workflows require
+their original source checkout with its tracked lock; they are not fresh
+lockless-main validation lanes. No new diagnostics are enabled here.
 
 The migration fixture requires `dbus-daemon` and Unix-socket support. It
 spawns its own isolated daemon with a unique fixture socket, never the

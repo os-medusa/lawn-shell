@@ -21,13 +21,67 @@ env:
   CARGO_BUILD_JOBS: '2'
 
 jobs:
+  resolve-lock:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    outputs:
+      artifact_name: ${{ steps.resolve.outputs.artifact_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Resolve one canonical lock for this source and workflow attempt
+        id: resolve
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git ls-files -- Cargo.lock)"
+          test ! -e Cargo.lock && test ! -L Cargo.lock
+          ./scripts/build-stock --sync-only
+          python3 scripts/locked-toolkit-rev Cargo.lock
+          lock_artifact="$RUNNER_TEMP/lawn-canonical-lock"
+          mkdir -m 700 "$lock_artifact"
+          cp Cargo.lock "$lock_artifact/Cargo.lock"
+          printf '%s\n' "$GITHUB_SHA" > "$lock_artifact/source.sha"
+          git rev-parse 'HEAD^{tree}' > "$lock_artifact/source.tree"
+          (cd "$lock_artifact" && sha256sum Cargo.lock > Cargo.lock.sha256)
+          cat "$lock_artifact/Cargo.lock.sha256"
+          git diff --exit-code -- Cargo.toml
+          # Consumers may rerun without rerunning the successful resolver job.
+          printf 'artifact_name=lawn-canonical-lock-%s\n' "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ steps.resolve.outputs.artifact_name }}
+          path: ${{ runner.temp }}/lawn-canonical-lock/
+          if-no-files-found: error
+          retention-days: 30
+
   core:
+    needs: resolve-lock
     runs-on: ubuntu-26.04
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ needs.resolve-lock.outputs.artifact_name }}
+          path: ${{ runner.temp }}/lawn-canonical-lock
+      - name: Restore the exact source-bound lock before any Cargo command
+        shell: bash
+        run: |
+          set -euo pipefail
+          lock_artifact="$RUNNER_TEMP/lawn-canonical-lock"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(cat "$lock_artifact/source.sha")" = "$GITHUB_SHA"
+          test "$(cat "$lock_artifact/source.tree")" = "$(git rev-parse 'HEAD^{tree}')"
+          (cd "$lock_artifact" && sha256sum -c Cargo.lock.sha256)
+          test ! -e Cargo.lock && test ! -L Cargo.lock
+          cp "$lock_artifact/Cargo.lock" Cargo.lock
+          cmp "$lock_artifact/Cargo.lock" Cargo.lock
       - name: Install pinned Rust and signed core build dependencies
         shell: bash
         timeout-minutes: 15
@@ -57,15 +111,11 @@ jobs:
           # are not enabled here.
           export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/no-session-bus"
           export DBUS_SYSTEM_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/no-system-bus"
+          # Both validation jobs use the SAME restored resolver artifact.
+          lock_artifact="$RUNNER_TEMP/lawn-canonical-lock"
+          cmp "$lock_artifact/Cargo.lock" Cargo.lock
           cargo +1.100.1 fmt --all --check
-
-          # Fail before building if the source commit omits its reconciled lock.
-          git ls-files --error-unmatch Cargo.lock >/dev/null
-          ./scripts/build-stock --sync-only
-          git diff --exit-code HEAD -- Cargo.lock || {
-            echo "Run ./scripts/build-stock and commit Cargo.lock with the manifest." >&2
-            exit 1
-          }
+          cmp "$lock_artifact/Cargo.lock" Cargo.lock
 
           check_suite() {
             local log="$1" minimum="$2"
@@ -97,15 +147,34 @@ jobs:
           suite neutral 357 --no-default-features
           suite dbus 459 --no-default-features --features dbus-tests
           grep -Fx 'test notification::dbus::tests::isolated_channel_numeric_hints_preserve_wire_types_and_fallbacks ... ok' "$scratch/dbus-test.log"
-          git diff --exit-code -- Cargo.toml Cargo.lock
+          cmp "$lock_artifact/Cargo.lock" Cargo.lock
+          (cd "$lock_artifact" && sha256sum -c Cargo.lock.sha256)
+          git diff --exit-code -- Cargo.toml
 
   stock-gui:
+    needs: resolve-lock
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ needs.resolve-lock.outputs.artifact_name }}
+          path: ${{ runner.temp }}/lawn-canonical-lock
+      - name: Restore the exact source-bound lock before any Cargo command
+        shell: bash
+        run: |
+          set -euo pipefail
+          lock_artifact="$RUNNER_TEMP/lawn-canonical-lock"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(cat "$lock_artifact/source.sha")" = "$GITHUB_SHA"
+          test "$(cat "$lock_artifact/source.tree")" = "$(git rev-parse 'HEAD^{tree}')"
+          (cd "$lock_artifact" && sha256sum -c Cargo.lock.sha256)
+          test ! -e Cargo.lock && test ! -L Cargo.lock
+          cp "$lock_artifact/Cargo.lock" Cargo.lock
+          cmp "$lock_artifact/Cargo.lock" Cargo.lock
       - name: Install pinned Rust and signed stock Wayland and test build dependencies
         shell: bash
         timeout-minutes: 25
@@ -136,15 +205,11 @@ jobs:
           unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET XDG_ACTIVATION_TOKEN DBUS_STARTER_ADDRESS DBUS_STARTER_BUS_TYPE
           export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/no-session-bus"
           export DBUS_SYSTEM_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/no-system-bus"
+          # Both validation jobs use the SAME restored resolver artifact.
+          lock_artifact="$RUNNER_TEMP/lawn-canonical-lock"
+          cmp "$lock_artifact/Cargo.lock" Cargo.lock
           cargo +1.100.1 fmt --all --check
-
-          # Fail before building if the source commit omits its reconciled lock.
-          git ls-files --error-unmatch Cargo.lock >/dev/null
-          ./scripts/build-stock --sync-only
-          git diff --exit-code HEAD -- Cargo.lock || {
-            echo "Run ./scripts/build-stock and commit Cargo.lock with the manifest." >&2
-            exit 1
-          }
+          cmp "$lock_artifact/Cargo.lock" Cargo.lock
 
           # The default normal/build graph must have only the native
           # Wayland backend. Published gpui-base 1.1.0 enables gpui-fast's
@@ -241,4 +306,6 @@ jobs:
           check_refusal "$scratch/unknown-expected" --help --version
           test -z "$(find "$XDG_RUNTIME_DIR" -mindepth 1 -print -quit)"
           echo 'Default-feature executable CLI contract: PASS (dormant, no live session)'
-          git diff --exit-code -- Cargo.toml Cargo.lock
+          cmp "$lock_artifact/Cargo.lock" Cargo.lock
+          (cd "$lock_artifact" && sha256sum -c Cargo.lock.sha256)
+          git diff --exit-code -- Cargo.toml

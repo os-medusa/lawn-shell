@@ -17,8 +17,9 @@ the Rust port or later Lawn work:
 > found in the LICENSE file.
 
 Lawn Toolkit is a separately licensed dependency from the `main` branch of
-`os-medusa/lawn-toolkit`. The source checkout's `Cargo.lock` records the exact
-revision used in a release. Shell does not
+`os-medusa/lawn-toolkit`. A generated `Cargo.lock` records the exact revision
+for a build; releases retain that lock with the source identity and digest.
+It is not tracked in the source checkout. Shell does not
 depend on or compile the compositor source tree.
 
 The source `src/shell/notification/centre_card_content.rs` additionally carries

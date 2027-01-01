@@ -6,7 +6,8 @@ retains window management, input, outputs, rendering and secure presentation.
 No compositor, Dock, Panel or Lawn Auth changes are proposed in this repository.
 Compositor reference: `3b2dad0c87e13a240acd3f4da1e8bd651538a321`;
 Toolkit reference: `72ff3aef2aeddcdf82417314af0b2746384b4415`, stock GPUI Fast 0.1.24.
-For a build, use the exact Toolkit revision in that checkout's `Cargo.lock`.
+For a build, use the exact Toolkit revision in its generated or retained
+`Cargo.lock`.
 The optional [native frame feedback adapter](native-frame-presentation.md)
 is disabled by default and has no production host. Its content-only consumer
 passed a disposable [hosted Sway probe](https://github.com/os-medusa/lawn-shell/actions/runs/52999248489/job/164101002658)

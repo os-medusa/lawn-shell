@@ -12,13 +12,15 @@ not a silent fallback. All-features also requires the usual optional ICU4C SDK.
 
 Use the exact Shell commit, Rust 1.100.1 and standard Linux build dependencies.
 Toolkit follows `main` for development; a native build must use the exact
-Toolkit commit recorded in the archived Shell lock, **not** the current branch tip.
-The reviewed Toolkit reference `72ff3aef2aeddcdf82417314af0b2746384b4415` (tree
-`a67a5d0fbe611fd3c280aed1a609261856bf35c7`) includes its helper and three patches
-from GPUI Fast presentation and output runtime
-`2d61e34d39c3995df3c5a204295331450cbe428d`.
-The helper checks original 0.1.24 registry archive SHA-256 against its lock and
-applies each patch without fuzz. Both native features are required by a
+Toolkit commit recorded in the canonical generated or retained Shell lock,
+**not** the latest branch tip after resolution. Resolve once for a new build;
+for reproducing a previous build, restore its exact source-bound lock.
+The reviewed Toolkit reference `a462d307d94e52cccc5b9d133bbb0c9416e455ea` (tree
+`efde59a3f3134562ef354b8fe81c6f3de6498f54`) includes the helper and three patches
+for GPUI Fast presentation, exact output and LayerShell configure observation
+through `e24b2845c024bfcc19965ec76d67c0eb5ec8f861`.
+The helper verifies the original 0.1.24 registry archive bytes against its own
+immutable SHA-256 constants and applies each patch without fuzz. Both native features are required by a
 production native host; the commands below retain the existing opt-in
 feedback-only validation scope. Historical hosted evidence below applies to
 its original exact tree and older dependency pin, not this newer pin.
@@ -32,14 +34,43 @@ The original archive hashes are:
 
 From a clean Shell checkout (set `GPUI_ARCHIVES` to a directory containing these
 three official `.crate` files; omit `--archives` if the helper should obtain the
-exact archives from crates.io):
+exact archives from crates.io). Set `SHELL_LOCK_DIR` to the previously retained
+canonical bundle (`Cargo.lock`, `source.sha`, `source.tree`,
+`Cargo.lock.sha256`) to reproduce a build; verify its original source identity
+and exact lock bytes, never relabel another lock with the current source.
+Otherwise create one new lock and preserve its bundle. The
+qualified Toolkit helper/patch set below does not need a Toolkit lock. Review
+changes to these four files before updating the immutable overlay guard.
 
 ```sh
 set -eu
 trial=$(mktemp -d)
-mkdir "$trial/shell"
-git archive HEAD | tar -x -C "$trial/shell"
-toolkit_rev=$(python3 "$trial/shell/scripts/locked-toolkit-rev" "$trial/shell/Cargo.lock")
+mkdir "$trial/shell" "$trial/canonical"
+shell_source=$(git rev-parse HEAD)
+shell_tree=$(git rev-parse "$shell_source^{tree}")
+git archive "$shell_source" | tar -x -C "$trial/shell"
+test ! -e "$trial/shell/Cargo.lock" && test ! -L "$trial/shell/Cargo.lock"
+if [ -n "${SHELL_LOCK_DIR:-}" ]; then
+  test "$(cat "$SHELL_LOCK_DIR/source.sha")" = "$shell_source"
+  test "$(cat "$SHELL_LOCK_DIR/source.tree")" = "$shell_tree"
+  digest=$(sha256sum "$SHELL_LOCK_DIR/Cargo.lock" | cut -d' ' -f1)
+  test "$(cat "$SHELL_LOCK_DIR/Cargo.lock.sha256")" = "$digest  Cargo.lock"
+  for file in Cargo.lock source.sha source.tree Cargo.lock.sha256; do
+    cp "$SHELL_LOCK_DIR/$file" "$trial/canonical/$file"
+  done
+else
+  (cd "$trial/shell" && ./scripts/build-stock --sync-only)
+  cp "$trial/shell/Cargo.lock" "$trial/canonical/Cargo.lock"
+  printf '%s\n' "$shell_source" > "$trial/canonical/source.sha"
+  printf '%s\n' "$shell_tree" > "$trial/canonical/source.tree"
+  (cd "$trial/canonical" && sha256sum Cargo.lock > Cargo.lock.sha256)
+fi
+test "$(cat "$trial/canonical/source.sha")" = "$shell_source"
+test "$(cat "$trial/canonical/source.tree")" = "$shell_tree"
+digest=$(sha256sum "$trial/canonical/Cargo.lock" | cut -d' ' -f1)
+test "$(cat "$trial/canonical/Cargo.lock.sha256")" = "$digest  Cargo.lock"
+cp "$trial/canonical/Cargo.lock" "$trial/shell/Cargo.lock"
+toolkit_rev=$(python3 "$trial/shell/scripts/locked-toolkit-rev" "$trial/canonical/Cargo.lock")
 git init -q "$trial/toolkit"
 git -C "$trial/toolkit" fetch --depth=1 --no-tags \
   https://github.com/os-medusa/lawn-toolkit.git "$toolkit_rev"
@@ -51,10 +82,10 @@ overlay_files=$(git -C "$trial/toolkit" ls-tree -r HEAD -- scripts/prepare-gpui-
   patches/gpui-fast-0.1.24-presentation.patch patches/gpui-fast-linux-0.1.24-presentation.patch \
   patches/gpui-fast-wgpu-0.1.24-presentation.patch)
 test "$(printf '%s\n' "$overlay_files" | sha256sum | cut -d' ' -f1)" = \
-  f0f2fb044324c5cb0adea6e427c8000e216e0f5c4557a4248fc38159727ea1c7
-# The helper verifies archive bytes against its own lock; require the
-# qualified upstream inputs in both checkouts, even after Toolkit moves.
-python3 - "$trial/shell/Cargo.lock" "$trial/toolkit/Cargo.lock" <<'PY'
+  750272d181f0d7a445a7f323bd7c736d32f56f2431f7f0231f00fb21c74a4105
+# The pinned helper verifies archive bytes. Independently require that the
+# canonical Shell lock selects the same upstream registry archives.
+python3 - "$trial/canonical/Cargo.lock" <<'PY'
 import sys, tomllib
 
 expected = {
@@ -65,7 +96,8 @@ expected = {
 for path in sys.argv[1:]:
     with open(path, "rb") as lock:
         rows = [p for p in tomllib.load(lock)["package"]
-                if p["name"] in expected and p["version"] == "0.1.24"]
+                if p["name"] in expected and p["version"] == "0.1.24"
+                and p.get("source") == "registry+https://github.com/rust-lang/crates.io-index"]
     if len(rows) != 3 or {p["name"]: p.get("checksum") for p in rows} != expected:
         sys.exit(f"qualified GPUI archive checksums differ in {path}")
 PY
@@ -73,12 +105,12 @@ python3 "$trial/toolkit/scripts/prepare-gpui-presentation.py" "$trial/overlay" -
 cd "$trial/shell"
 export CARGO_TARGET_DIR="$trial/target"
 cargo fetch --locked --target x86_64-unknown-linux-gnu
-cp Cargo.lock "$trial/canonical.Cargo.lock"
+cmp Cargo.lock "$trial/canonical/Cargo.lock"
 # Only the disposable lock changes to resolve the three local overlay sources.
 cargo --config "$trial/overlay/patch.toml" metadata --offline --format-version=1 \
   --filter-platform x86_64-unknown-linux-gnu \
   --features native-frame-presentation,ui-tests,dbus-tests > "$trial/metadata.json"
-python3 - "$trial/canonical.Cargo.lock" Cargo.lock <<'PY'
+python3 - "$trial/canonical/Cargo.lock" Cargo.lock <<'PY'
 import sys, tomllib
 
 def packages(path):
@@ -102,10 +134,13 @@ cargo --config "$trial/overlay/patch.toml" test --locked --offline \
   --features native-frame-presentation,ui-tests,dbus-tests --lib
 cargo clippy --config "$trial/overlay/patch.toml" --locked --offline \
   --all-targets --features native-frame-presentation,ui-tests,dbus-tests -- -D warnings
+(cd "$trial/canonical" && sha256sum -c Cargo.lock.sha256)
 ```
 
-Do not commit the generated patch directories, absolute paths, overlay config
-or disposable lock. Keep the canonical lock and ordinary feature graph unchanged.
+Do not commit the generated patch directories, absolute paths, overlay config,
+canonical generated lock, or disposable derived lock. Retain the canonical
+bytes and their source/digest receipt separately and keep its ordinary feature
+graph unchanged.
 The library tests above use synthetic state and GPUI TestPlatform: positive
 content-only reducer correlation, rejected stale/negative results, actual SDK
 type mapping, unsupported TestPlatform feedback and registration outside drawing.
@@ -158,7 +193,10 @@ dormant modules. The fixture constructs its own synthetic empty notification
 controller, not an authenticated owner of any application service. The
 production executable has **no** diagnostic option or startup change.
 
-In GitHub Actions choose **Isolated Lawn Shell startup** on the intended ref.
+The following historical **Isolated Lawn Shell startup** GitHub Actions lane
+uses the original source ref and its tracked lock, not a fresh lockless main.
+The immutable older Toolkit pins in the native-frame, hosted-content and
+hosted-popup workflows are preserved as historical fixtures.
 The job builds Rust 1.100.1 with the same three exact disposable overlays and
 `--no-default-features --features isolated-content-smoke --bin lawn-shell`
 (no Shell D-Bus feature). The script owns an inputless headless Sway, private
