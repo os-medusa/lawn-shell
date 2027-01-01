@@ -63,6 +63,21 @@ pub struct Snapshot {
     observed: Option<Observed>,
 }
 
+/// Detached, validated layout for one dormant Launcher installation. This
+/// carries neither the codec's CAS snapshot nor a writer/handoff grant.
+/// The default is an empty layout and performs no filesystem access.
+#[derive(Default)]
+pub struct StartupLayout(Layout);
+
+impl StartupLayout {
+    /// Consume this detached startup value as ordinary dormant model data.
+    /// No CAS snapshot, writer permission or host/session authority is
+    /// recovered by this transfer.
+    pub fn into_layout(self) -> Layout {
+        self.0
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Identity {
     dev: u64,
@@ -382,6 +397,15 @@ impl Paths {
             directory: Some(Identity::of(&dir)?),
             observed,
         })
+    }
+
+    /// Read from an explicitly supplied configuration home using exactly the
+    /// existing layout codec and validation. Missing data is a default
+    /// layout; malformed or otherwise unavailable data remains an error.
+    /// No preferences, ambient environment lookup, migration or write.
+    pub fn load_startup_layout(&self) -> io::Result<StartupLayout> {
+        self.load_layout()
+            .map(|snapshot| StartupLayout(snapshot.layout))
     }
 
     pub fn load_preferences(&self, id: &str) -> io::Result<Preferences> {
@@ -964,6 +988,76 @@ mod tests {
         assert_eq!(fs::read_dir(f.directory()).unwrap().count(), 1);
         assert!(!f.paths.provider_path(CLASSIC_ID).unwrap().exists());
         assert!(!f.paths.provider_path(FULLSCREEN_ID).unwrap().exists());
+    }
+
+    #[test]
+    fn preloaded_startup_layout_preserves_canonical_dormant_state() {
+        use crate::launcher::launch::{ContextPin, Launcher, ViewPin};
+
+        let f = Fixture::new();
+        // The existing compatibility fixture lacks a dormant root in known.
+        // Make this one canonical before checking exact restoration.
+        let mut expected = layout();
+        expected.known.push("missing.desktop".into());
+        let bytes = encode_layout(&expected).unwrap();
+        f.put(&f.paths.shared_path(), &bytes);
+        let preloaded = f.paths.load_startup_layout().unwrap();
+        let mut launcher = Launcher::new(preloaded.into_layout());
+        assert_eq!(launcher.model().layout(), &expected);
+        assert!(!launcher.has_catalog());
+        assert!(!launcher.is_busy());
+        assert!(launcher.model().visible_rows().is_empty());
+        // A plausible but unobserved local view pin provides no launch
+        // permission; do not initialize a real/fake host context here.
+        let pin = ViewPin {
+            context: ContextPin {
+                authority: 1,
+                session: 1,
+                output: 1,
+            },
+            context_revision: 1,
+            catalog: 1,
+            frame: 1,
+        };
+        assert!(!launcher.presented(pin, vec!["z.desktop".into()]));
+        assert!(launcher.request_launch(pin, "z.desktop").is_none());
+        assert_eq!(fs::read(f.paths.shared_path()).unwrap(), bytes);
+        assert_eq!(fs::read_dir(f.directory()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn startup_layout_missing_is_default_but_malformed_is_not_reset() {
+        let f = Fixture::new();
+        assert_eq!(
+            f.paths.load_startup_layout().unwrap().into_layout(),
+            Layout::default()
+        );
+        assert!(!f.root.join("xdg").exists());
+        let bad = b"schema = 1\ninitialized = true\norder = ['duplicate', 'duplicate']\n";
+        f.put(&f.paths.shared_path(), bad);
+        assert_eq!(
+            f.paths.load_startup_layout().err().unwrap().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(fs::read(f.paths.shared_path()).unwrap(), bad);
+        assert_eq!(fs::read_dir(f.directory()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn startup_layout_preserves_existing_legacy_model_normalization() {
+        let f = Fixture::new();
+        // Old validated files may omit a dormant root from their known list.
+        let raw = layout();
+        let bytes = encode_layout(&raw).unwrap();
+        f.put(&f.paths.shared_path(), &bytes);
+        assert_eq!(f.paths.load_layout().unwrap().layout, raw);
+        let startup = f.paths.load_startup_layout().unwrap();
+        let launcher = crate::launcher::launch::Launcher::new(startup.into_layout());
+        let mut normalized = raw;
+        normalized.known.push("missing.desktop".into());
+        assert_eq!(launcher.model().layout(), &normalized);
+        assert!(!launcher.has_catalog());
+        assert_eq!(fs::read(f.paths.shared_path()).unwrap(), bytes);
     }
 
     #[test]

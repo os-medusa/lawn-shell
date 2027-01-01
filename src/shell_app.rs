@@ -4,7 +4,7 @@
 //! presentation authority, and this module does not activate notification
 //! names or open any storage. The production entry point must separately
 //! obtain the documented session/output and legacy handoff evidence.
-use crate::shell_modules::ShellModules;
+use crate::{launcher::config::StartupLayout, shell_modules::ShellModules};
 use gpui::{App, GraphicalEnvironment, QuitMode, WindowingModes, WindowingRequest};
 use lawn_toolkit::ui::application::Application;
 use std::{cell::Cell, os::unix::ffi::OsStrExt, path::Path, rc::Rc};
@@ -79,13 +79,23 @@ pub fn wayland_request(
 /// Install Toolkit state and common application-owned caches exactly once
 /// into the supplied App; no extra platform instance, executor or loop.
 pub fn install(cx: &mut App) -> Result<(), HostError> {
+    install_with_launcher_layout(cx, StartupLayout::default())
+}
+
+/// The caller may supply an explicitly preloaded, validated dormant Launcher
+/// layout. Its transfer performs no filesystem read or write and supplies no
+/// launch/session authority. Installation keeps the same single-App check.
+pub fn install_with_launcher_layout(
+    cx: &mut App,
+    launcher_layout: StartupLayout,
+) -> Result<(), HostError> {
     if cx.try_global::<Application>().is_some() || cx.try_global::<ShellModules>().is_some() {
         return Err(HostError::AlreadyInstalled);
     }
     Application::default().with_id("lawn-shell").install(cx);
     crate::notification::view::init_notification_icons(cx);
     crate::application_icons::init(cx);
-    let modules = ShellModules::new(cx);
+    let modules = ShellModules::new(cx, launcher_layout);
     cx.set_global(modules);
     Ok(())
 }
