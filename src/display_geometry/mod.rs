@@ -15,5 +15,8 @@ pub mod mapping;
 #[cfg(feature = "native-output-inventory")]
 pub mod native;
 
+#[cfg(all(feature = "dbus", feature = "native-output-inventory"))]
+pub mod ordinary_lifecycle;
+
 #[cfg(all(test, feature = "dbus"))]
 mod wire_mapping_tests;

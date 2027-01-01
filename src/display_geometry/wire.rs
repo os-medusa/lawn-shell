@@ -135,6 +135,119 @@ fn decode_complete<'a, B: DynamicDeserialize<'a>>(
     Ok(value)
 }
 
+#[cfg(feature = "native-output-inventory")]
+pub(super) mod lifecycle {
+    use super::*;
+
+    pub const GET: &str = "GetOrdinaryUiLifecycle";
+    pub const INVALIDATED: &str = "OrdinaryUiLifecycleInvalidated";
+    pub const DAEMON: &str = "org.freedesktop.DBus";
+    pub const DAEMON_PATH: &str = "/org/freedesktop/DBus";
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum Status {
+        Unknown,
+        CoveredOrInactive,
+        OrdinaryCurrentAdvisory,
+    }
+
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub(in crate::display_geometry) struct Read {
+        pub instance: String,
+        pub seat: String,
+        pub revision: u64,
+        pub status: Status,
+    }
+
+    fn label(value: &str) -> bool {
+        !value.is_empty()
+            && value.len() <= crate::display_geometry::MAX_TEXT_BYTES
+            && !value.chars().any(char::is_control)
+    }
+
+    // Only for the actual reply returned by Connection::call_method, which
+    // already correlates the reply serial with the call sent to the unique
+    // owner. Validate the remaining source/body facts, not authentication.
+    pub(in crate::display_geometry) fn reply(
+        message: &Message,
+        owner: &str,
+        caller: &str,
+    ) -> Option<Read> {
+        let header = message.header();
+        let body = message.body();
+        if header.message_type() != Type::MethodReturn
+            || header.sender()?.as_str() != owner
+            || header.destination()?.as_str() != caller
+            || header.unix_fds().unwrap_or(0) != 0
+            || body.signature().to_string_no_parens() != "sstu"
+            || body.len() > 2048
+        {
+            return None;
+        }
+        let (instance, seat, revision, status) =
+            decode_complete::<(String, String, u64, u32)>(body.data(), body.signature()).ok()?;
+        let status = match status {
+            0 if instance.is_empty() && seat.is_empty() => Status::Unknown,
+            1 if revision != 0 && label(&instance) && label(&seat) => Status::CoveredOrInactive,
+            2 if revision != 0 && label(&instance) && label(&seat) => {
+                Status::OrdinaryCurrentAdvisory
+            }
+            _ => return None,
+        };
+        Some(Read {
+            instance,
+            seat,
+            revision,
+            status,
+        })
+    }
+
+    pub(in crate::display_geometry) fn hint(message: &Message, owner: &str) -> Option<u64> {
+        let header = message.header();
+        let body = message.body();
+        if header.message_type() != Type::Signal
+            || header.sender()?.as_str() != owner
+            || header.path()?.as_str() != PATH
+            || header.interface()?.as_str() != INTERFACE
+            || header.member()?.as_str() != INVALIDATED
+            || header.unix_fds().unwrap_or(0) != 0
+            || body.signature().to_string_no_parens() != "t"
+            || body.len() != 8
+        {
+            return None;
+        }
+        let (revision,) = decode_complete::<(u64,)>(body.data(), body.signature()).ok()?;
+        (revision != 0).then_some(revision)
+    }
+
+    /// Recognize only the actual bus daemon's owner-change event. A malformed
+    /// daemon signal is a withdrawal fault, not permission to retain a read.
+    pub(in crate::display_geometry) fn owner_changed(message: &Message) -> Option<bool> {
+        let h = message.header();
+        if h.sender()?.as_str() != DAEMON {
+            return None;
+        }
+        let body = message.body();
+        Some(
+            h.message_type() == Type::Signal
+                && h.path().is_some_and(|s| s.as_str() == DAEMON_PATH)
+                && h.interface().is_some_and(|s| s.as_str() == DAEMON)
+                && h.member().is_some_and(|s| s.as_str() == "NameOwnerChanged")
+                && h.unix_fds().unwrap_or(0) == 0
+                && body.signature().to_string_no_parens() == "sss"
+                && body.len() <= 2048
+                && decode_complete::<(String, String, String)>(body.data(), body.signature())
+                    .is_ok_and(|(name, old, new)| {
+                        let endpoint = |value: &str| {
+                            value.is_empty()
+                                || (value.starts_with(':') && UniqueName::try_from(value).is_ok())
+                        };
+                        name == SERVICE && old != new && endpoint(&old) && endpoint(&new)
+                    }),
+        )
+    }
+}
+
 /// Decode only a response to the actual original no-argument method call
 /// addressed to the independently verified unique owner. The caller must
 /// supply the actual sent call and received reply from the same trusted

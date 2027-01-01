@@ -1,0 +1,34 @@
+# Advisory ordinary UI lifecycle
+
+The native production host seam `ProductionStartup::run_with_session_bus`
+accepts **the caller's existing, independently verified user-session D-Bus
+connection**. A unique name alone does not prove that it is the user bus.
+It retains
+one foreground observation task in the startup lifetime; it creates no bus
+connection or service name. A callback receives one read-only
+`AdvisoryLifecycle` reader. This is a prerequisite for the external host,
+not the host's role admission or a new session controller.
+
+The task subscribes to the existing DisplayConfig1 lifecycle invalidation
+and exact service-owner changes before reading the unique owner. It reads
+`GetOrdinaryUiLifecycle` on that unique owner and rechecks ownership. An
+independent GPUI observation supplies the literal instance/seat pair from
+its actual render connection. Unknown, mismatched, stale, disconnected
+and invalidated observations are withdrawn; a re-read is triggered by
+an actual notification or native lifetime event (at most one additional
+later-turn attempt after a failed read). No polling.
+
+Consumers must read current and recheck the exact observation on use.
+The reader also rejects a locally observed closed state of the same
+D-Bus connection without waiting for the foreground task to process it.
+This cannot detect remote events not yet delivered to the connection.
+These public labels and coarse advisory status are **not authentication,
+session scope, role admission, input, presentation, or readiness**; all
+independent authoritative host contracts remain necessary. An observed
+invalidation retires the old publication; a new observation never makes
+an earlier token current again.
+
+The production executable's no-argument path remains dormant until the
+actual shared bus owner, trusted role/session host and required native
+contracts are attached. This source addition does not enable a service,
+replace legacy components or change any diagnostic command.

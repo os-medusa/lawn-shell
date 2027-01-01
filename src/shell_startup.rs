@@ -150,6 +150,8 @@ fn collation_locale() -> Result<String, StartupError> {
 struct StartupLifetime {
     error: Rc<RefCell<Option<StartupError>>>,
     active: Rc<Cell<bool>>,
+    #[cfg(all(feature = "dbus", feature = "native-output-inventory"))]
+    lifecycle: Option<crate::display_geometry::ordinary_lifecycle::Observer>,
 }
 impl Global for StartupLifetime {}
 
@@ -257,6 +259,8 @@ impl ProductionStartup {
         let lifetime = StartupLifetime {
             error: result.clone(),
             active: active.clone(),
+            #[cfg(all(feature = "dbus", feature = "native-output-inventory"))]
+            lifecycle: None,
         };
         let attached = Rc::new(Cell::new(false));
         let callback_attached = attached.clone();
@@ -287,5 +291,42 @@ impl ProductionStartup {
         } else {
             Err(StartupError::NativeConnectionUnavailable)
         }
+    }
+
+    /// Native production host seam: the caller supplies its existing,
+    /// independently verified user session bus connection. A unique name
+    /// alone cannot identify that bus. Retain exactly one advisory observation task
+    /// in this App's startup lifetime, before handing the read-only reader
+    /// and other startup resources to the actual host. Returning from the
+    /// callback, or receiving a positive advisory, grants no role, lock,
+    /// presentation or dispatch authority.
+    #[cfg(all(feature = "dbus", feature = "native-output-inventory"))]
+    pub fn run_with_session_bus(
+        self,
+        connection: zbus::Connection,
+        attach: impl FnOnce(
+            &mut App,
+            CatalogInputs,
+            StartupFailure,
+            crate::display_geometry::ordinary_lifecycle::AdvisoryLifecycle,
+        ) -> Result<(), StartupError>
+        + 'static,
+    ) -> Result<(), StartupError> {
+        if connection.unique_name().is_none() || connection.is_closed() {
+            return Err(StartupError::NativeContractUnavailable);
+        }
+        self.run(move |cx, catalog, failure| {
+            let (observer, reader) =
+                crate::display_geometry::ordinary_lifecycle::Observer::start(cx, connection)
+                    .ok_or(StartupError::NativeContractUnavailable)?;
+            // StartupLifetime was just installed by the same run callback.
+            // No duplicate observation owner or alternate UI event loop.
+            let lifetime = cx.global_mut::<StartupLifetime>();
+            if lifetime.lifecycle.is_some() {
+                return Err(HostError::AlreadyInstalled.into());
+            }
+            lifetime.lifecycle = Some(observer);
+            attach(cx, catalog, failure, reader)
+        })
     }
 }
