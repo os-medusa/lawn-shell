@@ -1,0 +1,322 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Read-only transport for the existing G1 / native inventory barrier / G2
+//! geometry protocol. The ordinary host must already own its current,
+//! independently verified owner/renderer association. This adapter
+//! creates no bus, Wayland connection, scope, role, surface or service.
+use super::{
+    GeometryRead,
+    mapping::ReadFailure,
+    wire::{
+        self, DecodeError, GET_USABLE_GEOMETRY, INTERFACE, Invalidation, PATH, SERVICE, lifecycle,
+    },
+};
+use futures_lite::{StreamExt, future::or};
+use std::future::Future;
+use zbus::{
+    Connection, MatchRule, Message, MessageStream, fdo::DBusProxy, message::Type,
+    names::OwnedUniqueName,
+};
+
+/// Any observed change interrupts an in-flight read or barrier. The
+/// owner must feed nonterminal hints to its existing geometry gate, and
+/// retire the association on a terminal change. Hints are not geometry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Change {
+    Geometry(Invalidation),
+    MalformedGeometry,
+    /// Even if lifecycle becomes current later, this transport is retired.
+    /// A fresh independent host association is required.
+    Retired,
+}
+
+impl Change {
+    // Called only by the existing geometry owner with its own current
+    // scope and event serial, never from an owner/name lookup.
+    #[cfg(any(feature = "native-output-inventory", test))]
+    pub(super) fn apply_to_gate(
+        self,
+        gate: &mut super::mapping::GeometryGate,
+        scope: super::mapping::Scope,
+        event_serial: u64,
+        interrupted: bool,
+    ) -> bool {
+        let applied = match self {
+            Self::Retired => return gate.revoke(scope),
+            Self::MalformedGeometry => gate.malformed_current_hint(scope),
+            Self::Geometry(Invalidation::GeometryRevision(revision)) => {
+                gate.geometry_invalidated(scope, revision)
+            }
+            Self::Geometry(Invalidation::StateChanged { .. }) if event_serial != 0 => {
+                // Wire correlation counters do not supply a local event serial.
+                gate.configuration_changed(scope, event_serial)
+            }
+            _ => gate.malformed_current_hint(scope),
+        };
+        applied || (interrupted && gate.interrupted(scope))
+    }
+}
+
+pub enum Observation<T> {
+    Complete(T),
+    Invalidated(Change),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReadError {
+    Transport,
+    Decode(DecodeError),
+}
+impl ReadError {
+    /// The native gate is the sole retry policy owner.
+    pub fn gate_failure(self) -> ReadFailure {
+        match self {
+            Self::Decode(DecodeError::TransientReadFailure) => ReadFailure::TransientFailed,
+            _ => ReadFailure::Other,
+        }
+    }
+}
+
+/// One transport per independently verified association. Its caller owns
+/// the existing NativeGeometry gate and the task that observes this
+/// transport throughout the lifetime of any mapping. A dropped task or
+/// transport must retire its caller's mapping. There is no polling or
+/// autonomous rebind to a replacement owner.
+pub struct GeometryTransport {
+    connection: Connection,
+    owner: OwnedUniqueName,
+    owners: MessageStream,
+    hints: MessageStream,
+    retired: bool,
+}
+
+fn geometry_change(message: &Message, owner: &OwnedUniqueName) -> Option<Change> {
+    let header = message.header();
+    if header.message_type() != Type::Signal
+        || header
+            .sender()
+            .is_none_or(|sender| sender.as_str() != owner.as_str())
+        || header.path().is_none_or(|path| path.as_str() != PATH)
+        || header
+            .interface()
+            .is_none_or(|interface| interface.as_str() != INTERFACE)
+    {
+        return None;
+    }
+    if header
+        .member()
+        .is_some_and(|member| member.as_str() == lifecycle::INVALIDATED)
+    {
+        // A recognized current-source lifecycle change (including a
+        // malformed body) cannot leave an older association current.
+        return Some(Change::Retired);
+    }
+    match wire::decode_invalidation(message, owner) {
+        Ok(Some(value)) => Some(Change::Geometry(value)),
+        Ok(None) => None,
+        Err(_) => Some(Change::MalformedGeometry),
+    }
+}
+
+async fn current_owner(connection: &Connection, expected: &OwnedUniqueName) -> bool {
+    async {
+        let proxy = DBusProxy::new(connection).await.ok()?;
+        let owner = proxy.get_name_owner(SERVICE.try_into().ok()?).await.ok()?;
+        Some(owner.as_str() == expected.as_str())
+    }
+    .await
+    .unwrap_or(false)
+}
+
+enum WireRead {
+    Received(Result<GeometryRead, ReadError>),
+    OwnerLost,
+}
+
+async fn read_wire(connection: &Connection, owner: &OwnedUniqueName) -> WireRead {
+    if !current_owner(connection, owner).await {
+        return WireRead::OwnerLost;
+    }
+    // call_method correlates reply serials on the original transport.
+    // Keep the actual error reply rather than trusting its error name alone.
+    let reply = match connection
+        .call_method(
+            Some(owner.as_str()),
+            PATH,
+            Some(INTERFACE),
+            GET_USABLE_GEOMETRY,
+            &(),
+        )
+        .await
+    {
+        Ok(reply) | Err(zbus::Error::MethodError(_, _, reply)) => Ok(reply),
+        Err(_) => Err(ReadError::Transport),
+    };
+    let value = reply.and_then(|reply| {
+        let caller = connection.unique_name().ok_or(ReadError::Transport)?;
+        wire::decode_correlated_reply(&reply, owner, caller).map_err(ReadError::Decode)
+    });
+    if !current_owner(connection, owner).await {
+        return WireRead::OwnerLost;
+    }
+    WireRead::Received(value)
+}
+
+/// Prefer a queued invalidation over completion, including a signal that
+/// arrived with the final reply. This observes only local delivery, not
+/// an atomic cross-transport snapshot or undelivered remote changes.
+async fn race<T>(
+    change: impl Future<Output = Change>,
+    work: impl Future<Output = T>,
+) -> Observation<T> {
+    or(async { Observation::Invalidated(change.await) }, async {
+        Observation::Complete(work.await)
+    })
+    .await
+}
+
+impl GeometryTransport {
+    /// Install both subscriptions before the first service-owner read.
+    /// The supplied owner and connection must belong to the caller's
+    /// independently verified association. A name lookup is merely an
+    /// observational consistency check; it does not verify that association.
+    pub async fn attach(connection: Connection, owner: OwnedUniqueName) -> Option<Self> {
+        if !owner.as_str().starts_with(':')
+            || connection
+                .unique_name()
+                .is_none_or(|name| !name.as_str().starts_with(':'))
+            || connection.is_closed()
+        {
+            return None;
+        }
+        let owner_rule = MatchRule::builder()
+            .msg_type(Type::Signal)
+            .sender(lifecycle::DAEMON)
+            .ok()?
+            .path(lifecycle::DAEMON_PATH)
+            .ok()?
+            .interface(lifecycle::DAEMON)
+            .ok()?
+            .member("NameOwnerChanged")
+            .ok()?
+            .arg(0, SERVICE)
+            .ok()?
+            .build();
+        let hint_rule = MatchRule::builder()
+            .msg_type(Type::Signal)
+            .sender(owner.as_str())
+            .ok()?
+            .path(PATH)
+            .ok()?
+            .interface(INTERFACE)
+            .ok()?
+            .build();
+        let owners = MessageStream::for_match_rule(owner_rule, &connection, Some(32))
+            .await
+            .ok()?;
+        let hints = MessageStream::for_match_rule(hint_rule, &connection, Some(32))
+            .await
+            .ok()?;
+        if !current_owner(&connection, &owner).await || connection.is_closed() {
+            return None;
+        }
+        Some(Self {
+            connection,
+            owner,
+            owners,
+            hints,
+            retired: false,
+        })
+    }
+
+    /// Wait for the next actual change while a geometry mapping is retained.
+    /// The host must also observe its existing native output/renderer and
+    /// independent host-lifetime invalidations. Retired is terminal.
+    pub async fn changed(&mut self) -> Change {
+        if self.retired || self.connection.is_closed() {
+            self.retired = true;
+            return Change::Retired;
+        }
+        let change = or(
+            async {
+                self.connection.closed().await;
+                Change::Retired
+            },
+            or(
+                async {
+                    loop {
+                        match self.owners.next().await {
+                            Some(Ok(message)) => {
+                                if lifecycle::owner_changed(&message).is_some() {
+                                    return Change::Retired;
+                                }
+                            }
+                            _ => return Change::Retired,
+                        }
+                    }
+                },
+                async {
+                    loop {
+                        match self.hints.next().await {
+                            Some(Ok(message)) => {
+                                if let Some(change) = geometry_change(&message, &self.owner) {
+                                    return change;
+                                }
+                            }
+                            _ => return Change::Retired,
+                        }
+                    }
+                },
+            ),
+        )
+        .await;
+        if change == Change::Retired {
+            self.retired = true;
+        }
+        change
+    }
+
+    async fn observe<T>(&mut self, work: impl Future<Output = T>) -> Observation<T> {
+        let result = race(self.changed(), work).await;
+        if matches!(result, Observation::Complete(_)) {
+            // Drain a ready event before handing the observation back. The
+            // caller must continue the same watcher; this does not claim
+            // knowledge of an event not yet delivered.
+            if let Some(change) = or(async { Some(self.changed().await) }, async { None }).await {
+                return Observation::Invalidated(change);
+            }
+        }
+        result
+    }
+
+    /// Use only for an existing gate's current G1 or G2 ticket. On
+    /// invalidation discard this read; on failure feed the gate's bounded
+    /// retry policy. A successful wire result alone gives no mapping.
+    pub async fn read(&mut self) -> Observation<Result<GeometryRead, ReadError>> {
+        let connection = self.connection.clone();
+        let owner = self.owner.clone();
+        match self.observe(read_wire(&connection, &owner)).await {
+            Observation::Complete(WireRead::Received(value)) => Observation::Complete(value),
+            Observation::Complete(WireRead::OwnerLost) => {
+                self.retired = true;
+                Observation::Invalidated(Change::Retired)
+            }
+            Observation::Invalidated(change) => Observation::Invalidated(change),
+        }
+    }
+
+    /// Interrupt the actual opaque barrier returned by NativeGeometry's
+    /// finish_first if a service/lifecycle change arrives. The host must
+    /// still pass the real receipt to finish_roundtrip and then perform G2,
+    /// not substitute cached inventory or an arbitrary display.
+    #[cfg(feature = "native-output-inventory")]
+    pub async fn roundtrip(
+        &mut self,
+        barrier: super::native::NativeBarrier,
+    ) -> Observation<super::native::BarrierReceipt> {
+        self.observe(barrier).await
+    }
+}
+
+#[cfg(test)]
+#[path = "ordinary_transport_tests.rs"]
+mod tests;

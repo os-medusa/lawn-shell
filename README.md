@@ -94,10 +94,11 @@ and optional `native-output-inventory` require explicitly prepared GPUI
 overlays. Ordinary builds do not use them. A deployable native host must use
 both features with the exact pinned overlays.
 
-The executable currently exposes help and version only. The module service
-can be exercised with isolated fixtures; normal startup is deliberately not
-enabled until the presentation authority contract below is available and
-the actual native UI lifecycle is verified. One explicit
+The ordinary GUI build also supports `./target/debug/lawn-shell --preview`
+on an existing Wayland desktop. This regular application window presents
+the live Panel clock without owning a Panel role or desktop service.
+Normal startup remains disabled until the presentation authority contract
+and native UI lifecycle are verified. One explicit
 [application catalog owner](docs/application-catalog-integration.md) can be
 attached by that host; dormant installation still starts no scanner. The
 production preflight and shared App/layout/error transaction are available

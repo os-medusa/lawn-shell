@@ -112,6 +112,29 @@ impl NativeGeometry {
         })
     }
 
+    /// Transfer the exact observed transport event to this already-bound
+    /// native gate. The owner supplies its monotonically allocated local
+    /// event serial for StateChanged. Set interrupted if the transport
+    /// canceled a G1, native barrier or G2 future. Even an already known
+    /// hint must then retire that undeliverable pending ticket.
+    #[cfg(feature = "dbus")]
+    pub fn transport_changed(
+        &mut self,
+        scope: Scope,
+        change: super::ordinary_transport::Change,
+        event_serial: u64,
+        interrupted: bool,
+    ) -> bool {
+        let changed = change.apply_to_gate(&mut self.gate, scope, event_serial, interrupted);
+        if changed {
+            self.retained = None;
+            if change == super::ordinary_transport::Change::Retired {
+                self.association = None;
+            }
+        }
+        changed
+    }
+
     pub fn revoke(&mut self, scope: Scope) -> bool {
         if !self.gate.revoke(scope) {
             return false;

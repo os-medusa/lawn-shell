@@ -20,3 +20,6 @@ pub mod ordinary_lifecycle;
 
 #[cfg(all(test, feature = "dbus"))]
 mod wire_mapping_tests;
+
+#[cfg(feature = "dbus")]
+pub mod ordinary_transport;

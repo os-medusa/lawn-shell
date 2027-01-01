@@ -135,15 +135,16 @@ fn decode_complete<'a, B: DynamicDeserialize<'a>>(
     Ok(value)
 }
 
-#[cfg(feature = "native-output-inventory")]
 pub(super) mod lifecycle {
     use super::*;
 
+    #[cfg(feature = "native-output-inventory")]
     pub const GET: &str = "GetOrdinaryUiLifecycle";
     pub const INVALIDATED: &str = "OrdinaryUiLifecycleInvalidated";
     pub const DAEMON: &str = "org.freedesktop.DBus";
     pub const DAEMON_PATH: &str = "/org/freedesktop/DBus";
 
+    #[cfg(feature = "native-output-inventory")]
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub enum Status {
         Unknown,
@@ -151,6 +152,7 @@ pub(super) mod lifecycle {
         OrdinaryCurrentAdvisory,
     }
 
+    #[cfg(feature = "native-output-inventory")]
     #[derive(Clone, Debug, Eq, PartialEq)]
     pub(in crate::display_geometry) struct Read {
         pub instance: String,
@@ -159,6 +161,7 @@ pub(super) mod lifecycle {
         pub status: Status,
     }
 
+    #[cfg(feature = "native-output-inventory")]
     fn label(value: &str) -> bool {
         !value.is_empty()
             && value.len() <= crate::display_geometry::MAX_TEXT_BYTES
@@ -168,6 +171,7 @@ pub(super) mod lifecycle {
     // Only for the actual reply returned by Connection::call_method, which
     // already correlates the reply serial with the call sent to the unique
     // owner. Validate the remaining source/body facts, not authentication.
+    #[cfg(feature = "native-output-inventory")]
     pub(in crate::display_geometry) fn reply(
         message: &Message,
         owner: &str,
@@ -202,6 +206,7 @@ pub(super) mod lifecycle {
         })
     }
 
+    #[cfg(feature = "native-output-inventory")]
     pub(in crate::display_geometry) fn hint(message: &Message, owner: &str) -> Option<u64> {
         let header = message.header();
         let body = message.body();
@@ -285,6 +290,38 @@ pub fn decode_reply(
     {
         return Err(DecodeError::UnexpectedHeader);
     }
+    decode_reply_body(reply)
+}
+
+/// Decode the reply serial-correlated by the existing zbus Connection's
+/// call_method. Because that API does not expose the sent Message, validate
+/// the remaining exact owner, actual caller and body here. This is a
+/// transport adapter, not a source of authenticated session associations.
+pub(super) fn decode_correlated_reply(
+    reply: &Message,
+    owner: &UniqueName<'_>,
+    caller: &UniqueName<'_>,
+) -> Result<GeometryRead, DecodeError> {
+    let received = reply.header();
+    if !owner.as_str().starts_with(':')
+        || !caller.as_str().starts_with(':')
+        || !matches!(received.message_type(), Type::MethodReturn | Type::Error)
+        || received
+            .sender()
+            .is_none_or(|s| s.as_str() != owner.as_str())
+        || received
+            .destination()
+            .is_none_or(|d| d.as_str() != caller.as_str())
+        || received.reply_serial().is_none()
+        || received.unix_fds().unwrap_or(0) != 0
+    {
+        return Err(DecodeError::UnexpectedHeader);
+    }
+    decode_reply_body(reply)
+}
+
+fn decode_reply_body(reply: &Message) -> Result<GeometryRead, DecodeError> {
+    let received = reply.header();
     let body = reply.body();
     if body.len() > MAX_REPLY_BYTES {
         return Err(DecodeError::BodyLimit);

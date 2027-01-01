@@ -328,6 +328,19 @@ impl GeometryGate {
         true
     }
 
+    /// An observed source event interrupted the actual read/barrier future
+    /// even if its revision was already known. An undeliverable pending
+    /// ticket can never continue a G1/barrier/G2 sequence. Do not infer a
+    /// new source revision, new demand or association from cancellation.
+    #[cfg(all(feature = "dbus", any(feature = "native-output-inventory", test)))]
+    pub(super) fn interrupted(&mut self, scope: Scope) -> bool {
+        if self.scope != Some(scope) || self.pending.is_none() {
+            return false;
+        }
+        self.reject_current_update();
+        true
+    }
+
     /// Exact current owner invalidation hint, never geometry data.
     pub fn geometry_invalidated(&mut self, scope: Scope, revision: u64) -> bool {
         if self.scope != Some(scope) {

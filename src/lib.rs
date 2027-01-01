@@ -33,3 +33,6 @@ pub mod shell_modules;
 
 pub mod application_icons;
 pub mod display_geometry;
+
+#[cfg(feature = "gui")]
+pub mod preview;
