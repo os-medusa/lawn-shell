@@ -50,6 +50,15 @@ or persistent search mutation is established by these fixtures.
   exclusive owner/handoff, no parallel legacy service. Do not change those
   repositories or invent an IPC schema. The selected style/placement, active
   output and actual Dock anchor must come from the trusted host.
+- Dock's current `on_click` emits only a local `ToggleLauncher` intent. For
+  the native Dock-button route, GPUI Fast 0.1.24's [anchored popup](https://github.com/longbridge/gpui-fast/blob/b1e7ad51e41173c6a7919c71bf0c7179395629e1/crates/gpui/src/platform/popup.rs#L14-L48)
+  requires the actual same-client LayerShell parent, parent-local anchor and
+  current mouse-down for a grab, not a D-Bus toggle or click receipt.
+  The host owns same-application dismissal and parent retirement.
+  [Deferred acceptance (#16)](https://github.com/os-medusa/lawn-compositor/issues/16#issuecomment-8270964221):
+  secondary mixed-scale output, correct edge placement, Escape/outside
+  dismissal and parent replacement; test the global shortcut separately.
+  No new protocol or live native qualification is implied.
 - Share the actual installed desktop registry with other Shell modules without
   a second event loop or full duplicate registry. Supply complete ordered
   filtered catalog snapshots and exact entry revisions. On failure withhold
