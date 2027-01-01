@@ -333,3 +333,63 @@ fn pointer_epoch_is_retired_on_replacement_wheel_suspend_or_bad_sample() {
         PointerEnd::Ignored
     ));
 }
+
+#[test]
+fn folder_pointer_has_exact_parent_scope_and_shared_page_pending() {
+    let t = Instant::now();
+    let mut gate = WheelGate::default();
+    let root = frame(1, 0, Scope::Root);
+    assert!(gate.observe(root.clone(), t));
+    let old_root = gate.begin_pointer(&root, 600., t).unwrap();
+
+    let a = frame(2, 0, Scope::Folder("folder:a".into()));
+    assert!(gate.observe(a.clone(), t));
+    assert!(matches!(
+        gate.end_pointer(old_root, 600., t),
+        PointerEnd::Ignored
+    ));
+    let old_a = gate.begin_pointer(&a, 600., t).unwrap();
+    let mut forged = a.clone();
+    forged.scope = Scope::Folder("folder:b".into());
+    assert!(gate.begin_pointer(&forged, 600., t).is_none());
+    let b = frame(3, 0, forged.scope);
+    assert!(gate.observe(b.clone(), t));
+    assert!(matches!(
+        gate.end_pointer(old_a, 600., t),
+        PointerEnd::Ignored
+    ));
+
+    let mut swipe = gate.begin_pointer(&b, 600., t).unwrap();
+    assert_eq!(swipe.update(580., t), Some(true));
+    assert_eq!(
+        swipe.update(180., t + Duration::from_millis(10)),
+        Some(true)
+    );
+    let release = t + Duration::from_millis(20);
+    match gate.end_pointer(swipe, 160., release) {
+        PointerEnd::Settled(Some(intent)) => assert_eq!(
+            intent,
+            PageIntent {
+                pin: b.pin,
+                scope: b.scope.clone(),
+                page: 1,
+            }
+        ),
+        _ => panic!("expected exact folder page"),
+    }
+    assert!(gate.has_pending());
+    assert!(gate.begin_pointer(&b, 600., release).is_none());
+    assert!(
+        gate.wheel(b.pin, &b.scope, WheelDelta::Pages(0., -1.), release)
+            .is_none()
+    );
+
+    let mut single = frame(4, 0, Scope::Folder("folder:single".into()));
+    single.pages = 1;
+    assert!(gate.observe(single.clone(), release));
+    assert!(gate.begin_pointer(&single, 600., release).is_none());
+    let mut root_single = frame(5, 0, Scope::Root);
+    root_single.pages = 1;
+    assert!(gate.observe(root_single.clone(), release));
+    assert!(gate.begin_pointer(&root_single, 600., release).is_some());
+}
