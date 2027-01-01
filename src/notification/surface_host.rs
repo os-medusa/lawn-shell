@@ -1,15 +1,27 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! LayerShell construction only. Pinned GPUI has no authoritative configured
-//! and presented receipt, so the native view intentionally stays blank and
-//! receives no input. No production entry point or fabricated receipt.
+//! Window ownership for authenticated notification requests. The stock opener
+//! is deliberately blank. Content requires the native configure + presentation
+//! overlay, an exact output mapping, and the current notification service.
+#[cfg(all(
+    feature = "dbus",
+    feature = "native-frame-presentation",
+    feature = "native-output-inventory"
+))]
+mod banners;
 use super::{
     admission::{Controller, Frame, Owner, Role},
     presentation::native::{SurfaceKind, options},
 };
 use gpui::{
-    AnyWindowHandle, App, AppContext, AsyncApp, Context, DisplayId, IntoElement, Render, Styled,
-    Subscription, Window, WindowKind, div, layer_shell::KeyboardInteractivity,
+    AnyWindowHandle, App, AsyncApp, DisplayId, Render, Subscription, Window, WindowKind,
+    layer_shell::KeyboardInteractivity,
 };
+#[cfg(not(all(
+    feature = "dbus",
+    feature = "native-frame-presentation",
+    feature = "native-output-inventory"
+)))]
+use gpui::{AppContext, Context, IntoElement, Styled, div};
 use std::{cell::RefCell, rc::Rc};
 fn index(role: Role) -> usize {
     match role {
@@ -105,21 +117,49 @@ impl<H: Copy + Eq> Registry<H> {
         self.slots.iter_mut().filter_map(Option::take).collect()
     }
 }
+#[cfg(not(all(
+    feature = "dbus",
+    feature = "native-frame-presentation",
+    feature = "native-output-inventory"
+)))]
 struct Blank;
+#[cfg(not(all(
+    feature = "dbus",
+    feature = "native-frame-presentation",
+    feature = "native-output-inventory"
+)))]
 impl Render for Blank {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div().size_full()
     }
 }
+type RootBuilder<V> = Box<dyn FnOnce(&mut Window, &mut App) -> gpui::Entity<V>>;
 pub struct SurfaceHost {
     controller: Rc<RefCell<Controller>>,
     owner: Owner,
     registry: Rc<RefCell<Registry<AnyWindowHandle>>>,
     app: AsyncApp,
     _closed: Subscription,
+    // Native host reservation extends through pending opens and asynchronous
+    // close. Stock blank hosts have no shared notification root authority.
+    reservation: Option<Rc<()>>,
 }
 impl SurfaceHost {
+    #[cfg(not(all(
+        feature = "dbus",
+        feature = "native-frame-presentation",
+        feature = "native-output-inventory"
+    )))]
     pub fn new(controller: Rc<RefCell<Controller>>, owner: Owner, cx: &App) -> Self {
+        Self::create(controller, owner, cx, None)
+    }
+
+    fn create(
+        controller: Rc<RefCell<Controller>>,
+        owner: Owner,
+        cx: &App,
+        reservation: Option<Rc<()>>,
+    ) -> Self {
         let registry = Rc::new(RefCell::new(Registry::<AnyWindowHandle>::default()));
         let slots = Rc::downgrade(&registry);
         let control = Rc::downgrade(&controller);
@@ -138,6 +178,7 @@ impl SurfaceHost {
             registry,
             app: cx.to_async(),
             _closed: closed,
+            reservation,
         }
     }
     fn retire(&self, slot: Slot<AnyWindowHandle>, cx: &mut App) {
@@ -152,8 +193,7 @@ impl SurfaceHost {
         }
     }
     /// Close revoked windows after an authenticated session/output change.
-    /// The current host remains blank, but exact future full admission must
-    /// not accidentally be interpreted as retirement.
+    /// Exact full admission is not itself evidence the surface was retired.
     pub fn reconcile(&self, cx: &mut App) {
         let old: Vec<_> = {
             let control = self.controller.borrow();
@@ -178,7 +218,35 @@ impl SurfaceHost {
     }
     /// Opens only a fresh non-reused surface incarnation with exact prepared
     /// frame and verified selected display. Same-surface reflow is deferred.
+    #[cfg(not(all(
+        feature = "dbus",
+        feature = "native-frame-presentation",
+        feature = "native-output-inventory"
+    )))]
     pub fn open(&self, frame: Frame, cx: &mut App) -> bool {
+        let display = DisplayId::new(frame.output.display);
+        self.open_with(
+            frame,
+            cx,
+            |cx, opts, build| cx.open_window(opts, build),
+            move |w, cx| w.display(cx).is_some_and(|d| d.id() == display),
+            |_, _, cx| cx.new(|_| Blank),
+            |_, _| {},
+        )
+    }
+    fn open_with<V: Render + 'static>(
+        &self,
+        frame: Frame,
+        cx: &mut App,
+        open_window: impl FnOnce(
+            &mut App,
+            gpui::WindowOptions,
+            RootBuilder<V>,
+        ) -> gpui::Task<gpui::Result<gpui::WindowHandle<V>>>,
+        validate_opened_display: impl FnOnce(&Window, &App) -> bool + 'static,
+        build: impl FnOnce(bool, &mut Window, &mut App) -> gpui::Entity<V> + 'static,
+        cancelled: impl FnOnce(&Frame, &mut App) + 'static,
+    ) -> bool {
         if !self.controller.borrow().is_prepared(self.owner, &frame) {
             return false;
         }
@@ -225,26 +293,32 @@ impl SurfaceHost {
         let control = Rc::downgrade(&self.controller);
         let owner = self.owner;
         let requested = frame.clone();
-        let task = cx.open_window(opts, move |w, cx| {
-            // GPUI performs its first draw inside open_window before task completion.
-            // Set explicit empty input region before that draw, not in on_next_frame.
-            w.set_input_region(Some(&[]));
-            let valid = control
-                .upgrade()
-                .is_some_and(|c| c.borrow().is_prepared(owner, &requested))
-                && w.display(cx).is_some_and(|d| d.id() == display)
-                && slots
+        let task = open_window(
+            cx,
+            opts,
+            Box::new(move |w, cx| {
+                // GPUI performs its first draw inside open_window before task completion.
+                // Set explicit empty input region before that draw, not in on_next_frame.
+                w.set_input_region(Some(&[]));
+                let valid = control
                     .upgrade()
-                    .is_some_and(|s| s.borrow_mut().bind(&requested, w.window_handle()));
-            if !valid {
-                w.remove_window();
-            }
-            cx.new(|_| Blank)
-        });
+                    .is_some_and(|c| c.borrow().is_prepared(owner, &requested))
+                    && validate_opened_display(w, cx)
+                    && slots
+                        .upgrade()
+                        .is_some_and(|s| s.borrow_mut().bind(&requested, w.window_handle()));
+                if !valid {
+                    w.remove_window();
+                }
+                build(valid, w, cx)
+            }),
+        );
         let slots = Rc::downgrade(&self.registry);
         let control = Rc::downgrade(&self.controller);
         let owner = self.owner;
+        let reservation = self.reservation.clone();
         cx.spawn(async move |cx: &mut AsyncApp| {
+            let _reservation = reservation;
             let result = task.await;
             match result {
                 Ok(handle) => {
@@ -262,6 +336,7 @@ impl SurfaceHost {
                         if retire && let Some(c) = control.upgrade() {
                             c.borrow_mut().surface_lost(owner, frame.surface);
                         }
+                        cx.update(|app| cancelled(&frame, app));
                         for handle in handles {
                             let _ = handle.update(cx, |_, w, _| {
                                 w.set_input_region(Some(&[]));
@@ -277,6 +352,7 @@ impl SurfaceHost {
                     if retire && let Some(c) = control.upgrade() {
                         c.borrow_mut().surface_lost(owner, frame.surface);
                     }
+                    cx.update(|app| cancelled(&frame, app));
                     for handle in handles {
                         let _ = handle.update(cx, |_, w, _| {
                             w.set_input_region(Some(&[]));
@@ -309,8 +385,10 @@ impl Drop for SurfaceHost {
             }
         }
         if !handles.is_empty() {
+            let reservation = self.reservation.take();
             self.app
                 .spawn(async move |cx: &mut AsyncApp| {
+                    let _reservation = reservation;
                     for h in handles {
                         let _ = h.update(cx, |_, w, _| {
                             w.set_input_region(Some(&[]));

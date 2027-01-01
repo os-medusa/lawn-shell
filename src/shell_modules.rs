@@ -45,7 +45,20 @@ pub struct ShellModules {
     _native_geometry_quit: gpui::Subscription,
     registry_runtime: Option<CatalogRuntime>,
     registry_route_selected: bool,
-    notification_admission: Controller,
+    notification_admission: std::rc::Rc<std::cell::RefCell<Controller>>,
+    #[cfg(all(
+        feature = "dbus",
+        feature = "native-frame-presentation",
+        feature = "native-output-inventory"
+    ))]
+    notification_assets:
+        std::rc::Rc<std::cell::RefCell<crate::notification::frame_assets::FrameAssets>>,
+    #[cfg(all(
+        feature = "dbus",
+        feature = "native-frame-presentation",
+        feature = "native-output-inventory"
+    ))]
+    notification_host: std::cell::RefCell<std::rc::Weak<()>>,
     // The eventual verified host binds the single actual service. Never
     // create a second NotificationState/Coordinator while this is live.
     #[cfg(feature = "dbus")]
@@ -83,7 +96,19 @@ impl ShellModules {
             }),
             registry_runtime: None,
             registry_route_selected: false,
-            notification_admission: Controller::default(),
+            notification_admission: Default::default(),
+            #[cfg(all(
+                feature = "dbus",
+                feature = "native-frame-presentation",
+                feature = "native-output-inventory"
+            ))]
+            notification_assets: Default::default(),
+            #[cfg(all(
+                feature = "dbus",
+                feature = "native-frame-presentation",
+                feature = "native-output-inventory"
+            ))]
+            notification_host: Default::default(),
             #[cfg(feature = "dbus")]
             live_notifications: None,
             #[cfg(feature = "dbus")]
@@ -337,8 +362,42 @@ impl ShellModules {
             self.catalog.notification_projection(settings, compare),
         )
     }
-    pub fn notification_admission(&self) -> &Controller {
+    pub fn notification_admission(&self) -> std::cell::Ref<'_, Controller> {
+        self.notification_admission.borrow()
+    }
+    // The native notification host holds this same foreground controller;
+    // matching numeric epochs in a different controller are not authority.
+    #[cfg(all(
+        feature = "dbus",
+        feature = "native-frame-presentation",
+        feature = "native-output-inventory"
+    ))]
+    pub(crate) fn notification_controller(&self) -> &std::rc::Rc<std::cell::RefCell<Controller>> {
         &self.notification_admission
+    }
+    #[cfg(all(
+        feature = "dbus",
+        feature = "native-frame-presentation",
+        feature = "native-output-inventory"
+    ))]
+    pub(crate) fn notification_assets(
+        &self,
+    ) -> &std::rc::Rc<std::cell::RefCell<crate::notification::frame_assets::FrameAssets>> {
+        &self.notification_assets
+    }
+    #[cfg(all(
+        feature = "dbus",
+        feature = "native-frame-presentation",
+        feature = "native-output-inventory"
+    ))]
+    pub(crate) fn reserve_notification_host(&self) -> Option<std::rc::Rc<()>> {
+        let mut slot = self.notification_host.borrow_mut();
+        if slot.upgrade().is_some() {
+            return None;
+        }
+        let reservation = std::rc::Rc::new(());
+        *slot = std::rc::Rc::downgrade(&reservation);
+        Some(reservation)
     }
     #[cfg(feature = "dbus")]
     pub fn live_notifications(&self) -> Option<&NotificationLoop> {

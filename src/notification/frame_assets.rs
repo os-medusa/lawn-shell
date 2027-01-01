@@ -425,6 +425,31 @@ fn drop_assets(cx: &mut App, images: Vec<Arc<RenderImage>>) {
         cx.drop_image(image, None);
     }
 }
+pub(super) fn measured_stack(
+    admission: Admission,
+    output: super::admission::Output,
+    snapshot: &ThumbnailSnapshot,
+    notes: &[(BannerKey, Notification)],
+    window: &Window,
+    cx: &App,
+) -> Option<Stack> {
+    let measured = notes
+        .iter()
+        .map(|(key, note)| {
+            (
+                *key,
+                measured_banner_height_with_images(
+                    note,
+                    snapshot.banner(admission, *key, note),
+                    window,
+                    cx,
+                ),
+            )
+        })
+        .collect::<Vec<_>>();
+    layout(Some(admission), output.width, output.height, &measured)
+}
+
 impl FrameAssets {
     /// Transfer the shared snapshot into registry ownership. The runtime may
     /// retain another Arc solely for another tracked measurement, never for an
@@ -469,25 +494,13 @@ impl FrameAssets {
         }
         let snapshot = self.inner.measure_snapshot(c, pin)?;
         let output = c.selected_output()?;
-        let measured = notes
-            .iter()
-            .map(|(key, note)| {
-                (
-                    *key,
-                    measured_banner_height_with_images(
-                        note,
-                        snapshot.banner(pin.admission, *key, note),
-                        window,
-                        cx,
-                    ),
-                )
-            })
-            .collect::<Vec<_>>();
-        let stack = Arc::new(layout(
-            Some(pin.admission),
-            output.width,
-            output.height,
-            &measured,
+        let stack = Arc::new(measured_stack(
+            pin.admission,
+            output,
+            snapshot,
+            notes,
+            window,
+            cx,
         )?);
         let result = (
             stack.width,

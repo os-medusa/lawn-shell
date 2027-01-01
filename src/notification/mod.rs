@@ -60,7 +60,7 @@ mod content_gate;
 #[cfg(feature = "native-frame-presentation")]
 #[allow(
     dead_code,
-    reason = "Optional native content feedback is intentionally unwired"
+    reason = "Content feedback can be enabled without a native output/notification host"
 )]
 mod native_frame_presentation;
 

@@ -88,7 +88,7 @@ static NEXT_WAKE_OWNER: AtomicU64 = AtomicU64::new(1);
 /// Opaque, process-local notification-loop witness. It is not a native
 /// session, role or transport authorization; just a non-reused local epoch.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct WakeOwner(NonZeroU64);
+pub(crate) struct WakeOwner(NonZeroU64);
 impl WakeOwner {
     fn allocate(counter: &AtomicU64) -> Option<Self> {
         counter
@@ -150,6 +150,14 @@ impl NotificationLoop {
             clock: clock.clone(),
             executor: clock.executor.clone(),
         }
+    }
+    #[cfg(all(
+        feature = "dbus",
+        feature = "native-frame-presentation",
+        feature = "native-output-inventory"
+    ))]
+    pub(crate) fn owner(&self) -> WakeOwner {
+        self.owner
     }
     pub fn coordinator(&self) -> Option<&NotificationCoordinator> {
         self.service.coordinator()

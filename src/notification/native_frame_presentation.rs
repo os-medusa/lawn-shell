@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Optional GPUI Fast/Toolkit content-feedback seam. Disabled in ordinary
-//! builds and intentionally unwired: no producer of trusted native
-//! ConfigureContent/authority, no production Render/open call, no native
-//! input/focus installation and no Controller::presented call.
+//! Native content feedback. The production banner root and disposable
+//! diagnostic use the same reducer; neither a configure nor a presented
+//! content result authorizes input, focus, timeouts or bus ownership.
 use super::{
     admission::{Controller, Frame, Owner},
     content_gate::{
@@ -28,8 +27,7 @@ pub(super) enum TrackError {
 /// The owning trusted role's root Render may register exactly once, only
 /// after independent native configure, current authorized session/output
 /// and actual root content/layout evidence. No caller can get those facts
-/// from Toolkit's feedback or requested WindowOptions. There is deliberately
-/// no production caller and no actual configure producer.
+/// from Toolkit's feedback or requested WindowOptions. The banner host independently samples its accepted native layer configure.
 /// The future captures owned pin/native identity, no controller/window borrow.
 pub(super) fn track_root(
     gate: &mut NativeContentGate,
@@ -67,7 +65,7 @@ pub(super) fn track_root(
 /// Caller independently captures current actual configure/layout facts and
 /// supplies None if absent/unknown. Never obtain current data by echoing
 /// captured callback fields. Actual registry/role/session also remain host
-/// requirements; this local bridge has no public runtime entry.
+/// requirements; the evidence is local to the originating role.
 pub(super) fn observe_root(
     gate: &mut NativeContentGate,
     controller: &mut Controller,
