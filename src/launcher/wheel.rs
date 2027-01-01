@@ -116,6 +116,11 @@ impl WheelGate {
     pub fn matches_current(&self, frame: &Frame) -> bool {
         self.high == frame.pin.frame && self.state.as_ref().is_some_and(|s| &s.frame == frame)
     }
+    /// A sibling local gesture must not close against a page transition that
+    /// still awaits its exact replacement projection.
+    pub fn has_pending(&self) -> bool {
+        self.state.as_ref().is_some_and(|state| state.pending.is_some())
+    }
     /// Modal context/drag begins: lose partial wheel accumulation and any
     /// local pending proposal. Current same pin may later resume cleanly.
     /// Actual in-flight/native effects must still be revoked by host.
