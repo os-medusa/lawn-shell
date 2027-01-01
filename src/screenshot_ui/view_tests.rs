@@ -637,3 +637,39 @@ fn source_safe_result_status_never_displays_saved_locator_or_name() {
         "Capture failed: Invalid capture result"
     );
 }
+
+
+#[test]
+fn source_incomplete_file_status_is_generic_not_counts_or_locators() {
+    for (saved, unsaved) in [(1, 2), (2, 1)] {
+        let mut host = synthetic_host([true, false, false, false, false, false]);
+        for (id, x) in [(2, 1000), (3, 2000)] {
+            host.outputs.push(Output {
+                id,
+                label: "Fixture output".into(),
+                bounds: Rect {
+                    x,
+                    y: 0,
+                    width: 1000,
+                    height: 800,
+                },
+            });
+        }
+        let mut ui = CaptureUi::default();
+        assert!(ui.observe_host(host));
+        assert!(ui.select_mode(MODES[0]));
+        let Some(Effect::Submit(request)) = ui.activate(0) else {
+            panic!("synthetic three-output request expected")
+        };
+        assert_eq!(request.target, Target::Screens(vec![1, 2, 3]));
+        assert!(ui.complete(
+            request.stamp,
+            request.id,
+            Outcome::IncompleteFiles { saved, unsaved }
+        ));
+        assert_eq!(
+            status_text(&ui, 0),
+            "Some screenshots were saved; others could not be saved."
+        );
+    }
+}

@@ -605,6 +605,10 @@ pub struct FolderRequest {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Outcome {
     Saved(String),
+    /// Trusted terminal image-file publication retained a strict prefix of
+    /// the exact full-screen output set. Counts stay local; a generic
+    /// notification is never evidence of this result or its cardinality.
+    IncompleteFiles { saved: usize, unsaved: usize },
     Copied,
     Taken,
     RecordingStarted(u64),
@@ -1213,6 +1217,19 @@ impl CaptureUi {
                 request.mode.kind == Kind::Image
                     && request.destination != Destination::Clipboard
                     && naming::valid_result_basename(label, MAX_LABEL_BYTES)
+            }
+            Outcome::IncompleteFiles { saved, unsaved } => {
+                request.mode.kind == Kind::Image
+                    && request.mode.source == Source::Screen
+                    && request.destination != Destination::Clipboard
+                    && *saved > 0
+                    && *unsaved > 0
+                    && matches!(
+                        &request.target,
+                        Target::Screens(outputs)
+                            if outputs.len() > 1
+                                && saved.checked_add(*unsaved) == Some(outputs.len())
+                    )
             }
             Outcome::Copied => {
                 request.mode.kind == Kind::Image && request.destination == Destination::Clipboard
