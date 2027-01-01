@@ -23,7 +23,7 @@ use super::{
         Frame as SearchFrame, Outcome as SearchOutcome, Scope as SearchScope,
         Ticket as SearchTicket,
     },
-    wheel::{Frame as WheelFrame, WheelDelta, WheelGate},
+    wheel::{Frame as WheelFrame, PointerEnd, RootSwipe, WheelDelta, WheelGate},
 };
 use crate::application_icons::{self, DisplayIcons};
 use gpui::{
@@ -283,13 +283,23 @@ struct BlankFrame {
 }
 impl BlankFrame {
     fn hit(&self, point: Point<Pixels>) -> bool {
-        let contains = |bounds: &Bounds<Pixels>| {
-            point.x >= bounds.left()
-                && point.x < bounds.right()
-                && point.y >= bounds.top()
-                && point.y < bounds.bottom()
-        };
-        contains(&self.root) && !self.blocked.iter().any(contains)
+        self.inside(point)
+            && !self
+                .blocked
+                .iter()
+                .any(|bounds| Self::contains(bounds, point))
+    }
+    fn contains(bounds: &Bounds<Pixels>, point: Point<Pixels>) -> bool {
+        point.x >= bounds.left()
+            && point.x < bounds.right()
+            && point.y >= bounds.top()
+            && point.y < bounds.bottom()
+    }
+    fn inside(&self, point: Point<Pixels>) -> bool {
+        Self::contains(&self.root, point)
+    }
+    fn local_x(&self, point: Point<Pixels>) -> f64 {
+        f64::from(f32::from(point.x - self.root.left()))
     }
 }
 struct BlankPaint {
@@ -347,13 +357,17 @@ impl BlankPaint {
 struct BlankPress {
     frame: BlankFrame,
     start: Point<Pixels>,
+    swipe: Option<RootSwipe>,
 }
 impl BlankPress {
-    fn matches(&self, frame: &BlankFrame, point: Point<Pixels>) -> bool {
+    fn matches_click(&self, frame: &BlankFrame, point: Point<Pixels>) -> bool {
         &self.frame == frame
             && frame.hit(point)
             && f64::from(f32::from(point.x - self.start.x)).abs() < FLICK_THRESHOLD
     }
+}
+struct BlankRelease {
+    intent: Option<Intent>,
 }
 enum BlankZone {
     SearchRow,
@@ -397,7 +411,9 @@ fn blank_capture(paint: Rc<BlankPaint>, weak: gpui::WeakEntity<LauncherView>) ->
             w.on_mouse_event(move |e: &gpui::MouseMoveEvent, phase, w, cx| {
                 if phase == gpui::DispatchPhase::Capture {
                     let _ = moved.update(cx, |view, cx| {
-                        view.blank_move(&move_paint, e, w, cx);
+                        if view.blank_move(&move_paint, e, w, cx) {
+                            cx.stop_propagation();
+                        }
                     });
                 }
             });
@@ -406,9 +422,11 @@ fn blank_capture(paint: Rc<BlankPaint>, weak: gpui::WeakEntity<LauncherView>) ->
             w.on_mouse_event(move |e: &gpui::MouseUpEvent, phase, w, cx| {
                 if phase == gpui::DispatchPhase::Capture {
                     let _ = up.update(cx, |view, cx| {
-                        if let Some(intent) = view.blank_up(&up_paint, e, w, cx) {
+                        if let Some(release) = view.blank_up(&up_paint, e, w, cx) {
                             cx.stop_propagation();
-                            (view.dispatch)(intent, cx);
+                            if let Some(intent) = release.intent {
+                                (view.dispatch)(intent, cx);
+                            }
                         }
                     });
                 }
@@ -1009,9 +1027,17 @@ impl LauncherView {
         else {
             return false;
         };
+        let swipe = self.wheel_frame(&paint.metrics, w, cx).and_then(|wheel| {
+            self.wheel.begin_pointer(
+                &wheel,
+                frame.local_x(event.position),
+                cx.background_executor().now(),
+            )
+        });
         self.blank_press = Some(BlankPress {
             frame,
             start: event.position,
+            swipe,
         });
         true
     }
@@ -1022,19 +1048,40 @@ impl LauncherView {
         event: &gpui::MouseMoveEvent,
         w: &Window,
         cx: &App,
-    ) {
-        if !self.current_blank_paint(paint) || self.blank_press.is_none() {
-            return;
+    ) -> bool {
+        if !self.current_blank_paint(paint) {
+            return false;
         }
-        if event.pressed_button != Some(MouseButton::Left)
-            || !self.blank_frame(paint, w, cx).is_some_and(|frame| {
-                self.blank_press
-                    .as_ref()
-                    .is_some_and(|press| press.matches(&frame, event.position))
-            })
-        {
-            self.blank_press = None;
+        let Some(mut press) = self.blank_press.take() else {
+            return false;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            return false;
         }
+        let Some(frame) = self
+            .blank_frame(paint, w, cx)
+            .filter(|frame| press.frame == *frame && frame.inside(event.position))
+        else {
+            return false;
+        };
+        let moving = if let Some(swipe) = press.swipe.as_mut() {
+            let Some(moving) = swipe.update(
+                frame.local_x(event.position),
+                cx.background_executor().now(),
+            ) else {
+                return false;
+            };
+            moving
+        } else {
+            false
+        };
+        // A click remains strictly blank. A genuine threshold-crossing swipe
+        // owns pointer movement inside this exact root, including over tiles.
+        if moving || press.matches_click(&frame, event.position) {
+            self.blank_press = Some(press);
+            return moving;
+        }
+        false
     }
 
     fn blank_up(
@@ -1043,19 +1090,42 @@ impl LauncherView {
         event: &gpui::MouseUpEvent,
         w: &Window,
         cx: &App,
-    ) -> Option<Intent> {
+    ) -> Option<BlankRelease> {
         if !self.current_blank_paint(paint) {
             return None;
         }
-        let press = self.blank_press.take()?;
+        let mut press = self.blank_press.take()?;
         if event.button != MouseButton::Left {
             return None;
         }
         let frame = self.blank_frame(paint, w, cx)?;
-        press.matches(&frame, event.position).then_some(Intent {
-            pin: frame.pin,
-            operation: Op::DismissLauncher,
-        })
+        if press.frame != frame || !frame.inside(event.position) {
+            return None;
+        }
+        let dismiss = || BlankRelease {
+            intent: Some(Intent {
+                pin: frame.pin,
+                operation: Op::DismissLauncher,
+            }),
+        };
+        if let Some(swipe) = press.swipe.take() {
+            match self.wheel.end_pointer(
+                swipe,
+                frame.local_x(event.position),
+                cx.background_executor().now(),
+            ) {
+                PointerEnd::Ignored => None,
+                PointerEnd::Click => press.matches_click(&frame, event.position).then(dismiss),
+                PointerEnd::Settled(target) => Some(BlankRelease {
+                    intent: target.map(|target| Intent {
+                        pin: target.pin,
+                        operation: Op::Page(target.page),
+                    }),
+                }),
+            }
+        } else {
+            press.matches_click(&frame, event.position).then(dismiss)
+        }
     }
 
     fn cancel_blank(&mut self, paint: &Rc<BlankPaint>) {
@@ -2610,8 +2680,21 @@ impl LauncherView {
         let Some(frame) = frame else {
             return root;
         };
+        let pointer_paint = self.blank_paint.clone();
         root.on_scroll(cx.listener(move |view, event: &gpui::ScrollEvent, w, cx| {
             if view.snapshot.pin != pin {
+                return;
+            }
+            // A retained callback for old fullscreen paint must not cancel or
+            // supersede a newer background gesture, even with the same pin.
+            if frame.scope == MenuScope::Root
+                && matches!(view.snapshot.style, Style::Fullscreen(_))
+                && match (&pointer_paint, &view.blank_paint) {
+                    (Some(old), Some(current)) => !Rc::ptr_eq(old, current),
+                    (None, None) => false,
+                    _ => true,
+                }
+            {
                 return;
             }
             let now = cx.background_executor().now();
@@ -2632,6 +2715,7 @@ impl LauncherView {
                 view.wheel.revoke();
                 return;
             }
+            view.blank_press = None;
             let delta = match event.delta {
                 gpui::ScrollDelta::Lines(p) => WheelDelta::Lines(f64::from(p.x), f64::from(p.y)),
                 gpui::ScrollDelta::Pixels(p) => {
@@ -3148,7 +3232,7 @@ mod tests {
         assert!(emitted.borrow().is_empty());
 
         // Crossing the source flick threshold and returning never becomes
-        // a dismissal. Swipe motion itself is not wired by this slice.
+        // a dismissal. This single-page catalogue cannot turn a page.
         visual.simulate_mouse_down(blank, MouseButton::Left, no_mod);
         visual.simulate_mouse_move(point(blank.x + px(10.), blank.y), MouseButton::Left, no_mod);
         visual.simulate_mouse_move(blank, MouseButton::Left, no_mod);
@@ -3217,6 +3301,193 @@ mod tests {
         visual.update(|w, cx| w.draw(cx).clear(cx));
         visual.simulate_click(blank, no_mod);
         assert!(emitted.borrow().is_empty());
+    }
+
+    #[gpui::test]
+    fn fullscreen_background_swipe_proposes_current_page_once_and_waits_for_owner(
+        cx: &mut TestAppContext,
+    ) {
+        use std::time::Duration;
+        cx.update(lawn_toolkit::ui::init);
+        let mut model = Model::new(Layout::default());
+        model.reconcile(
+            (0..60)
+                .map(|i| InstalledApp {
+                    id: format!("fixture-{i:02}"),
+                    name: format!("Fixture {i:02}"),
+                    ..Default::default()
+                })
+                .collect(),
+        );
+        let pin = ViewPin {
+            context: ContextPin {
+                authority: 1,
+                session: 2,
+                output: 3,
+            },
+            context_revision: 4,
+            catalog: 5,
+            frame: 6,
+        };
+        let style = Style::Fullscreen(Margins::default());
+        let boot = ViewPin { frame: 5, ..pin };
+        let snapshot = Snapshot::from_model(boot, style, &model, 0, None, true);
+        let emitted = Rc::new(RefCell::new(Vec::new()));
+        let capture = emitted.clone();
+        let (host, visual) = cx.add_window_view(move |w, cx| {
+            LauncherView::new(
+                snapshot,
+                Rc::new(move |event, _| capture.borrow_mut().push(event)),
+                w,
+                cx,
+            )
+        });
+        // add_window_view opens its maximized initial frame. A resize with
+        // the same owner pin deliberately retires the old wheel geometry.
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(visual.update(|w, cx| {
+            let view = host.read(cx);
+            let frame = view.wheel_frame(&view.metrics(w), w, cx).unwrap();
+            view.wheel.matches_current(&frame)
+        }));
+        visual.simulate_resize(gpui::size(px(1000.), px(600.)));
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(!visual.update(|w, cx| {
+            let view = host.read(cx);
+            let frame = view.wheel_frame(&view.metrics(w), w, cx).unwrap();
+            view.wheel.matches_current(&frame)
+        }));
+        let snapshot = Snapshot::from_model(pin, style, &model, 0, None, true);
+        visual.update(|w, cx| host.update(cx, |v, cx| v.replace_snapshot(snapshot, w, cx)));
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        let executor = visual.update(|_, cx| cx.background_executor().clone());
+        let (left, right) = visual.update(|w, cx| {
+            let view = host.read(cx);
+            let wheel = view.wheel_frame(&view.metrics(w), w, cx).unwrap();
+            assert!(wheel.pages > 1);
+            assert!(view.wheel.matches_current(&wheel));
+            let frame = view.blank_paint.as_ref().unwrap().frame().unwrap();
+            let y = frame.root.top() + px(2.);
+            let left = point(frame.root.left() + frame.root.size.width / 4., y);
+            let right = point(frame.root.right() - frame.root.size.width / 4., y);
+            assert!(frame.hit(left));
+            assert!(frame.hit(right));
+            (left, right)
+        });
+        let no_mod = Modifiers::default();
+        fn flick(
+            visual: &mut gpui::VisualTestContext,
+            executor: &gpui::BackgroundExecutor,
+            host: &Entity<LauncherView>,
+            from: Point<Pixels>,
+            to: Point<Pixels>,
+            admitted: bool,
+        ) {
+            let no_mod = Modifiers::default();
+            visual.simulate_mouse_down(from, MouseButton::Left, no_mod);
+            assert_eq!(
+                visual.update(|_, cx| {
+                    host.read(cx)
+                        .blank_press
+                        .as_ref()
+                        .is_some_and(|press| press.swipe.is_some())
+                }),
+                admitted
+            );
+            executor.advance_clock(Duration::from_millis(10));
+            let first = point(from.x + (to.x - from.x) / 10., from.y);
+            visual.simulate_mouse_move(first, MouseButton::Left, no_mod);
+            executor.advance_clock(Duration::from_millis(10));
+            visual.simulate_mouse_move(to, MouseButton::Left, no_mod);
+            executor.advance_clock(Duration::from_millis(10));
+            visual.simulate_mouse_up(to, MouseButton::Left, no_mod);
+        }
+        flick(visual, &executor, &host, right, left, true);
+        assert_eq!(
+            &*emitted.borrow(),
+            &[Intent {
+                pin,
+                operation: Op::Page(1),
+            }]
+        );
+        assert!(visual.update(|_, cx| host.read(cx).wheel.has_pending()));
+        assert_eq!(visual.update(|_, cx| host.read(cx).snapshot.page), 0);
+        visual.simulate_mouse_up(left, MouseButton::Left, no_mod);
+        visual.simulate_click(left, no_mod);
+        flick(visual, &executor, &host, right, left, false);
+        visual.simulate_event(gpui::ScrollEvent {
+            position: left,
+            delta: gpui::ScrollDelta::Pages(gpui::point(0., -1.)),
+            modifiers: no_mod,
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+        assert_eq!(emitted.borrow().len(), 1);
+
+        let next = ViewPin { frame: 7, ..pin };
+        let snapshot = Snapshot::from_model(next, style, &model, 1, None, true);
+        visual.update(|w, cx| host.update(cx, |v, cx| v.replace_snapshot(snapshot, w, cx)));
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        executor.advance_clock(Duration::from_millis(400));
+        flick(visual, &executor, &host, left, right, true);
+        assert_eq!(emitted.borrow().len(), 2);
+        assert_eq!(
+            emitted.borrow().last(),
+            Some(&Intent {
+                pin: next,
+                operation: Op::Page(0),
+            })
+        );
+
+        let home = ViewPin { frame: 8, ..pin };
+        let snapshot = Snapshot::from_model(home, style, &model, 0, None, true);
+        visual.update(|w, cx| host.update(cx, |v, cx| v.replace_snapshot(snapshot, w, cx)));
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        executor.advance_clock(Duration::from_millis(400));
+        flick(visual, &executor, &host, left, right, true); // First-page edge never dismisses.
+        assert_eq!(emitted.borrow().len(), 2);
+        assert!(!visual.update(|_, cx| host.read(cx).wheel.has_pending()));
+
+        // A threshold-crossing gesture retired by geometry A→B→A cannot
+        // finish against the restored geometry.
+        visual.simulate_mouse_down(right, MouseButton::Left, no_mod);
+        visual.simulate_mouse_move(point(right.x - px(20.), right.y), MouseButton::Left, no_mod);
+        assert!(visual.update(|_, cx| host.read(cx).blank_press.is_some()));
+        visual.simulate_resize(gpui::size(px(500.), px(400.)));
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        visual.simulate_resize(gpui::size(px(1000.), px(600.)));
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        visual.simulate_mouse_up(left, MouseButton::Left, no_mod);
+        assert_eq!(emitted.borrow().len(), 2);
+
+        // The contradictory same-pin reflow retired frame8's wheel gate.
+        // Only a fresh owner projection may admit another gesture.
+        let fresh = ViewPin { frame: 9, ..pin };
+        let snapshot = Snapshot::from_model(fresh, style, &model, 0, None, true);
+        visual.update(|w, cx| host.update(cx, |v, cx| v.replace_snapshot(snapshot, w, cx)));
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+
+        // Wheel input replaces the held pointer, then the shared pending slot
+        // blocks every further pointer/wheel proposal until the owner's frame.
+        executor.advance_clock(Duration::from_millis(400));
+        visual.simulate_mouse_down(right, MouseButton::Left, no_mod);
+        visual.simulate_mouse_move(point(right.x - px(20.), right.y), MouseButton::Left, no_mod);
+        visual.simulate_event(gpui::ScrollEvent {
+            position: right,
+            delta: gpui::ScrollDelta::Pages(gpui::point(0., -1.)),
+            modifiers: no_mod,
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+        visual.simulate_mouse_up(left, MouseButton::Left, no_mod);
+        assert_eq!(emitted.borrow().len(), 3);
+        assert_eq!(
+            emitted.borrow().last(),
+            Some(&Intent {
+                pin: fresh,
+                operation: Op::Page(1),
+            })
+        );
     }
 
     #[gpui::test]
