@@ -721,3 +721,146 @@ fn invalid_saved_label_never_becomes_success_or_retained_path() {
     ));
     assert!(matches!(ui.phase(), Phase::Finished(Outcome::Saved(_))));
 }
+
+fn incomplete_files() -> Outcome {
+    Outcome::IncompleteFiles {
+        saved: 1,
+        unsaved: 1,
+    }
+}
+
+fn pending_screen_file(snapshot: HostSnapshot, destination: Destination) -> (CaptureUi, Request) {
+    let mut ui = CaptureUi::default();
+    assert!(ui.observe_host(snapshot));
+    assert!(ui.select_mode(MODES[0]));
+    assert!(ui.set_destination(Kind::Image, destination));
+    let Some(Effect::Submit(request)) = ui.activate(0) else {
+        panic!("synthetic full-screen request expected")
+    };
+    (ui, request)
+}
+
+#[test]
+fn exact_multiscreen_file_incomplete_is_one_current_terminal_result() {
+    let (mut ui, request) = pending_screen_file(
+        host(1, [true, false, false, false, false, false]),
+        Destination::Default,
+    );
+    assert_eq!(request.target, Target::Screens(vec![1, 2]));
+    let before = ui.view_revision();
+    assert!(!ui.complete(request.stamp, request.id + 1, incomplete_files()));
+    assert!(!ui.complete(stamp(2), request.id, incomplete_files()));
+    assert_eq!(ui.phase(), &Phase::Awaiting(request.clone()));
+    assert_eq!(ui.view_revision(), before);
+
+    assert!(ui.complete(request.stamp, request.id, incomplete_files()));
+    assert_eq!(ui.phase(), &Phase::Finished(incomplete_files()));
+    assert!(!ui.complete(request.stamp, request.id, incomplete_files()));
+    assert!(!ui.complete(
+        request.stamp,
+        request.id,
+        Outcome::Saved("fixture.png".into())
+    ));
+    assert!(!ui.recording_indicated());
+    // The terminal result is not a capture/retry request. A later explicit
+    // user activation is a distinct request, never an automatic replay.
+    let Some(Effect::Submit(next)) = ui.activate(1) else {
+        panic!("explicit next synthetic request expected")
+    };
+    assert!(next.id > request.id);
+    assert!(!ui.complete(request.stamp, request.id, incomplete_files()));
+    assert_eq!(ui.phase(), &Phase::Awaiting(next));
+}
+
+#[test]
+fn incomplete_counts_must_be_positive_and_partition_exact_pinned_outputs() {
+    for (saved, unsaved) in [(0, 2), (2, 0), (1, 2), (usize::MAX, 1)] {
+        let (mut ui, request) = pending_screen_file(host(1, [true; 6]), Destination::Default);
+        assert!(!ui.complete(
+            request.stamp,
+            request.id,
+            Outcome::IncompleteFiles { saved, unsaved }
+        ));
+        assert_eq!(
+            ui.phase(),
+            &Phase::Finished(Outcome::Failed("Invalid capture result".into()))
+        );
+        // Invalid current terminal result cannot be overwritten by a later
+        // correction to the same request.
+        assert!(!ui.complete(request.stamp, request.id, incomplete_files()));
+    }
+    let mut single = host(1, [true; 6]);
+    single.outputs.truncate(1);
+    let (mut ui, request) = pending_screen_file(single, Destination::Default);
+    assert_eq!(request.target, Target::Screens(vec![1]));
+    assert!(!ui.complete(request.stamp, request.id, incomplete_files()));
+    assert_eq!(
+        ui.phase(),
+        &Phase::Finished(Outcome::Failed("Invalid capture result".into()))
+    );
+}
+
+#[test]
+fn incomplete_files_never_applies_to_clipboard_region_or_recording() {
+    let (mut clipboard, request) = pending_screen_file(host(1, [true; 6]), Destination::Clipboard);
+    assert_eq!(request.target, Target::Screens(vec![1, 2]));
+    assert!(!clipboard.complete(request.stamp, request.id, incomplete_files()));
+    assert_eq!(
+        clipboard.phase(),
+        &Phase::Finished(Outcome::Failed("Invalid capture result".into()))
+    );
+    for mode in [MODES[1], MODES[2], MODES[3]] {
+        let mut ui = CaptureUi::default();
+        assert!(ui.observe_host(host(1, [true; 6])));
+        assert!(ui.select_mode(mode));
+        if mode.source == Source::Window {
+            let ticket = ui.begin_pick().unwrap();
+            assert!(ui.set_picked(
+                ticket,
+                Picked {
+                    token: 9,
+                    kind: PickKind::Window,
+                    output: 1,
+                    geometry: rect(-100, 10, 50, 80),
+                },
+            ));
+        }
+        let Some(Effect::Submit(request)) = ui.activate(0) else {
+            panic!("synthetic unsupported-result control request expected")
+        };
+        assert!(!ui.complete(request.stamp, request.id, incomplete_files()));
+        assert_eq!(
+            ui.phase(),
+            &Phase::Finished(Outcome::Failed("Invalid capture result".into()))
+        );
+        assert!(!ui.recording_indicated());
+    }
+}
+
+#[test]
+fn old_incomplete_result_cannot_replace_fresh_host_request() {
+    let (mut ui, old) = pending_screen_file(host(1, [true; 6]), Destination::Default);
+    let mut replacement = host(2, [true; 6]);
+    replacement.stamp.output_revision = 4;
+    replacement.outputs.push(Output {
+        id: 3,
+        label: "Fixture third".into(),
+        bounds: rect(1200, 0, 1000, 800),
+    });
+    assert!(ui.observe_host(replacement));
+    assert!(ui.select_mode(MODES[0]));
+    let Some(Effect::Submit(current)) = ui.activate(0) else {
+        panic!("fresh synthetic request expected")
+    };
+    let before = ui.view_revision();
+    assert!(!ui.complete(old.stamp, old.id, incomplete_files()));
+    assert_eq!(ui.phase(), &Phase::Awaiting(current.clone()));
+    assert_eq!(ui.view_revision(), before);
+    assert_eq!(current.target, Target::Screens(vec![1, 2, 3]));
+    let current_result = Outcome::IncompleteFiles {
+        saved: 1,
+        unsaved: 2,
+    };
+    assert!(ui.complete(current.stamp, current.id, current_result.clone()));
+    assert_eq!(ui.phase(), &Phase::Finished(current_result));
+}
