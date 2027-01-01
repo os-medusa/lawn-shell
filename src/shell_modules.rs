@@ -10,7 +10,7 @@ use crate::{
     clipboard_history::picker::PickerState,
     control_center::interaction::ControlCenter,
     dock::model::{DockModel, Scope as DockScope},
-    launcher::{launch::Launcher, locale::LauncherLocale, model::Layout},
+    launcher::{config::StartupLayout, launch::Launcher, locale::LauncherLocale},
     notification::{
         admission::Controller,
         storage::{Application as NotificationApplication, NotificationSettings},
@@ -57,8 +57,8 @@ pub struct ShellModules {
 }
 impl Global for ShellModules {}
 impl ShellModules {
-    /// Only shell_app::install constructs this foreground composition.
-    pub(crate) fn new(cx: &App) -> Self {
+    /// Only the shared shell_app installation constructs this composition.
+    pub(crate) fn new(cx: &App, launcher_layout: StartupLayout) -> Self {
         #[cfg(feature = "dbus")]
         let executor = cx.background_executor();
         #[cfg(not(feature = "dbus"))]
@@ -74,7 +74,7 @@ impl ShellModules {
             worker: GpuiSerialWorker::new(executor),
             osd: OsdModel::default(),
             control_center: ControlCenter::default(),
-            launcher: Launcher::new(Layout::default()),
+            launcher: Launcher::new(launcher_layout.into_layout()),
             clipboard: PickerState::default(),
             screenshot: CaptureUi::default(),
             dock: DockModel::default(),
@@ -224,6 +224,7 @@ impl ShellModules {
 #[cfg(all(test, feature = "ui-tests"))]
 mod tests {
     use super::*;
+    use crate::launcher::model::Layout;
     use crate::shell_app::{HostError, install};
     use lawn_toolkit::ui::application::Application;
     #[gpui::test]
@@ -263,6 +264,158 @@ mod tests {
                 "local draft"
             );
         });
+    }
+    #[gpui::test]
+    fn shared_app_installs_preloaded_launcher_layout_once(cx: &mut gpui::TestAppContext) {
+        use crate::{
+            launcher::{
+                config::{Paths, StartupLayout},
+                launch::{ContextPin, ViewPin},
+                model::Folder,
+            },
+            shell_app::install_with_launcher_layout,
+        };
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(temp.path().join("config")).unwrap();
+        let file = paths.shared_path();
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::set_permissions(
+            file.parent().unwrap().parent().unwrap(),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        fs::set_permissions(file.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
+        // Literal legacy schema, not a model-generated save.
+        let bytes = br#"schema = 1
+initialized = true
+order = ["mail.desktop", "folder:7", "terminal.desktop"]
+favorites = ["notes.desktop", "mail.desktop"]
+known = ["notes.desktop", "old.desktop", "mail.desktop", "editor.desktop", "terminal.desktop"]
+new_installed = ["notes.desktop"]
+
+[[folders]]
+id = "folder:7"
+name = "Work"
+children = ["editor.desktop", "notes.desktop"]
+"#;
+        fs::write(&file, bytes).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        let expected = Layout {
+            initialized: true,
+            order: vec![
+                "mail.desktop".into(),
+                "folder:7".into(),
+                "terminal.desktop".into(),
+            ],
+            folders: vec![Folder {
+                id: "folder:7".into(),
+                name: "Work".into(),
+                children: vec!["editor.desktop".into(), "notes.desktop".into()],
+            }],
+            favorites: vec!["notes.desktop".into(), "mail.desktop".into()],
+            known: vec![
+                "notes.desktop".into(),
+                "old.desktop".into(),
+                "mail.desktop".into(),
+                "editor.desktop".into(),
+                "terminal.desktop".into(),
+            ],
+            new_installed: vec!["notes.desktop".into()],
+        };
+        let startup = paths.load_startup_layout().unwrap();
+        cx.update(|app| {
+            assert!(app.try_global::<ShellModules>().is_none());
+            assert!(install_with_launcher_layout(app, startup).is_ok());
+            assert_eq!(Application::current(app).application_id(), "lawn-shell");
+            let modules = app.global_mut::<ShellModules>();
+            assert_eq!(modules.launcher().model().layout(), &expected);
+            assert!(modules.catalog().current().is_none());
+            assert!(modules.notification_admission().admission().is_none());
+            assert!(!modules.launcher().has_catalog());
+            assert!(!modules.launcher().is_busy());
+            assert!(modules.launcher().model().visible_rows().is_empty());
+            assert!(modules.dock().project().is_none());
+            assert!(modules.panel().project().is_none());
+            let unobserved = ViewPin {
+                context: ContextPin {
+                    authority: 1,
+                    session: 1,
+                    output: 1,
+                },
+                context_revision: 1,
+                catalog: 1,
+                frame: 1,
+            };
+            assert!(
+                !modules
+                    .launcher
+                    .presented(unobserved, vec!["mail.desktop".into()])
+            );
+            assert!(
+                modules
+                    .launcher
+                    .request_launch(unobserved, "mail.desktop")
+                    .is_none()
+            );
+            assert_eq!(
+                install_with_launcher_layout(app, StartupLayout::default()),
+                Err(HostError::AlreadyInstalled)
+            );
+            assert_eq!(
+                app.global::<ShellModules>().launcher().model().layout(),
+                &expected
+            );
+        });
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+        assert_eq!(fs::read_dir(file.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[gpui::test]
+    fn shared_app_missing_launcher_layout_is_default_and_no_file_created(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::{launcher::config::Paths, shell_app::install_with_launcher_layout};
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("missing");
+        let paths = Paths::new(missing.clone()).unwrap();
+        let bad_paths = Paths::new(temp.path().join("malformed")).unwrap();
+        let bad_file = bad_paths.shared_path();
+        let malformed = b"schema = 1\ninitialized = true\n";
+        fs::create_dir_all(bad_file.parent().unwrap()).unwrap();
+        fs::set_permissions(
+            bad_file.parent().unwrap().parent().unwrap(),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        fs::set_permissions(
+            bad_file.parent().unwrap(),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        fs::write(&bad_file, malformed).unwrap();
+        fs::set_permissions(&bad_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // A malformed file cannot supply a startup value. An explicitly
+        // missing state can, with no directory creation.
+        assert_eq!(
+            bad_paths.load_startup_layout().err().unwrap().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        let startup = paths.load_startup_layout().unwrap();
+        cx.update(|app| {
+            assert!(app.try_global::<ShellModules>().is_none());
+            assert!(app.try_global::<Application>().is_none());
+            assert!(install_with_launcher_layout(app, startup).is_ok());
+            let modules = app.global::<ShellModules>();
+            assert_eq!(modules.launcher().model().layout(), &Layout::default());
+            assert!(!modules.launcher().has_catalog());
+        });
+        assert!(!missing.exists());
+        assert_eq!(fs::read(&bad_file).unwrap(), malformed);
     }
     #[gpui::test]
     fn one_catalog_projects_both_consumers_and_revokes_on_invalid_newer(

@@ -69,6 +69,16 @@ or persistent search mutation is established by these fixtures.
   optimistic revisions and exclusive writer); the compatible local config codec is ported with directory locking and
   optimistic byte/identity CAS. Production writes remain disabled until the
   legacy writer handoff; synthetic temporary-directory tests only. Folder and favorites layout is local state.
+  The shared App installation can consume a detached `StartupLayout`
+  explicitly loaded by the caller from `Paths::load_startup_layout`.
+  It uses the existing read-only layout codec, never reads provider
+  preferences or ambient HOME, carries no CAS/writer authority, and a
+  malformed file remains an error. Missing state yields the default without
+  creating a directory. The existing default host path remains dormant and
+  does not read configuration. Canonical dormant order/folders/favorites/
+  known/badges are restored exactly; accepted older layouts retain the
+  existing model normalization without rewriting their bytes. A preloaded
+  layout supplies no installed registry, native context, or launch receipt.
 - Activation: typed one-shot current visible leaf/entry request only.
   The native adapter must verify actual current session, frame/input serial
   and installed entry revision before delegating to the existing desktop
