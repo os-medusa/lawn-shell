@@ -36,7 +36,7 @@ fixtures and hosted validator tests pass; no native subscription was tested.
 
 A persistent, lifetime-bound extension dispatch registration on GPUI's one
 existing Wayland connection is missing from the pinned stock GPUI Fast
-0.1.24 and Toolkit 6ba55a8. Standalone Dock's
+0.1.24. The current Toolkit pin is `72ff3ae`. Standalone Dock's
 [local native patch](https://github.com/os-medusa/lawn-dock/blob/c4d265cf2b80c9c160ad440bcfa77785b306bd49/patches/gpui-fast-linux-0.1.24-dock-native.patch)
 demonstrates nonblocking guest dispatch after the host read loop and retirement
 on window/connection loss; it is not part of the stock runtime. Toolkit's

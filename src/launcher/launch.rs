@@ -7,6 +7,7 @@
 //! trusted installed desktop registry, one-use activation and desktop launch
 //! adapter. No paths, command strings, shell, process or bus access here.
 use super::model::{App, Layout, Model};
+use crate::application_catalog::CatalogFence;
 use std::{
     collections::{BTreeMap, BTreeSet},
     time::{Duration, Instant},
@@ -182,6 +183,7 @@ pub struct Launcher {
     model: Model,
     catalog: Option<(u64, BTreeMap<String, VerifiedEntry>)>,
     catalog_high: u64,
+    catalog_fence: Option<CatalogFence>,
     context: Option<ContextPin>,
     context_revision: u64,
     presented: Option<Presented>,
@@ -195,6 +197,7 @@ impl Launcher {
             model: Model::new(layout),
             catalog: None,
             catalog_high: 0,
+            catalog_fence: None,
             context: None,
             context_revision: 0,
             presented: None,
@@ -206,13 +209,26 @@ impl Launcher {
     pub fn model(&self) -> &Model {
         &self.model
     }
+    #[cfg(feature = "gui")]
+    pub(crate) fn bind_catalog_fence(&mut self, fence: CatalogFence) {
+        self.catalog_fence = Some(fence);
+        self.presented = None;
+    }
+    fn catalog_fresh(&self, revision: u64) -> bool {
+        self.catalog_fence
+            .as_ref()
+            .is_none_or(|fence| fence.allows(revision))
+    }
     pub fn has_catalog(&self) -> bool {
-        self.catalog.is_some()
+        self.catalog
+            .as_ref()
+            .is_some_and(|(revision, _)| self.catalog_fresh(*revision))
     }
     pub fn is_busy(&self) -> bool {
         self.pending.is_some()
     }
-    /// Complete verified registry snapshot; failed scans call catalog_lost.
+    /// Complete verified registry snapshot; transient scan barriers retain
+    /// inert metadata, terminal loss clears it without touching layout.
     pub fn reconcile(&mut self, revision: u64, entries: Vec<VerifiedEntry>) -> bool {
         self.reconcile_inner(revision, entries, None)
     }
@@ -238,6 +254,7 @@ impl Launcher {
         self.catalog_high = revision;
         self.presented = None;
         self.catalog = None;
+        self.model.clear_catalog_display();
         if entries.len() > MAX_APPS {
             return false;
         }
@@ -258,13 +275,24 @@ impl Launcher {
         self.catalog = Some((revision, map));
         true
     }
-    pub fn catalog_lost(&mut self, revision: u64) -> bool {
+    /// Same-owner transient observation: retain the last accepted display
+    /// metadata but retire the exact catalog and all old frame proposals.
+    pub(crate) fn catalog_incomplete(&mut self, revision: u64) -> bool {
         if revision <= self.catalog_high {
             return false;
         }
         self.catalog_high = revision;
         self.catalog = None;
         self.presented = None;
+        true
+    }
+    /// Explicit owner loss, replacement or rejected complete observation.
+    /// Do not reconcile an empty catalog or edit the persistent layout.
+    pub fn catalog_lost(&mut self, revision: u64) -> bool {
+        if !self.catalog_incomplete(revision) {
+            return false;
+        }
+        self.model.clear_catalog_display();
         true
     }
     /// Trusted ordered context change/revocation; unknown is None.
@@ -296,6 +324,7 @@ impl Launcher {
         if self.context != Some(pin.context)
             || self.context_revision != pin.context_revision
             || self.catalog.as_ref().map(|x| x.0) != Some(pin.catalog)
+            || !self.catalog_fresh(pin.catalog)
             || pin.frame <= self.frame_high
             || ids.len() > MAX_APPS
         {
@@ -315,6 +344,7 @@ impl Launcher {
     }
     pub fn request_launch(&mut self, pin: ViewPin, id: &str) -> Option<LaunchRequest> {
         if self.pending.is_some()
+            || !self.catalog_fresh(pin.catalog)
             || self.context != Some(pin.context)
             || self.context_revision != pin.context_revision
             || !self
@@ -352,6 +382,7 @@ impl Launcher {
         self.pending = None;
         let p = receipt.pin;
         let exact = self.context == Some(p.view.context)
+            && self.catalog_fresh(p.view.catalog)
             && self.context_revision == p.view.context_revision
             && self.catalog.as_ref().is_some_and(|(revision, catalog)| {
                 *revision == p.view.catalog

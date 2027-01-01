@@ -25,6 +25,8 @@ pub mod panel;
 pub mod application_catalog;
 
 #[cfg(feature = "gui")]
+pub mod catalog_runtime;
+#[cfg(feature = "gui")]
 pub mod shell_modules;
 
 pub mod application_icons;

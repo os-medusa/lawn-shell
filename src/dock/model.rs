@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Adapted from lawn-dock 34de19fb (src/lib.rs, compositor_tasks.rs) and the
 //! pinned compositor DockModel/MinimizedWindows. No protocol authentication.
+use crate::application_catalog::CatalogFence;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::atomic::{AtomicU64, Ordering},
@@ -162,6 +163,8 @@ pub struct DockModel {
     tasks: Option<Vec<Task>>,
     catalogue_revision: u64,
     catalogue: BTreeMap<String, String>,
+    catalogue_complete: bool,
+    catalog_fence: Option<CatalogFence>,
     pins: Vec<String>,
     separate_minimized: bool,
 }
@@ -194,6 +197,7 @@ impl DockModel {
         self.revision = 0;
         self.catalogue_revision = 0;
         self.catalogue.clear();
+        self.catalogue_complete = false;
         self.pins.clear();
         self.unlocked = true;
         self.tasks = None;
@@ -319,6 +323,31 @@ impl DockModel {
         apps: Vec<Application>,
         pins: Vec<String>,
     ) -> bool {
+        self.catalogue_inner(scope, revision, apps, pins, true)
+    }
+    /// Inert display labels retained from the one last complete catalog.
+    /// The same scope and normal generation gate still apply; no installs.
+    pub(crate) fn catalogue_incomplete(
+        &mut self,
+        scope: Scope,
+        revision: u64,
+        apps: Vec<Application>,
+        pins: Vec<String>,
+    ) -> bool {
+        self.catalogue_inner(scope, revision, apps, pins, false)
+    }
+    #[cfg(feature = "gui")]
+    pub(crate) fn bind_catalog_fence(&mut self, fence: CatalogFence) {
+        self.catalog_fence = Some(fence);
+    }
+    fn catalogue_inner(
+        &mut self,
+        scope: Scope,
+        revision: u64,
+        apps: Vec<Application>,
+        pins: Vec<String>,
+        complete: bool,
+    ) -> bool {
         if self.scope != Some(scope) || !self.unlocked || revision <= self.catalogue_revision {
             return false;
         }
@@ -334,6 +363,7 @@ impl DockModel {
         // Bad newer data revokes launch authority immediately; prior pins may
         // remain inert within the same scope, never a new-session catalogue.
         self.catalogue.clear();
+        self.catalogue_complete = valid && complete;
         if valid {
             self.catalogue = next;
             self.pins = pins;
@@ -357,6 +387,11 @@ impl DockModel {
             revision: self.revision,
             projection: self.projection,
         };
+        let catalog_fresh = self.catalogue_complete
+            && self
+                .catalog_fence
+                .as_ref()
+                .is_none_or(|fence| fence.allows(self.catalogue_revision));
         let row = |id: &String, pinned| Row {
             id: id.clone(),
             label: self
@@ -365,7 +400,7 @@ impl DockModel {
                 .cloned()
                 .unwrap_or_else(|| id.clone()),
             pinned,
-            installed: self.catalogue.contains_key(id),
+            installed: catalog_fresh && self.catalogue.contains_key(id),
             occupied: false,
             windows: Vec::new(),
         };
@@ -415,6 +450,13 @@ impl DockModel {
     /// native press and compositor capability before dispatch; this is not a
     /// receipt and cannot be used to synthesize one.
     pub fn current_proposal(&self, intent: &Intent) -> bool {
+        if self
+            .catalog_fence
+            .as_ref()
+            .is_some_and(|fence| !fence.projected(self.catalogue_revision))
+        {
+            return false;
+        }
         let Some(p) = self.project() else {
             return false;
         };

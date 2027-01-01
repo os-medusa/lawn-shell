@@ -6,7 +6,8 @@
 #[cfg(feature = "dbus")]
 use crate::gpui_worker::{GpuiSerialWorker, NotificationLoop, ShellClock};
 use crate::{
-    application_catalog::{Catalog, Record, Stamp},
+    application_catalog::{Catalog, CatalogFence, Record, Stamp},
+    catalog_runtime::CatalogRuntime,
     clipboard_history::picker::PickerState,
     control_center::interaction::ControlCenter,
     dock::model::{DockModel, Scope as DockScope},
@@ -38,6 +39,8 @@ pub struct CatalogUpdate {
 
 pub struct ShellModules {
     catalog: Catalog,
+    registry_runtime: Option<CatalogRuntime>,
+    registry_route_selected: bool,
     notification_admission: Controller,
     // The eventual verified host binds the single actual service. Never
     // create a second NotificationState/Coordinator while this is live.
@@ -65,6 +68,8 @@ impl ShellModules {
         let _ = cx;
         Self {
             catalog: Catalog::default(),
+            registry_runtime: None,
+            registry_route_selected: false,
             notification_admission: Controller::default(),
             #[cfg(feature = "dbus")]
             live_notifications: None,
@@ -88,7 +93,7 @@ impl ShellModules {
     /// started. Owner/session authority must come from the verified host.
     pub fn begin_catalog(&mut self, owner: u64) -> CatalogUpdate {
         let before = self.catalog.generation();
-        let accepted = self.catalog.begin(owner);
+        let accepted = !self.registry_route_selected && self.catalog.begin(owner);
         self.publish_catalog_projection(before, accepted, None)
     }
     /// A complete already-verified observation. Malformed newer data advances
@@ -116,13 +121,139 @@ impl ShellModules {
         locale: Option<&LauncherLocale>,
     ) -> CatalogUpdate {
         let before = self.catalog.generation();
-        let accepted = self.catalog.replace(stamp, rows);
+        let accepted = !self.registry_route_selected && self.catalog.replace(stamp, rows);
         self.publish_catalog_projection(before, accepted, locale)
     }
     pub fn invalidate_catalog(&mut self, stamp: Stamp) -> CatalogUpdate {
         let before = self.catalog.generation();
-        let accepted = self.catalog.invalidate(stamp);
+        let accepted = !self.registry_route_selected && self.catalog.invalidate(stamp);
         self.publish_catalog_projection(before, accepted, None)
+    }
+    /// One explicit host-owned Registry route. A detached observation cannot
+    /// replace it, even after a fault; only a new native owner may restart it.
+    pub(crate) fn reserve_registry_owner(&mut self, fence: CatalogFence) -> Option<u64> {
+        if self
+            .registry_runtime
+            .as_ref()
+            .is_some_and(CatalogRuntime::is_live)
+        {
+            return None;
+        }
+        // A retired task is already fenced and disconnected. Its old retained
+        // handle can be dropped before installing the next exact incarnation.
+        drop(self.registry_runtime.take());
+        let owner = self.catalog.next_owner()?;
+        let before = self.catalog.generation();
+        self.registry_route_selected = true;
+        if !self.catalog.begin(owner) {
+            return None;
+        }
+        if !self.catalog.bind_fence(owner, fence.clone()) {
+            self.stop_registry_owner(owner, true);
+            return None;
+        }
+        self.launcher.bind_catalog_fence(fence.clone());
+        self.dock.bind_catalog_fence(fence);
+        let update = self.publish_catalog_projection(before, true, None);
+        if Self::projection_accepted(update) {
+            self.catalog.mark_projection_unavailable();
+            Some(owner)
+        } else {
+            self.stop_registry_owner(owner, true);
+            None
+        }
+    }
+    pub(crate) fn install_registry_runtime(&mut self, runtime: CatalogRuntime) -> bool {
+        if self.registry_runtime.is_some() || !self.catalog.owns(runtime.owner()) {
+            return false;
+        }
+        self.registry_runtime = Some(runtime);
+        true
+    }
+    pub(crate) fn registry_owner_current(&self, owner: u64) -> bool {
+        self.catalog.owns(owner)
+            && self
+                .registry_runtime
+                .as_ref()
+                .is_some_and(|runtime| runtime.owner() == owner && runtime.is_live())
+    }
+    fn projection_accepted(update: CatalogUpdate) -> bool {
+        update.advanced
+            && !update.exhausted
+            && update.launcher_updated
+            && update.dock_updated.is_none_or(|ok| ok)
+    }
+    pub(crate) fn registry_barrier(&mut self, stamp: Stamp) -> bool {
+        if !self.registry_owner_current(stamp.owner) {
+            return false;
+        }
+        let before = self.catalog.generation();
+        let accepted = self.catalog.incomplete(stamp);
+        let update = self.publish_catalog_projection(before, accepted, None);
+        let ok = accepted && Self::projection_accepted(update);
+        if ok {
+            self.catalog.mark_projection_unavailable();
+        }
+        ok
+    }
+    pub(crate) fn registry_complete(
+        &mut self,
+        stamp: Stamp,
+        rows: Option<Vec<Record>>,
+        locale: &LauncherLocale,
+        fence: &CatalogFence,
+    ) -> bool {
+        if !self.registry_owner_current(stamp.owner) {
+            return false;
+        }
+        let before = self.catalog.generation();
+        let accepted = match rows {
+            Some(rows) => self.catalog.replace(stamp, rows),
+            // The exact current observation was complete, but a bounded
+            // source projection could not be validated; never certify empty.
+            None => {
+                self.catalog.invalidate(stamp);
+                false
+            }
+        };
+        // This call runs on the one foreground owner after the Toolkit
+        // dispatch has returned. No callbacks are run during projection.
+        if accepted {
+            fence.publish(self.catalog.generation());
+        } else {
+            fence.revoke();
+        }
+        let update = self.publish_catalog_projection(before, accepted, Some(locale));
+        let ok = Self::projection_accepted(update);
+        if !ok {
+            fence.revoke();
+        } else if !accepted {
+            self.catalog.mark_projection_unavailable();
+        }
+        ok
+    }
+    /// Exact owner withdrawal is not an invented Registry revision. Allows a
+    /// faulting task to retire itself without dropping its own Task handle
+    /// while that future is currently executing.
+    pub(crate) fn stop_registry_owner(&mut self, owner: u64, cancel_task: bool) {
+        if let Some(runtime) = self
+            .registry_runtime
+            .as_mut()
+            .filter(|r| r.owner() == owner)
+        {
+            runtime.retire(cancel_task);
+        }
+        let before = self.catalog.generation();
+        let accepted = self.catalog.withdraw_owner(owner);
+        let update = self.publish_catalog_projection(before, accepted, None);
+        if accepted && Self::projection_accepted(update) {
+            self.catalog.mark_projection_unavailable();
+        }
+    }
+    pub(crate) fn stop_application_catalog(&mut self) {
+        if let Some(owner) = self.registry_runtime.as_ref().map(CatalogRuntime::owner) {
+            self.stop_registry_owner(owner, true);
+        }
     }
     fn publish_catalog_projection(
         &mut self,

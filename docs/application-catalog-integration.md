@@ -19,11 +19,37 @@ accepts only canonical .desktop identifiers without path separators; Bundle
 identity remains unresolved unless this exact relation is supplied. Never
 match by suffix guessing, display labels, PID, icon, executable, or path.
 
-The host owns actual registry lifecycle, source visibility (including
-TryExec/session desktop checks), entry identity, and current authenticated
-session. It must fan out the same current generation to each module, clear
-all projections immediately on owner replacement, incomplete scan, error or
-identity conflict, and revoke actual contexts on counter exhaustion. A local
-catalog observation does not grant launch, task action, notification-settings
-write, or Panel tray authority. No real registry scan or app execution is
-performed by this adapter or its fixtures.
+The normal host explicitly calls `shell_app::start_application_catalog`
+with ordered desktop and bundle roots, exact self-entry IDs, desktop names and
+projection locale. The default/dormant App installation still starts no scan.
+There is one shell-global Registry owner, installed with the lifetime of the
+host through `ShellModules`. GPUI drives the Toolkit service dispatcher’s
+pollable epoll fd from a retained foreground task rather than starting a
+second event loop or prescribing a polling interval. The owner subscribes
+before its initial observation, queues ordered bounded revision markers and
+retires itself on queue overflow, readiness/dispatch failure, explicit stop or
+App quit. No fallback scanner is launched.
+
+Toolkit `72ff3ae` chooses the actual scan language internally through
+`DesktopEntry::display_language()` (legacy settings/system locale); the Shell
+input language chooses explicit collation only, not a scanner-language
+override. The adapter uses source `should_show_in` (including Toolkit’s own
+`TryExec` display eligibility policy) for installed display eligibility and compares ordinary desktop ID against the relative path from
+the same complete registry observation and explicit root. It never resolves
+an arbitrary path, task ID, notification hint or bundle-to-Dock alias. No
+notification relation is inferred without its stronger independent source
+proof.
+
+Initial, Loading and Partial are invalidation barriers, never complete empty.
+The last complete display rows of the same owner remain inert; `current()` and
+existing Launcher/Dock launch gates retire the old generation synchronously
+on each Toolkit observation, then accept only an exact new Complete. Owner
+loss, replacement and malformed or conflicting newer rows retire all cached
+Launcher/Dock display metadata (not persistent layouts, favorites or pins).
+Without a complete observation the Dock receives an unavailable projection,
+not a fabricated complete empty catalog. Only a real Complete with zero rows
+represents empty installed data. Existing independent module contexts,
+pending receipts, roster and persistent layout/settings remain separate. A
+local installed-catalog observation does not grant launch permission, task
+action, notification-settings write, session, native input or Panel tray
+authority. No application command is copied or executed by this adapter.

@@ -100,6 +100,25 @@ pub fn install_with_launcher_layout(
     Ok(())
 }
 
+/// Start the single application catalog only from the explicitly admitted
+/// normal host callback, after installing ShellModules. Input roots, locale
+/// and desktop identities belong to that caller; dormant/default installation
+/// deliberately remains free of filesystem scanning. No session authority.
+pub fn start_application_catalog(
+    cx: &mut App,
+    inputs: crate::catalog_runtime::CatalogInputs,
+) -> std::io::Result<()> {
+    crate::catalog_runtime::start(cx, inputs)
+}
+
+/// Exact owner stop for the normal host's session/lifetime teardown. Also
+/// registered automatically by the live runtime for GPUI application quit.
+pub fn stop_application_catalog(cx: &mut App) {
+    if cx.has_global::<ShellModules>() {
+        cx.global_mut::<ShellModules>().stop_application_catalog();
+    }
+}
+
 // Pinned GPUI captures/removes both process environment variables when
 // the Linux platform is constructed, before with_windowing is applied.
 // The named-socket host must reject inherited credentials/FDs rather than

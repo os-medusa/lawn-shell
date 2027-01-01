@@ -299,6 +299,13 @@ impl Model {
         }
     }
 
+    /// Owner loss is not a successful empty scan. Retire only the displayed
+    /// metadata; persisted order, folders, favorites, known IDs and initial
+    /// catalog status stay exactly as they were.
+    pub(crate) fn clear_catalog_display(&mut self) {
+        self.apps.clear();
+    }
+
     pub fn app(&self, id: &str) -> Option<&App> {
         self.apps.get(id)
     }

@@ -32,7 +32,7 @@ service, file, native role or event loop is started by this installation.
 | Notifications | Model, D-Bus, history, DND, grouped center and thumbnails; synthetic UI/transport fixtures, live ownership pending |
 | OSD | Floating and attached level/content projections and local gesture fencing; no real role/device dispatch |
 | Control Center | Source-informed state, grouped/expanded layout, stock Toolkit control fixtures; real service adapters and native role pending |
-| Launcher | Internal model, layout/config codec and Classic/FullScreen stock view; catalog/activation/legacy handoff pending |
+| Launcher | Internal model, layout/config codec and Classic/FullScreen stock view; catalog owner adapter available; native host activation/legacy handoff pending |
 | Clipboard history | Local validated codec/picker/store and native synthetic view; actual authorized selection delivery and ownership pending |
 | Screenshot UI | Local capture-mode/selection/result fencing and stock toolbar/selection fixtures; real capture remains compositor-owned |
 | Dock and Panel | Task/status/menu models, native role options, stock strip and calendar/clock fixtures; supervised native integration pending |
@@ -41,8 +41,9 @@ The migration is based on the reviewed Lawn Compositor snapshot `3b2dad0c87e13a2
 
 ## Build and run
 
-The workspace pins Rust 1.100.1 and Lawn Toolkit 6ba55a8. Ordinary builds use
-stock GPUI Fast 0.1.24; native frame feedback is not enabled by default. On Linux with the
+The workspace pins Rust 1.100.1 and Lawn Toolkit `72ff3ae`. Ordinary builds use
+stock GPUI Fast 0.1.24; native frame feedback and exact output inventory are
+not enabled by default. On Linux with the
 standard GPUI Fast Wayland build dependencies installed:
 
 ```sh
@@ -57,12 +58,16 @@ cargo run --locked -- --version
 For the optional original native short-date formatter, install ICU4C development files and pkg-config (Debian/Ubuntu: `libicu-dev`, `pkg-config`), then run `cargo build --locked --features native-locale`. Its deterministic native tests use `TZ=UTC LC_ALL=C cargo test --locked --no-default-features --features native-locale`.
 
 The optional, unmounted [native frame feedback adapter](docs/native-frame-presentation.md)
-requires explicitly prepared GPUI overlays. Ordinary builds do not use them.
+and optional `native-output-inventory` require explicitly prepared GPUI
+overlays. Ordinary builds do not use them. A deployable native host must use
+both features with the exact pinned overlays.
 
 The executable currently exposes help and version only. The module service
 can be exercised with isolated fixtures; normal startup is deliberately not
 enabled until the presentation authority contract below is available and
-the actual native UI lifecycle is verified.
+the actual native UI lifecycle is verified. One explicit
+[application catalog owner](docs/application-catalog-integration.md) can be
+attached by that host; dormant installation still starts no scanner.
 
 The isolated tests cover model lifecycle, D-Bus wire behavior, serial service
 cancellation and failure, legacy history/settings, installed application

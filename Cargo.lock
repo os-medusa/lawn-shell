@@ -3167,7 +3167,7 @@ dependencies = [
 [[package]]
 name = "lawn-locale-icu"
 version = "0.1.0"
-source = "git+https://github.com/os-medusa/lawn-toolkit.git?rev=6ba55a86d25c2b543159d9a282ab04f44f428304#6ba55a86d25c2b543159d9a282ab04f44f428304"
+source = "git+https://github.com/os-medusa/lawn-toolkit.git?rev=72ff3aef2aeddcdf82417314af0b2746384b4415#72ff3aef2aeddcdf82417314af0b2746384b4415"
 dependencies = [
  "pkg-config",
 ]
@@ -3177,6 +3177,7 @@ name = "lawn-shell"
 version = "0.1.0"
 dependencies = [
  "async-channel",
+ "async-io",
  "futures-lite",
  "gpui-fast",
  "gpui-fast-platform",
@@ -3196,7 +3197,7 @@ dependencies = [
 [[package]]
 name = "lawn-toolkit"
 version = "0.1.0"
-source = "git+https://github.com/os-medusa/lawn-toolkit.git?rev=6ba55a86d25c2b543159d9a282ab04f44f428304#6ba55a86d25c2b543159d9a282ab04f44f428304"
+source = "git+https://github.com/os-medusa/lawn-toolkit.git?rev=72ff3aef2aeddcdf82417314af0b2746384b4415#72ff3aef2aeddcdf82417314af0b2746384b4415"
 dependencies = [
  "dlib",
  "flate2",

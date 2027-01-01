@@ -151,7 +151,7 @@ jobs:
           fi
           # Show the exact public Toolkit and stock test graph separately.
           cargo +1.100.1 tree --locked --features ui-tests,dbus-tests -e features -i lawn-toolkit | tee "$scratch/toolkit-graph.log"
-          grep -E 'lawn-toolkit v0[.]1[.]0 .*#6ba55a86' "$scratch/toolkit-graph.log"
+          grep -E 'lawn-toolkit v0[.]1[.]0 .*#72ff3aef' "$scratch/toolkit-graph.log"
           cargo +1.100.1 tree --locked --features ui-tests,dbus-tests -e features > "$scratch/stock-graph.log"
           grep -E 'gpui-fast v0[.]1[.]24([[:space:]]|$)' "$scratch/stock-graph.log"
           if grep -E '(lawn-shell|lawn-toolkit|gpui-fast|gpui-fast-platform|gpui-fast-linux) feature "native-frame-presentation"' "$scratch/stock-graph.log"; then

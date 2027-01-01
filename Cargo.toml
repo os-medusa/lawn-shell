@@ -14,16 +14,17 @@ repository = "https://github.com/os-medusa/lawn-shell"
 
 [features]
 default = ["gui", "dbus"]
-gui = ["dep:gpui", "dep:gpui_platform", "lawn-toolkit/gpui-fast", "jiff/tz-system", "jiff/tzdb-zoneinfo"]
+gui = ["dep:gpui", "dep:gpui_platform", "lawn-toolkit/gpui-fast", "jiff/tz-system", "jiff/tzdb-zoneinfo", "dep:async-io", "dep:async-channel", "dep:futures-lite"]
 dbus = ["dep:zbus", "dep:async-channel", "dep:futures-lite"]
 dbus-tests = ["dbus", "zbus/p2p", "zbus/bus-impl"]
 native-locale = ["lawn-toolkit/native-locale"]
 isolated-content-smoke = ["native-frame-presentation", "dep:async-channel"]
 native-frame-presentation = ["gui", "lawn-toolkit/native-frame-presentation"]
+native-output-inventory = ["gui", "lawn-toolkit/native-output-inventory"]
 ui-tests = ["gui", "gpui/test-support", "lawn-toolkit/gpui-test-support"]
 
 [dependencies]
-lawn-toolkit = { git = "https://github.com/os-medusa/lawn-toolkit.git", rev = "6ba55a86d25c2b543159d9a282ab04f44f428304", default-features = false }
+lawn-toolkit = { git = "https://github.com/os-medusa/lawn-toolkit.git", rev = "72ff3aef2aeddcdf82417314af0b2746384b4415", default-features = false }
 jiff = { version = "=1.1.1", default-features = false, features = ["std"] }
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
@@ -34,6 +35,7 @@ icu_casemap = { version = "=2.4.0", default-features = false, features = ["compi
 rustix = { version = "=1.1.7", features = ["fs", "process"] }
 png = "=0.18.1"
 async-channel = { version = "=2.5.0", optional = true }
+async-io = { version = "=2.7.0", optional = true }
 futures-lite = { version = "=2.7.0", optional = true }
 zbus = { version = "=5.19.0", default-features = false, features = ["async-io", "blocking-api"], optional = true }
 gpui = { package = "gpui-fast", version = "=0.1.24", default-features = false, optional = true }
