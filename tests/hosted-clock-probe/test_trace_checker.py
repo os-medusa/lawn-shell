@@ -1,0 +1,217 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Synthetic regression of the clock wire checker, not native qualification."""
+import contextlib
+import io
+import unittest
+from check_trace import check
+
+
+def fixture(retry=False):
+    lines = [
+        'wl_registry#2.global(7, "wl_output", 4)',
+        'wl_registry#2.bind(7, "wl_output", 4, new id wl_output#17)',
+        'wl_registry#2.bind(8, "wp_presentation", 1, new id wp_presentation#18)',
+        'wl_registry#2.bind(9, "zwlr_layer_shell_v1", 1, new id zwlr_layer_shell_v1#19)',
+        'wl_output#17.geometry(0, 0, 200, 150, 0, "headless", "test", 0)',
+        'wl_output#17.mode(1, 800, 600, 60000)',
+        'wl_output#17.scale(1)',
+        'SHELL-CLOCK-SELECTED output=Some(DisplayId(17)) viewport=800x600',
+        'zwlr_layer_shell_v1#19.get_layer_surface(new id zwlr_layer_surface_v1#31, wl_surface#21, wl_output#17, 1, "lawn-shell-passive-clock-fixture")',
+        'zwlr_layer_surface_v1#31.set_anchor(13)',
+        'zwlr_layer_surface_v1#31.set_size(800, 32)',
+        'zwlr_layer_surface_v1#31.set_keyboard_interactivity(0)',
+        'zwlr_layer_surface_v1#31.set_exclusive_zone(0)',
+        'wl_compositor#3.create_region(new id wl_region#41)',
+        'wl_surface#21.set_input_region(wl_region#41)',
+        'wl_region#41.destroy()',
+        'wl_surface#21.commit()',
+        'zwlr_layer_surface_v1#31.configure(71, 800, 32)',
+        'zwlr_layer_surface_v1#31.ack_configure(71)',
+    ]
+
+    def frame(phase, attempt, receipt, label, discard=False):
+        lines.extend([
+            f'SHELL-CLOCK-REGISTER phase={phase} attempt={attempt} text={label}',
+            f'wp_presentation#18.feedback(wl_surface#21, new id wp_presentation_feedback#{receipt})',
+            f'wl_surface#21.attach(wl_buffer#{receipt+10}, 0, 0)',
+            'wl_surface#21.commit()',
+            f'wp_presentation_feedback#{receipt}.sync_output(wl_output#17)',
+            f'wp_presentation_feedback#{receipt}.' + ('discarded()' if discard else 'presented(0, 1, 0, 0, 0, 1, 0)'),
+        ])
+        if not discard:
+            lines.append(f'SHELL-CLOCK-PRESENTED phase={phase} attempt={attempt} text={label} output=Some(DisplayId(17))')
+
+    if retry:
+        frame(1, 1, 50, '12:34', discard=True)
+        lines.append('SHELL-CLOCK-RETRY phase=1 from=1 to=2 terminal=Discarded')
+    frame(1, 2 if retry else 1, 51, '12:34')
+    lines.extend([
+        'SHELL-CLOCK-UNCHANGED phase=1 text=12:34',
+        'SHELL-CLOCK-CHANGED phase=2 text=12:35',
+    ])
+    frame(2, 1, 52, '12:35')
+    lines.extend([
+        'SHELL-CLOCK-RETIRED phase=2 late_observation_ignored=true held_receipt_ignored=true',
+        'zwlr_layer_surface_v1#31.destroy()',
+        'wl_surface#21.destroy()',
+        'PASS SHELL-PASSIVE-CLOCK content-only changed-minute retired no-actions',
+    ])
+    return lines
+
+
+class ClockWireTests(unittest.TestCase):
+    def verify(self, lines):
+        with contextlib.redirect_stdout(io.StringIO()):
+            check(lines)
+
+    def reject(self, lines, reason=None):
+        expected = self.assertRaises(AssertionError) if reason is None else self.assertRaisesRegex(AssertionError, reason)
+        with contextlib.redirect_stdout(io.StringIO()), expected:
+            check(lines)
+
+    def test_two_exact_receipts_and_retirement(self):
+        self.verify(fixture())
+        self.verify(fixture(retry=True))
+
+    def test_null_wrong_or_other_layer_output(self):
+        for wrong in ('nil, 1', 'wl_output#99, 1', 'wl_output#17, 2'):
+            self.reject([s.replace('wl_output#17, 1, "lawn-shell-passive-clock-fixture"', wrong+', "lawn-shell-passive-clock-fixture"') for s in fixture()])
+
+    def test_wrong_native_geometry_or_anchor(self):
+        for original, changed in [
+            ('set_anchor(13)', 'set_anchor(1)'),
+            ('set_size(800, 32)', 'set_size(800, 40)'),
+            ('configure(71, 800, 32)', 'configure(71, 800, 40)'),
+            ('ack_configure(71)', 'ack_configure(72)'),
+        ]:
+            self.reject([s.replace(original, changed) for s in fixture()])
+
+    def test_mapped_commits_cannot_acquire_input_or_reservation(self):
+        for request in (
+            'wl_surface#21.set_input_region(nil)',
+            'zwlr_layer_surface_v1#31.set_keyboard_interactivity(1)',
+            'zwlr_layer_surface_v1#31.set_exclusive_zone(32)',
+        ):
+            lines = fixture()
+            index = lines.index('SHELL-CLOCK-UNCHANGED phase=1 text=12:34')
+            lines[index:index] = [request, 'wl_surface#21.commit()']
+            self.reject(lines)
+
+    def test_nonempty_region_before_first_mapping(self):
+        lines = fixture()
+        lines.insert(lines.index('wl_surface#21.set_input_region(wl_region#41)'), 'wl_region#41.add(0, 0, 800, 32)')
+        self.reject(lines)
+
+    def test_changed_minute_requires_own_native_receipt(self):
+        self.reject([s for s in fixture() if not s.startswith('wp_presentation_feedback#52.presented(')])
+        self.reject([s.replace('wp_presentation_feedback#52.sync_output(wl_output#17)', 'wp_presentation_feedback#52.sync_output(wl_output#99)') for s in fixture()])
+        lines = fixture(retry=True)
+        self.reject([s for s in lines if not s.startswith('wp_presentation_feedback#51.presented(')])
+
+    def test_stale_detached_root_cannot_credit_receipt(self):
+        lines = fixture()
+        index = lines.index('SHELL-CLOCK-PRESENTED phase=2 attempt=1 text=12:35 output=Some(DisplayId(17))')
+        lines[index:index] = ['wl_surface#21.attach(nil, 0, 0)', 'wl_surface#21.commit()']
+        self.reject(lines)
+
+    def test_missing_unchanged_or_changed_or_retirement(self):
+        for marker in ('SHELL-CLOCK-UNCHANGED', 'SHELL-CLOCK-CHANGED', 'SHELL-CLOCK-RETIRED', 'zwlr_layer_surface_v1#31.destroy', 'wl_surface#21.destroy'):
+            self.reject([s for s in fixture() if not s.startswith(marker)])
+
+    def test_duplicate_registration_and_unexpected_xdg_role(self):
+        lines = fixture()
+        index = lines.index('SHELL-CLOCK-REGISTER phase=1 attempt=1 text=12:34')
+        lines.insert(index, lines[index])
+        self.reject(lines)
+        self.reject(fixture() + ['xdg_wm_base#90.get_xdg_surface(new id xdg_surface#91, wl_surface#92)'])
+
+    def test_own_close_or_protocol_error_cannot_continue_between_minutes(self):
+        for event, reason in (
+            ('zwlr_layer_surface_v1#31.closed()', 'role closed'),
+            ('wl_display@1.error(wl_surface@21, 0, "fixture error")', 'protocol error'),
+        ):
+            with self.subTest(event=event):
+                lines = fixture()
+                index = lines.index('SHELL-CLOCK-CHANGED phase=2 text=12:35')
+                lines.insert(index, event)
+                self.reject(lines, reason)
+
+    def test_selected_output_cannot_be_released_or_removed_and_restored(self):
+        for events, reason in (
+            (['wl_output@17.release()'], 'output released'),
+            (['wl_registry#2.global_remove(7)', 'wl_registry#2.global(7, "wl_output", 4)'], 'output removed'),
+        ):
+            with self.subTest(events=events):
+                lines = fixture()
+                index = lines.index('SHELL-CLOCK-CHANGED phase=2 text=12:35')
+                lines[index:index] = events
+                self.reject(lines, reason)
+
+    def test_null_detach_and_remap_break_continuity_between_minutes(self):
+        lines = fixture()
+        index = lines.index('SHELL-CLOCK-CHANGED phase=2 text=12:35')
+        lines[index:index] = [
+            'wl_surface#21.attach(nil, 0, 0)',
+            'wl_surface#21.commit()',
+            'zwlr_layer_surface_v1#31.configure(72, 800, 32)',
+            'zwlr_layer_surface_v1#31.ack_configure(72)',
+            'wl_surface#21.attach(wl_buffer#85, 0, 0)',
+            'wl_surface#21.commit()',
+        ]
+        self.reject(lines, 'detached before retirement')
+
+    def test_ack_must_follow_observed_configure(self):
+        lines = fixture()
+        configure = 'zwlr_layer_surface_v1#31.configure(71, 800, 32)'
+        ack = 'zwlr_layer_surface_v1#31.ack_configure(71)'
+        lines.remove(ack)
+        lines.insert(lines.index(configure), ack)
+        self.reject(lines, 'ack lacks current observed configure')
+
+    def test_same_serial_new_configure_cannot_credit_previous_commit(self):
+        for events in (
+            ['zwlr_layer_surface_v1#31.configure(71, 800, 32)'],
+            ['zwlr_layer_surface_v1#31.configure(71, 800, 32)',
+             'zwlr_layer_surface_v1#31.ack_configure(71)'],
+            ['zwlr_layer_surface_v1#31.configure(71, 800, 32)',
+             'zwlr_layer_surface_v1#31.ack_configure(71)', 'wl_surface#21.commit()'],
+        ):
+            with self.subTest(events=events):
+                lines = fixture()
+                marker = 'SHELL-CLOCK-PRESENTED phase=2 attempt=1 text=12:35 output=Some(DisplayId(17))'
+                index = lines.index(marker)
+                lines[index:index] = events
+                self.reject(lines, 'lacks matching current wire evidence')
+
+    def test_retired_clock_cannot_submit_another_buffer(self):
+        lines = fixture()
+        index = lines.index('zwlr_layer_surface_v1#31.destroy()')
+        lines[index:index] = ['wl_surface#21.attach(wl_buffer#85, 0, 0)', 'wl_surface#21.commit()']
+        self.reject(lines, 'submitted new content after retirement')
+
+    def test_new_configure_retry_and_removal_cleanup_are_valid(self):
+        lines = fixture(retry=True)
+        index = lines.index('SHELL-CLOCK-REGISTER phase=1 attempt=2 text=12:34')
+        lines[index:index] = [
+            'zwlr_layer_surface_v1#31.configure(72, 800, 32)',
+            'zwlr_layer_surface_v1#31.ack_configure(72)',
+        ]
+        index = lines.index('zwlr_layer_surface_v1#31.destroy()')
+        # Actual probe clears/commits its already empty region before remove;
+        # no new buffer is submitted. Final teardown can also detach/release.
+        lines[index:index] = [
+            'wl_compositor#3.create_region(new id wl_region#42)',
+            'wl_surface#21.set_input_region(wl_region#42)',
+            'wl_region#42.destroy()',
+            'wl_surface#21.commit()',
+            'wl_surface#21.attach(nil, 0, 0)',
+            'wl_surface#21.commit()',
+        ]
+        index = lines.index('PASS SHELL-PASSIVE-CLOCK content-only changed-minute retired no-actions')
+        lines[index:index] = ['wl_output#17.release()', 'wl_registry#2.global_remove(7)']
+        self.verify([line.replace('#', '@') for line in lines])
+
+
+if __name__ == "__main__":
+    unittest.main()

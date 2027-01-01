@@ -135,6 +135,26 @@ pub fn run_wayland_host(
     error.get().map_or(Ok(()), Err)
 }
 
+/// Shared entry for disposable diagnostics, using the existing exact
+/// private-runtime preflight and single App host. Not authentication.
+#[cfg(feature = "isolated-content-smoke")]
+pub(crate) fn run_private_diagnostic_host(
+    socket: &Path,
+    on_started: impl FnOnce(&mut App) + 'static,
+) -> Result<(), &'static str> {
+    let runtime = crate::notification::isolated_smoke_target::private_target(socket, |key| {
+        std::env::var_os(key)
+    })?;
+    let environment = GraphicalEnvironment {
+        wayland_display: Some(socket.as_os_str().to_owned()),
+        xdg_runtime_dir: Some(runtime.into_os_string()),
+        x11_display: None,
+        current_desktop: None,
+        activation_token: None,
+    };
+    run_wayland_host(environment, on_started).map_err(|_| "could not run the isolated Wayland host")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

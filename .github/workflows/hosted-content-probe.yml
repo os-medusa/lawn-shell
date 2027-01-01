@@ -82,6 +82,8 @@ jobs:
           grep -Fx "running 1 test" "$trial/preflight.log"
           grep -E "^test result: ok[.] 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;" "$trial/preflight.log"
           env -i PATH=/usr/bin:/bin LC_ALL=C bash tests/hosted-content-probe/run.sh "$trial/target/debug/lawn-shell" tests/hosted-content-probe/check_trace.py "$GITHUB_WORKSPACE/hosted-content-probe-logs"
+          python3 -B tests/hosted-clock-probe/test_trace_checker.py -v
+          env -i PATH=/usr/bin:/bin LC_ALL=C bash tests/hosted-clock-probe/run.sh "$trial/target/debug/lawn-shell" tests/hosted-clock-probe/check_trace.py "$GITHUB_WORKSPACE/hosted-content-probe-logs/clock"
           cd "$GITHUB_WORKSPACE"
           git diff --exit-code -- Cargo.toml Cargo.lock src
       - name: Keep actual hosted test-compositor traces

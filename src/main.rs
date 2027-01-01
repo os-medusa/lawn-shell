@@ -10,6 +10,8 @@ enum Command {
     Invalid,
     #[cfg(feature = "isolated-content-smoke")]
     Smoke(std::path::PathBuf),
+    #[cfg(feature = "isolated-content-smoke")]
+    ClockSmoke(std::path::PathBuf),
 }
 
 fn command(args: &[OsString]) -> Command {
@@ -19,6 +21,8 @@ fn command(args: &[OsString]) -> Command {
         [flag] if flag == "--version" => Command::Version,
         #[cfg(feature = "isolated-content-smoke")]
         [flag, socket] if flag == "--isolated-content-smoke" => Command::Smoke(socket.into()),
+        #[cfg(feature = "isolated-content-smoke")]
+        [flag, socket] if flag == "--isolated-clock-smoke" => Command::ClockSmoke(socket.into()),
         _ => Command::Invalid,
     }
 }
@@ -33,6 +37,10 @@ fn main() -> ExitCode {
             #[cfg(feature = "isolated-content-smoke")]
             println!(
                 "Test build: --isolated-content-smoke ABSOLUTE_PRIVATE_SOCKET (disposable harness only)."
+            );
+            #[cfg(feature = "isolated-content-smoke")]
+            println!(
+                "Test build: --isolated-clock-smoke ABSOLUTE_PRIVATE_SOCKET (disposable harness only)."
             );
             return ExitCode::SUCCESS;
         }
@@ -51,6 +59,11 @@ fn main() -> ExitCode {
                 Err(error) => eprintln!("Isolated smoke refused or failed: {error}."),
             }
         }
+        #[cfg(feature = "isolated-content-smoke")]
+        Command::ClockSmoke(socket) => match lawn_shell::panel::run_isolated_clock_smoke(&socket) {
+            Ok(()) => return ExitCode::SUCCESS,
+            Err(error) => eprintln!("Isolated clock smoke refused or failed: {error}."),
+        },
     }
     ExitCode::FAILURE
 }
@@ -76,5 +89,31 @@ mod tests {
         assert_eq!(command(&args), Command::Invalid);
         #[cfg(feature = "isolated-content-smoke")]
         assert_eq!(command(&args), Command::Smoke("/tmp/a".into()));
+    }
+
+    #[test]
+    fn clock_smoke_is_explicit_and_never_mixed_with_other_commands() {
+        assert_eq!(command(&[]), Command::Dormant);
+        for args in [
+            vec!["--isolated-clock-smoke"],
+            vec!["--help", "--isolated-clock-smoke"],
+            vec!["--isolated-clock-smoke", "/tmp/a", "--version"],
+            vec![
+                "--isolated-clock-smoke",
+                "/tmp/a",
+                "--isolated-content-smoke",
+                "/tmp/b",
+            ],
+        ] {
+            assert_eq!(
+                command(&args.into_iter().map(OsString::from).collect::<Vec<_>>()),
+                Command::Invalid
+            );
+        }
+        let args = ["--isolated-clock-smoke".into(), "/tmp/a".into()];
+        #[cfg(not(feature = "isolated-content-smoke"))]
+        assert_eq!(command(&args), Command::Invalid);
+        #[cfg(feature = "isolated-content-smoke")]
+        assert_eq!(command(&args), Command::ClockSmoke("/tmp/a".into()));
     }
 }

@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(super) fn private_target(
+pub(crate) fn private_target(
     socket: &Path,
     env: impl Fn(&str) -> Option<OsString>,
 ) -> Result<PathBuf, &'static str> {

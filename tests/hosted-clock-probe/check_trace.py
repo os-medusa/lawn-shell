@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2022 - 2025 Zed Industries, Inc.
+# Copyright 2026 Longbridge.
+"""Independent wire control for a disposable single-root passive clock.
+Derived from the existing hosted-content-probe checker. This confirms root
+content presentation, not glyph pixels, real Lawn session authority, or scanout.
+"""
+import re
+import sys
+
+
+def check(lines):
+    selected = None
+    registry_for, globals_for, active = {}, {}, {}
+    modes, scales, transforms, regions = {}, {}, {}, {}
+    root = role = role_registry = None
+    role_destroyed = root_destroyed = False
+    geometry = configured = ack = anchor = exclusive = keyboard = layer = None
+    configure_generation = 0
+    committed_config = None
+    empty_input = False
+    attach = None
+    mapped = False
+    ever_mapped = False
+    attachment_epoch = 0
+    pending, positives = {}, {}
+    next_pin = (1, 1)
+    registered = None
+    accepted = []
+    unchanged = changed = retired = passed = False
+    labels = {1: "12:34", 2: "12:35"}
+
+    def safe_role():
+        binding = globals_for.get(selected)
+        return (
+            root is not None and not root_destroyed and not role_destroyed
+            and layer == 1 and anchor == 13 and exclusive == 0 and keyboard == 0
+            and geometry == (800, 32) and empty_input
+            and configured is not None and configured[2:] == (800, 32)
+            and ack == configured[0]
+            and binding is not None and active.get(role_registry) == {binding[1]}
+            and modes.get(selected) == (800, 600)
+            and scales.get(selected) == 1 and transforms.get(selected) == 0
+        )
+
+    def witness():
+        if mapped and committed_config == configured and safe_role():
+            return attachment_epoch, configured
+        return None
+
+    for original in lines:
+        line = original.replace("@", "#")
+        assert not re.search(r"wl_display#\d+\.error\(", line), "clock fixture protocol error"
+        if m := re.search(r"SHELL-CLOCK-SELECTED output=Some\(DisplayId\((\d+)\)\) viewport=800x600", line):
+            assert selected is None, "duplicate output selection"
+            selected = m[1]
+            assert selected in globals_for, "selected output is not a live binding"
+        if m := re.search(r'wl_registry#(\d+)\.global\((\d+), "wl_output", \d+\)', line):
+            active.setdefault(m[1], set()).add(m[2])
+        if m := re.search(r'wl_registry#(\d+)\.global_remove\((\d+)\)', line):
+            assert retired or globals_for.get(selected) != (m[1], m[2]), "selected output removed before retirement"
+            active.setdefault(m[1], set()).discard(m[2])
+        if m := re.search(r'wl_registry#(\d+)\.bind\((\d+), "(wp_presentation|zwlr_layer_shell_v1|wl_output)", \d+, new id [^#]+#(\d+)\)', line):
+            registry_for[m[4]] = m[1]
+            if m[3] == "wl_output":
+                globals_for[m[4]] = (m[1], m[2])
+        if m := re.search(r"wl_output#(\d+)\.release\(", line):
+            assert retired or m[1] != selected, "selected output released before retirement"
+            globals_for.pop(m[1], None)
+            registry_for.pop(m[1], None)
+        if m := re.search(r'wl_output#(\d+)\.mode\((\d+), (\d+), (\d+), \d+\)', line):
+            if int(m[2]) & 1:
+                modes[m[1]] = (int(m[3]), int(m[4]))
+        if m := re.search(r'wl_output#(\d+)\.scale\((\d+)\)', line):
+            scales[m[1]] = int(m[2])
+        if m := re.search(r'wl_output#(\d+)\.geometry\(.*?, (\d+)\)', line):
+            transforms[m[1]] = int(m[2])
+        assert not re.search(
+            r"(?:xdg_wm_base#\d+\.get_xdg_surface|xdg_surface#\d+\.get_(?:toplevel|popup)|"
+            r"wl_shell#\d+\.get_shell_surface|wl_subcompositor#\d+\.get_subsurface)\(",
+            line), "unexpected native app/popup/subsurface role"
+        if m := re.search(r'zwlr_layer_shell_v1#(\d+)\.get_layer_surface\(new id zwlr_layer_surface_v1#(\d+), wl_surface#(\d+), (wl_output#\d+|nil|null), (\d+), "lawn-shell-passive-clock-fixture"\)', line):
+            manager, new_role, new_root, output, initial_layer = m.groups()
+            assert selected is not None and root is None, "unexpected second fixture root"
+            assert output == f"wl_output#{selected}" and initial_layer == "1", "unexpected output or non-Bottom layer"
+            role_registry = registry_for[manager]
+            assert globals_for.get(selected, (None, None))[0] == role_registry
+            assert active.get(role_registry) == {globals_for[selected][1]}
+            role, root, layer = new_role, new_root, int(initial_layer)
+        elif re.search(r"zwlr_layer_shell_v1#\d+\.get_layer_surface\(", line):
+            raise AssertionError("unexpected LayerShell namespace/role")
+        if m := re.search(r"zwlr_layer_surface_v1#(\d+)\.set_size\((\d+), (\d+)\)", line):
+            if m[1] == role:
+                geometry = (int(m[2]), int(m[3]))
+        if m := re.search(r"zwlr_layer_surface_v1#(\d+)\.set_anchor\((\d+)\)", line):
+            if m[1] == role:
+                anchor = int(m[2])
+        if m := re.search(r"zwlr_layer_surface_v1#(\d+)\.set_exclusive_zone\((-?\d+)\)", line):
+            if m[1] == role:
+                exclusive = int(m[2])
+        if m := re.search(r"zwlr_layer_surface_v1#(\d+)\.set_keyboard_interactivity\((\d+)\)", line):
+            if m[1] == role:
+                keyboard = int(m[2])
+        if m := re.search(r"zwlr_layer_surface_v1#(\d+)\.set_layer\((\d+)\)", line):
+            if m[1] == role:
+                layer = int(m[2])
+        if m := re.search(r"zwlr_layer_surface_v1#(\d+)\.configure\((\d+), (\d+), (\d+)\)", line):
+            if m[1] == role:
+                # A new observed event is a new configure incarnation, even
+                # when the serial or dimensions happen to be the same.
+                configure_generation += 1
+                configured = (configure_generation, m[2], int(m[3]), int(m[4]))
+                ack = None
+        if m := re.search(r"zwlr_layer_surface_v1#(\d+)\.ack_configure\((\d+)\)", line):
+            if m[1] == role:
+                assert configured is not None and configured[1] == m[2], "ack lacks current observed configure"
+                ack = configured[0]
+        if m := re.search(r"zwlr_layer_surface_v1#(\d+)\.closed\(", line):
+            if m[1] == role:
+                assert retired, "clock role closed before deliberate retirement"
+        if m := re.search(r"wl_compositor#\d+\.create_region\(new id wl_region#(\d+)\)", line):
+            regions[m[1]] = True
+        if m := re.search(r"wl_region#(\d+)\.(add|subtract)\(", line):
+            regions[m[1]] = False
+        if m := re.search(r"wl_surface#(\d+)\.set_input_region\(([^)]+)\)", line):
+            if m[1] == root and not root_destroyed:
+                region = re.fullmatch(r"wl_region#(\d+)", m[2])
+                empty_input = bool(region and regions.get(region[1], False))
+        if m := re.search(r"wl_region#(\d+)\.destroy\(", line):
+            regions.pop(m[1], None)
+        if m := re.search(r"SHELL-CLOCK-REGISTER phase=(\d+) attempt=(\d+) text=(\d+:\d+)", line):
+            key = (int(m[1]), int(m[2]))
+            assert root is not None and not root_destroyed and not retired, "no current clock root"
+            assert key == next_pin and key != registered and 1 <= key[1] <= 8
+            assert m[3] == labels.get(key[0]), "unexpected controlled clock label"
+            registered = key
+        if m := re.search(r"wp_presentation#(\d+)\.feedback\(wl_surface#(\d+), new id wp_presentation_feedback#(\d+)\)", line):
+            if m[2] == root and not root_destroyed and registry_for.get(m[1]) == role_registry:
+                assert registered is not None and not retired
+                assert m[3] not in pending, "duplicate native receipt"
+                pending[m[3]] = {"key": registered, "commit": None, "outputs": set()}
+        if m := re.search(r"wl_surface#(\d+)\.attach\(([^,]+),", line):
+            if m[1] == root and not root_destroyed:
+                assert re.fullmatch(r"wl_buffer#\d+", m[2]) or m[2] in ("nil", "null")
+                attach = re.fullmatch(r"wl_buffer#\d+", m[2]) is not None
+        if m := re.search(r"wl_surface#(\d+)\.commit\(", line):
+            if m[1] == root and not root_destroyed:
+                submitted = attach
+                attach = None
+                if submitted is not None:
+                    if submitted:
+                        assert not retired, "clock submitted new content after retirement"
+                        ever_mapped = True
+                    else:
+                        assert retired or not ever_mapped, "live clock detached before retirement"
+                    attachment_epoch += 1
+                    mapped = submitted
+                    if not submitted:
+                        configured = ack = None
+                if mapped:
+                    # Every mapped commit, including retained buffer commits.
+                    assert safe_role(), "mapped clock lacks exact geometry, empty input, or zero reservation"
+                    committed_config = configured
+                else:
+                    committed_config = None
+                for receipt in pending.values():
+                    if receipt["commit"] is None:
+                        receipt["commit"] = (submitted is True, witness())
+        if m := re.search(r"wp_presentation_feedback#(\d+)\.sync_output\(([^)]+)\)", line):
+            if receipt := pending.get(m[1]):
+                observed = re.fullmatch(r"wl_output#(\d+)", m[2])
+                receipt["outputs"].add(observed[1] if observed and registry_for.get(observed[1]) == role_registry else None)
+        if m := re.search(r"wp_presentation_feedback#(\d+)\.(presented|discarded)\(", line):
+            receipt = pending.pop(m[1], None)
+            if receipt and m[2] == "presented" and witness() is not None:
+                if receipt["commit"] == (True, witness()) and receipt["outputs"] == {selected}:
+                    positives.setdefault(receipt["key"], set()).add(witness())
+        if m := re.search(r"SHELL-CLOCK-RETRY phase=(\d+) from=(\d+) to=(\d+) terminal=(Cancelled|Discarded)", line):
+            before = (int(m[1]), int(m[2]))
+            assert registered == next_pin == before and before[0] not in accepted and not retired
+            assert int(m[3]) == before[1] + 1 <= 8
+            next_pin = (before[0], int(m[3]))
+        if m := re.search(r"SHELL-CLOCK-PRESENTED phase=(\d+) attempt=(\d+) text=(\d+:\d+) output=Some\(DisplayId\((\d+)\)\)", line):
+            key = (int(m[1]), int(m[2]))
+            assert key == registered == next_pin and m[3] == labels.get(key[0]) and m[4] == selected
+            assert witness() is not None and witness() in positives.get(key, set()), "clock receipt lacks matching current wire evidence"
+            assert key[0] == len(accepted) + 1 and not retired and not root_destroyed
+            accepted.append(key[0])
+        if "SHELL-CLOCK-UNCHANGED phase=1 text=12:34" in line:
+            assert accepted == [1] and not unchanged and not changed
+            unchanged = True
+        if "SHELL-CLOCK-CHANGED phase=2 text=12:35" in line:
+            assert unchanged and accepted == [1] and not changed
+            changed = True
+            next_pin = (2, 1)
+        if "SHELL-CLOCK-RETIRED phase=2 late_observation_ignored=true held_receipt_ignored=true" in line:
+            assert accepted == [1, 2] and unchanged and changed and not retired
+            retired = True
+        if m := re.search(r"zwlr_layer_surface_v1#(\d+)\.destroy\(", line):
+            if m[1] == role:
+                assert retired and not role_destroyed
+                role_destroyed = True
+        if m := re.search(r"wl_surface#(\d+)\.destroy\(", line):
+            if m[1] == root and not root_destroyed:
+                assert retired
+                root_destroyed = True
+        if "PASS SHELL-PASSIVE-CLOCK content-only changed-minute retired no-actions" in line:
+            assert not passed and root_destroyed and role_destroyed and retired
+            passed = True
+    assert passed and accepted == [1, 2] and unchanged and changed and retired
+    assert root_destroyed and role_destroyed
+    print("PASS SHELL-CLOCK-WIRE exact selected output, Bottom 800x32, zero reservation and empty input; two current root receipts and retirement")
+
+
+if __name__ == "__main__":
+    with open(sys.argv[1], encoding="utf-8", errors="replace") as trace:
+        check(trace)

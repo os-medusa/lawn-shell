@@ -15,3 +15,10 @@ pub mod tray;
 
 #[cfg(feature = "gui")]
 pub mod tray_view;
+
+#[cfg(feature = "isolated-content-smoke")]
+#[path = "../../tests/hosted-clock-probe/hosted_clock_probe.rs"]
+mod hosted_clock_probe;
+#[cfg(feature = "isolated-content-smoke")]
+#[doc(hidden)]
+pub use hosted_clock_probe::run as run_isolated_clock_smoke;
