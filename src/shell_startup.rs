@@ -1,0 +1,291 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Production named-Wayland startup preparation and one shared App transaction.
+//! Environment selects sources and a route, not authority. The real native
+//! host must attach its same-connection observer and await actual correlated
+//! session, role and output facts before starting the catalog or mounting UI.
+use crate::{
+    catalog_runtime::CatalogInputs,
+    launcher::config::{CLASSIC_ID, FULLSCREEN_ID, Paths, StartupLayout},
+    shell_app::{self, HostError},
+};
+use gpui::{App, Global, GraphicalEnvironment, WindowingRequest};
+use lawn_toolkit::base::{application_bundle, paths};
+use std::{
+    cell::{Cell, RefCell},
+    env,
+    ffi::OsString,
+    io,
+    path::{Path, PathBuf},
+    rc::{Rc, Weak},
+};
+
+#[derive(Debug)]
+pub enum StartupError {
+    Host(HostError),
+    MissingUserDirectory,
+    MissingRuntimeDirectory,
+    MissingDesktopNames,
+    InvalidLocale,
+    InvalidCatalog(io::Error),
+    LauncherLayout(io::Error),
+    CatalogAttachment(io::Error),
+    NativeConnectionUnavailable,
+    NativeContractUnavailable,
+}
+impl std::fmt::Display for StartupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Host(error) => std::fmt::Display::fmt(error, f),
+            Self::MissingUserDirectory => {
+                f.write_str("required absolute user directory unavailable")
+            }
+            Self::MissingRuntimeDirectory => {
+                f.write_str("explicit absolute session runtime directory unavailable")
+            }
+            Self::MissingDesktopNames => f.write_str("explicit session desktop names unavailable"),
+            Self::InvalidLocale => f.write_str("invalid explicit collation locale"),
+            Self::InvalidCatalog(_) => f.write_str("invalid application catalog inputs"),
+            Self::LauncherLayout(_) => f.write_str("could not read the existing launcher layout"),
+            Self::CatalogAttachment(_) => f.write_str("could not attach the application catalog"),
+            Self::NativeConnectionUnavailable => {
+                f.write_str("named Wayland connection unavailable")
+            }
+            Self::NativeContractUnavailable => {
+                f.write_str("required live Shell host contract unavailable")
+            }
+        }
+    }
+}
+impl std::error::Error for StartupError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Host(error) => Some(error),
+            Self::InvalidCatalog(error)
+            | Self::LauncherLayout(error)
+            | Self::CatalogAttachment(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+impl From<HostError> for StartupError {
+    fn from(error: HostError) -> Self {
+        Self::Host(error)
+    }
+}
+
+/// Name/roots/layout are prepared before platform construction. Not an
+/// authentication token, installed service, presentation or readiness claim.
+/// Fields are owned and private so the host cannot replace the preflight
+/// request with a different ambient display or reload an arbitrary layout.
+pub struct ProductionStartup {
+    request: WindowingRequest,
+    display: OsString,
+    runtime_directory: OsString,
+    layout: StartupLayout,
+    catalog: CatalogInputs,
+}
+
+fn absolute_env(key: &str) -> Option<PathBuf> {
+    env::var_os(key)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+fn selected_home() -> Option<PathBuf> {
+    absolute_env("HOME").filter(|path| path != Path::new("/"))
+}
+fn user_directory(key: &str, suffix: &str, home: Option<&Path>) -> Result<PathBuf, StartupError> {
+    absolute_env(key)
+        .or_else(|| home.map(|home| home.join(suffix)))
+        .ok_or(StartupError::MissingUserDirectory)
+}
+fn push_root(roots: &mut Vec<PathBuf>, root: PathBuf) {
+    if !roots.contains(&root) {
+        roots.push(root);
+    }
+}
+
+/// Keep the legacy Lawn Launcher source precedence. In particular, an
+/// explicit XDG_DATA_DIRS can contain lawn-session's private application
+/// directory before system roots. Never replace it with Toolkit's defaults.
+fn desktop_roots(home: Option<&Path>) -> Result<Vec<PathBuf>, StartupError> {
+    let data_home = user_directory("XDG_DATA_HOME", ".local/share", home)?;
+    let mut roots = vec![data_home.join("applications")];
+    match env::var_os("XDG_DATA_DIRS").filter(|value| !value.is_empty()) {
+        Some(dirs) => {
+            for directory in env::split_paths(&dirs).filter(|path| path.is_absolute()) {
+                push_root(&mut roots, directory.join("applications"));
+            }
+        }
+        None => {
+            // Documented historical launcher fallback only when no explicit
+            // list exists. Relative/empty entries in supplied lists are ignored.
+            push_root(
+                &mut roots,
+                data_home.join("flatpak/exports/share/applications"),
+            );
+            for directory in [
+                "/var/lib/flatpak/exports/share/applications",
+                "/usr/local/share/applications",
+                "/usr/share/applications",
+                "/var/lib/snapd/desktop/applications",
+            ] {
+                push_root(&mut roots, PathBuf::from(directory));
+            }
+        }
+    }
+    Ok(roots)
+}
+fn collation_locale() -> Result<String, StartupError> {
+    for key in ["LC_ALL", "LC_COLLATE", "LANG"] {
+        if let Some(value) = env::var_os(key).filter(|value| !value.is_empty()) {
+            return value.into_string().map_err(|_| StartupError::InvalidLocale);
+        }
+    }
+    // Same explicit POSIX default as the standalone Launcher.
+    Ok("C".into())
+}
+
+/// Local identity of one App's startup failure sink, not a session/role token.
+/// Its lifetime ends with the App, even if a stale observer retains a handle.
+struct StartupLifetime {
+    error: Rc<RefCell<Option<StartupError>>>,
+    active: Rc<Cell<bool>>,
+}
+impl Global for StartupLifetime {}
+
+/// A terminal failure recorder for the same startup transaction. A retained
+/// observer can fail asynchronously after its registration callback returns.
+/// Wrong App, expired lifetime and repeat reports are inert. This is not an
+/// admission or readiness setter. Call after revoking the host's native
+/// relations and releasing module borrows.
+#[derive(Clone)]
+pub struct StartupFailure(Weak<RefCell<Option<StartupError>>>);
+impl StartupFailure {
+    pub fn fail(&self, cx: &mut App, error: StartupError) -> bool {
+        let Some(result) = self.0.upgrade() else {
+            return false;
+        };
+        if !cx
+            .try_global::<StartupLifetime>()
+            .is_some_and(|lifetime| lifetime.active.get() && Rc::ptr_eq(&lifetime.error, &result))
+        {
+            return false;
+        }
+        shell_app::fail_host(cx, &result, error)
+    }
+}
+
+impl ProductionStartup {
+    /// Prepare the ordinary named-socket user-session route. Inherited private
+    /// socket/token launches require the separate real negotiated adapter.
+    /// No service, writer handoff, scanner, platform or window starts here.
+    pub fn prepare() -> Result<Self, StartupError> {
+        shell_app::process_launch_preflight()?;
+        let environment = GraphicalEnvironment::detect();
+        let display = environment
+            .wayland_display
+            .clone()
+            .ok_or(HostError::MissingWayland)?;
+        let runtime_directory = environment
+            .xdg_runtime_dir
+            .clone()
+            .filter(|value| Path::new(value).is_absolute())
+            .ok_or(StartupError::MissingRuntimeDirectory)?;
+        let desktops = environment
+            .current_desktop
+            .as_ref()
+            .and_then(|value| value.to_str())
+            .ok_or(StartupError::MissingDesktopNames)?
+            .split(':')
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        if desktops.is_empty() {
+            return Err(StartupError::MissingDesktopNames);
+        }
+        let request = shell_app::wayland_request(environment)?;
+        let home = selected_home();
+        let config_home = user_directory("XDG_CONFIG_HOME", ".config", home.as_deref())?;
+        // Toolkit's existing Bundle search follows passwd home rather than
+        // ambient HOME. Do not accept its '/' fallback on lookup failure.
+        let bundle_home = paths::home();
+        if !bundle_home.is_absolute() || bundle_home == Path::new("/") {
+            return Err(StartupError::MissingUserDirectory);
+        }
+        let catalog = CatalogInputs {
+            desktop_roots: desktop_roots(home.as_deref())?,
+            bundle_roots: application_bundle::applications_directories(),
+            desktops,
+            language: collation_locale()?,
+            self_entries: [CLASSIC_ID, FULLSCREEN_ID].map(str::to_owned).into(),
+        };
+        catalog.validate().map_err(StartupError::InvalidCatalog)?;
+        let layout = Paths::new(config_home)
+            .and_then(|paths| paths.load_startup_layout())
+            .map_err(StartupError::LauncherLayout)?;
+        Ok(Self {
+            request,
+            display,
+            runtime_directory,
+            layout,
+            catalog,
+        })
+    }
+
+    /// Run the existing single GPUI App with the prepared layout. The required
+    /// callback attaches the actual same-connection observer and owns its
+    /// lifetime. It receives catalog inputs by move, to start exactly once
+    /// when real admission permits. Returning Ok means the callback attached,
+    /// not that roles/session/catalog/frame are ready. While waiting, no new
+    /// scanner, role, service or arbitrary retries are created here.
+    pub fn run(
+        self,
+        attach: impl FnOnce(&mut App, CatalogInputs, StartupFailure) -> Result<(), StartupError>
+        + 'static,
+    ) -> Result<(), StartupError> {
+        shell_app::process_launch_preflight()?;
+        let Self {
+            request,
+            display,
+            runtime_directory,
+            layout,
+            catalog,
+        } = self;
+        let result = Rc::new(RefCell::new(None));
+        let failure = StartupFailure(Rc::downgrade(&result));
+        let active = Rc::new(Cell::new(true));
+        let lifetime = StartupLifetime {
+            error: result.clone(),
+            active: active.clone(),
+        };
+        let attached = Rc::new(Cell::new(false));
+        let callback_attached = attached.clone();
+        let outcome = shell_app::run_host(request, layout, result, move |cx| {
+            // Require a live connected route if GPUI calls us at all.
+            // Exact routing equality only; no authority from socket/name.
+            let Some(actual) = cx.graphical_environment() else {
+                return Err(StartupError::NativeConnectionUnavailable);
+            };
+            if actual.wayland_display.as_ref() != Some(&display)
+                || actual.xdg_runtime_dir.as_ref() != Some(&runtime_directory)
+                || actual.x11_display.is_some()
+            {
+                return Err(StartupError::NativeConnectionUnavailable);
+            }
+            if cx.has_global::<StartupLifetime>() {
+                return Err(HostError::AlreadyInstalled.into());
+            }
+            cx.set_global(lifetime);
+            attach(cx, catalog, failure)?;
+            callback_attached.set(true);
+            Ok(())
+        });
+        active.set(false);
+        outcome?;
+        if attached.get() {
+            Ok(())
+        } else {
+            Err(StartupError::NativeConnectionUnavailable)
+        }
+    }
+}

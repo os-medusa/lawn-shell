@@ -132,6 +132,10 @@ lawn-dock `34de19fb` catalog adapters, plus the existing descriptor-safe
 notification settings resolver. `src/catalog_runtime.rs` and the local
 projection are GPL-3.0-only integration code; no registry scanner, process
 launch code, or external identity guessing is copied.
+`src/shell_startup.rs` is new local GPL-3.0-only startup integration, preserving
+the original Launcher user/system XDG root precedence and collation choices
+(reference `f995796cc854313271f74624aa1cb93cc513f188`, `src/catalog.rs`), and using the existing MIT-derived
+read-only layout codec; no standalone scanner or process launcher is imported.
 
 ### Screenshot toolbar artwork
 

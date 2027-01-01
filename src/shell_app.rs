@@ -7,7 +7,7 @@
 use crate::{launcher::config::StartupLayout, shell_modules::ShellModules};
 use gpui::{App, GraphicalEnvironment, QuitMode, WindowingModes, WindowingRequest};
 use lawn_toolkit::ui::application::Application;
-use std::{cell::Cell, os::unix::ffi::OsStrExt, path::Path, rc::Rc};
+use std::{cell::RefCell, os::unix::ffi::OsStrExt, path::Path, rc::Rc};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HostError {
@@ -131,37 +131,76 @@ fn inherited_launch_preflight(socket_present: bool, token_present: bool) -> Resu
     }
 }
 
-/// Called only at initial process entry, before other application tasks or
-/// threads start. A verified inherited-FD launch would require its own
-/// explicitly reviewed adapter; it is not silently substituted here.
-/// Own the one native platform and event loop. This entry is intentionally
-/// not called by normal executable startup until the real presentation
-/// contract and storage-owner handoff are supported. The separately built
-/// disposable diagnostic may exercise it without mounting a service. `on_started` supplies internal module
-/// bindings, not another App or renderer.
+pub(crate) fn process_launch_preflight() -> Result<(), HostError> {
+    inherited_launch_preflight(
+        std::env::var_os("WAYLAND_SOCKET").is_some(),
+        std::env::var_os("XDG_ACTIVATION_TOKEN").is_some(),
+    )
+}
+
+/// A terminal startup failure belongs to the same App that owns its modules.
+/// Store the first failure, retire the catalog if attached and leave native
+/// role teardown to the existing App and host lifetimes. Do not call while
+/// retaining a mutable borrow of one of those modules.
+pub(crate) fn fail_host<E>(cx: &mut App, result: &RefCell<Option<E>>, error: E) -> bool {
+    {
+        let mut first = result.borrow_mut();
+        if first.is_some() {
+            return false;
+        }
+        *first = Some(error);
+    }
+    stop_application_catalog(cx);
+    cx.quit();
+    true
+}
+
+/// The one platform/loop/installation implementation for both the old
+/// dormant wrapper and the normal explicit-layout host. Success here is
+/// process-loop completion, not native admission or a readiness receipt.
+pub(crate) fn run_host<E: From<HostError> + 'static>(
+    request: WindowingRequest,
+    layout: StartupLayout,
+    error: Rc<RefCell<Option<E>>>,
+    on_started: impl FnOnce(&mut App) -> Result<(), E> + 'static,
+) -> Result<(), E> {
+    let host = gpui_platform::linux(WindowingModes::WAYLAND)
+        .with_windowing(request)
+        .with_quit_mode(QuitMode::Explicit);
+    let result = error.clone();
+    host.run(move |cx| {
+        if let Err(failure) = install_with_launcher_layout(cx, layout) {
+            *result.borrow_mut() = Some(failure.into());
+            cx.quit();
+            return;
+        }
+        if let Err(failure) = on_started(cx) {
+            fail_host(cx, &result, failure);
+        }
+    });
+    let failure = error.borrow_mut().take();
+    failure.map_or(Ok(()), Err)
+}
+
+/// Existing dormant entry. Called before other application tasks or threads
+/// start. A verified inherited-FD launch needs its own reviewed adapter; it
+/// is not silently substituted here. This wrapper keeps the original default
+/// layout and callback behavior, including the isolated feature consumers.
 pub fn run_wayland_host(
     environment: GraphicalEnvironment,
     on_started: impl FnOnce(&mut App) + 'static,
 ) -> Result<(), HostError> {
-    inherited_launch_preflight(
-        std::env::var_os("WAYLAND_SOCKET").is_some(),
-        std::env::var_os("XDG_ACTIVATION_TOKEN").is_some(),
-    )?;
+    process_launch_preflight()?;
     let request = wayland_request(environment)?;
-    let host = gpui_platform::linux(WindowingModes::WAYLAND)
-        .with_windowing(request)
-        .with_quit_mode(QuitMode::Explicit);
-    let error = Rc::new(Cell::new(None));
-    let result = error.clone();
-    host.run(move |cx| {
-        if let Err(failure) = install(cx) {
-            result.set(Some(failure));
-            cx.quit();
-            return;
-        }
-        on_started(cx);
-    });
-    error.get().map_or(Ok(()), Err)
+    run_host(
+        request,
+        StartupLayout::default(),
+        Rc::new(RefCell::new(None)),
+        move |cx| {
+            on_started(cx);
+            Ok(())
+        },
+    )
 }
 
 /// Shared entry for disposable diagnostics, using the existing exact

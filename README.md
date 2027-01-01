@@ -67,7 +67,11 @@ can be exercised with isolated fixtures; normal startup is deliberately not
 enabled until the presentation authority contract below is available and
 the actual native UI lifecycle is verified. One explicit
 [application catalog owner](docs/application-catalog-integration.md) can be
-attached by that host; dormant installation still starts no scanner.
+attached by that host; dormant installation still starts no scanner. The
+production preflight and shared App/layout/error transaction are available
+through `shell_startup::ProductionStartup`. The real same-connection lifecycle
+and role host must still be connected to the normal executable entrypoint;
+preflight or callback registration alone are not ready-state evidence.
 
 The isolated tests cover model lifecycle, D-Bus wire behavior, serial service
 cancellation and failure, legacy history/settings, installed application

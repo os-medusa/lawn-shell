@@ -59,16 +59,27 @@ fn roots(paths: &[PathBuf]) -> bool {
         && paths.iter().all(|path| root(path))
         && paths.iter().collect::<BTreeSet<_>>().len() == paths.len()
 }
-fn inputs_valid(inputs: &CatalogInputs) -> bool {
-    roots(&inputs.desktop_roots)
-        && roots(&inputs.bundle_roots)
-        && text(&inputs.language, 128)
-        && !inputs.desktops.is_empty()
-        && inputs.desktops.len() <= 16
-        && inputs.desktops.iter().all(|s| text(s, 128))
-        && !inputs.self_entries.is_empty()
-        && inputs.self_entries.len() <= 16
-        && inputs.self_entries.iter().all(|id| text(id, MAX_LABEL))
+impl CatalogInputs {
+    /// Same validation at process preflight and at actual registry attachment.
+    pub(crate) fn validate(&self) -> io::Result<()> {
+        let valid = roots(&self.desktop_roots)
+            && roots(&self.bundle_roots)
+            && text(&self.language, 128)
+            && !self.desktops.is_empty()
+            && self.desktops.len() <= 16
+            && self.desktops.iter().all(|s| text(s, 128))
+            && !self.self_entries.is_empty()
+            && self.self_entries.len() <= 16
+            && self.self_entries.iter().all(|id| text(id, MAX_LABEL));
+        if valid {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid explicit application registry inputs",
+            ))
+        }
+    }
 }
 
 /// Exact lexical ordinary desktop source relation, not a task/app-id heuristic.
@@ -358,12 +369,7 @@ async fn drive(source: DriveSource, cx: &mut AsyncApp) {
 }
 
 pub(crate) fn start(cx: &mut App, inputs: CatalogInputs) -> io::Result<()> {
-    if !inputs_valid(&inputs) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid explicit application registry inputs",
-        ));
-    }
+    inputs.validate()?;
     if !cx.has_global::<ShellModules>() {
         return Err(io::Error::new(
             io::ErrorKind::NotConnected,

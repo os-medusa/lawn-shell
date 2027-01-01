@@ -30,6 +30,36 @@ before its initial observation, queues ordered bounded revision markers and
 retires itself on queue overflow, readiness/dispatch failure, explicit stop or
 App quit. No fallback scanner is launched.
 
+The reusable production process transaction is `shell_startup::ProductionStartup`.
+Its preparation captures the ordinary named Wayland route, explicit absolute
+session runtime directory, and supplied desktop list before creating GPUI. It
+retains the legacy Launcher root precedence: user XDG data home (or
+`HOME/.local/share`) first, then ordered absolute `XDG_DATA_DIRS` (including the
+private application directory provided by `lawn-session`), with historical
+Flatpak/system defaults only if no explicit list exists. Relative/empty list
+entries are ignored; first occurrence wins. Bundle roots intentionally use the
+existing Toolkit passwd-home/Applications and `/Applications` convention; no
+silent '/' home fallback. Collation selects `LC_ALL`, `LC_COLLATE`, `LANG`, then
+POSIX `C`, and self exclusions are the two existing Launcher desktop IDs. The
+existing `Paths::new`/`load_startup_layout` codec reads the explicit config home
+(or `HOME/.config`) without creating files or taking writer authority. Invalid
+or unavailable configuration remains an error, not an artificial empty scan.
+
+The transaction transfers this prepared layout into the same App installation
+used by dormant callers, checks the actual GPUI named-Wayland route and hands
+catalog inputs once to an error-aware owner callback. Registration is not
+readiness: the future normal host must retain the actual same-connection
+observation and await its current correlated session/output/role facts before
+attaching the registry and mounting real surfaces. Terminal synchronous or
+asynchronous startup failure records the first result and quits that exact
+App; an old failure handle cannot quit a replacement App. No inherited socket,
+activation token or second reader is accepted by this route. The legacy
+supervised private-FD component route requires its own negotiated adapter.
+The normal executable entrypoint remains unavailable until that real host
+observer/role ownership transaction is integrated; no standalone runtime or
+clock-only ready state is provided. GPUI's existing initial platform failure
+can terminate before its App callback, never implying readiness.
+
 Toolkit `72ff3ae` chooses the actual scan language internally through
 `DesktopEntry::display_language()` (legacy settings/system locale); the Shell
 input language chooses explicit collation only, not a scanner-language
