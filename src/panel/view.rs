@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Source MenuBar strip composition using the one shared Toolkit App. The
 //! panel owns no private bus, Wayland connection or separate popup renderer.
+use super::clock::ClockPresentation;
 use super::model::{HEIGHT, Intent, Menu, Operation, Projection, Stamp};
 use gpui::{
     AnyElement, App, Bounds, DisplayId, Div, InteractiveElement, IntoElement, ParentElement,
@@ -12,6 +13,40 @@ use lawn_toolkit::ui::{button::size_for_label, controls, label::Label, theme::Th
 use std::rc::Rc;
 pub type Dispatch = Rc<dyn Fn(Intent, &mut App)>;
 const ITEM_PAD: f32 = 12.;
+
+fn strip_surface(cx: &App) -> Div {
+    let theme = Theme::current(cx);
+    div()
+        .w_full()
+        .h(px(HEIGHT as f32))
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .text_color(gpui::Rgba::from(theme.text))
+        .bg(gpui::Rgba::from(theme.second_background))
+}
+
+/// Read-only clock contents on the shared panel chrome. No action, host
+/// role, exclusive reservation, or input is installed by this view builder.
+pub fn passive_clock_strip(clock: &ClockPresentation, window: &Window, cx: &App) -> Option<Div> {
+    let text = clock.text()?;
+    Some(
+        strip_surface(cx)
+            .justify_end()
+            .debug_selector(|| "passive-panel-strip".into())
+            .child(
+                div()
+                    .h_full()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .px(px(ITEM_PAD))
+                    .debug_selector(|| "passive-panel-clock".into())
+                    .child(Label::new(text).element(window, cx)),
+            ),
+    )
+}
+
 /// True LayerShell, opposing left/right anchors with requested width zero
 /// delegate output width to compositor. No simulated global position.
 pub fn options(display: DisplayId) -> WindowOptions {
@@ -123,7 +158,6 @@ fn strip_inner(
     window: &Window,
     cx: &App,
 ) -> Div {
-    let theme = Theme::current(cx);
     let mut left = div()
         .h_full()
         .min_w_0()
@@ -242,16 +276,7 @@ fn strip_inner(
             Some(Operation::Calendar),
         ));
     }
-    div()
-        .w_full()
-        .h(px(HEIGHT as f32))
-        .overflow_hidden()
-        .flex()
-        .items_center()
-        .text_color(gpui::Rgba::from(theme.text))
-        .bg(gpui::Rgba::from(theme.second_background))
-        .child(left)
-        .child(right)
+    strip_surface(cx).child(left).child(right)
 }
 /// Popup contents only; no parent coordinate guess or native popup create.
 /// Host must bind actual parent/press, and retire exact incarnation on close.
@@ -320,6 +345,60 @@ mod tests {
         assert_eq!(plain_label("_File & __Name"), "File & _Name");
     }
 }
+
+#[cfg(all(test, feature = "ui-tests"))]
+mod passive_clock_tests {
+    use super::*;
+    use crate::panel::clock::ClockPreferences;
+    use gpui::{Context, Render, TestAppContext};
+    use jiff::civil::datetime;
+    use lawn_toolkit::base::locale::Locale;
+
+    struct PassiveFixture {
+        clock: ClockPresentation,
+    }
+    impl Render for PassiveFixture {
+        fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            passive_clock_strip(&self.clock, w, cx).unwrap_or_else(div)
+        }
+    }
+
+    #[gpui::test]
+    fn passive_clock_uses_the_shared_strip_and_retires(cx: &mut TestAppContext) {
+        cx.update(lawn_toolkit::ui::init);
+        let locale = Locale::new("en_US");
+        let clock = ClockPresentation::new(
+            ClockPreferences {
+                twenty_four_hour: true,
+                show_date: false,
+                show_seconds: false,
+            },
+            datetime(2024, 2, 29, 12, 34, 0, 0),
+            &locale,
+        );
+        let (host, visual) = cx.add_window_view(move |_, _| PassiveFixture { clock });
+        visual.simulate_resize(size(px(640.), px(32.)));
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        let strip = visual.debug_bounds("passive-panel-strip").unwrap();
+        let clock = visual.debug_bounds("passive-panel-clock").unwrap();
+        assert_eq!(strip.size, size(px(640.), px(HEIGHT as f32)));
+        assert_eq!(clock.size.height, strip.size.height);
+        assert_eq!(clock.right(), strip.right());
+        assert!(clock.left() > strip.left() && clock.size.width > px(0.));
+        assert!(visual.debug_bounds("panel-clock").is_none());
+
+        visual.update(|_, cx| {
+            host.update(cx, |fixture, cx| {
+                assert!(fixture.clock.retire());
+                cx.notify();
+            })
+        });
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(visual.debug_bounds("passive-panel-strip").is_none());
+        assert!(visual.debug_bounds("passive-panel-clock").is_none());
+    }
+}
+
 #[cfg(all(test, feature = "ui-tests"))]
 mod native_tests {
     use super::*;

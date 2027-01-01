@@ -106,6 +106,45 @@ impl ClockPreferences {
         })
     }
 }
+
+/// Passive clock text with a single presentation lifetime. The caller owns
+/// the civil time, locale, and scheduling; this state never reads a system
+/// clock or arms a timer. Retirement is terminal for this instance.
+pub struct ClockPresentation {
+    preferences: ClockPreferences,
+    text: Option<String>,
+}
+impl ClockPresentation {
+    pub fn new(preferences: ClockPreferences, value: CivilDateTime, locale: &Locale) -> Self {
+        Self {
+            preferences,
+            text: Some(preferences.format(value, locale)),
+        }
+    }
+
+    pub fn text(&self) -> Option<&str> {
+        self.text.as_deref()
+    }
+
+    /// True only when a live presentation's displayed text changes.
+    pub fn observe(&mut self, value: CivilDateTime, locale: &Locale) -> bool {
+        let Some(text) = &mut self.text else {
+            return false;
+        };
+        let next = self.preferences.format(value, locale);
+        if *text == next {
+            return false;
+        }
+        *text = next;
+        true
+    }
+
+    /// Withdraw the text once; late observations cannot restore it.
+    pub fn retire(&mut self) -> bool {
+        self.text.take().is_some()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,5 +182,35 @@ mod tests {
         prefs.show_seconds = true;
         assert_eq!(prefs.next_tick_millis(43, 200), Some(800));
         assert_eq!(prefs.next_tick_millis(60, 0), None);
+    }
+
+    #[test]
+    fn passive_clock_observes_changed_minutes_and_retires_once() {
+        let locale = Locale::new("en_US");
+        let preferences = ClockPreferences {
+            twenty_four_hour: true,
+            show_date: false,
+            show_seconds: false,
+        };
+        let at = |minute, second, nanos| datetime(2024, 2, 29, 12, minute, second, nanos);
+        let mut clock = ClockPresentation::new(preferences, at(34, 0, 0), &locale);
+        assert_eq!(clock.text(), Some("12:34"));
+        assert!(!clock.observe(at(34, 59, 999_000_000), &locale));
+        assert_eq!(clock.text(), Some("12:34"));
+        assert_eq!(preferences.next_tick_millis(59, 999), Some(1));
+        assert!(clock.observe(at(35, 0, 0), &locale));
+        assert_eq!(clock.text(), Some("12:35"));
+        assert!(!clock.observe(at(35, 1, 0), &locale));
+        assert!(clock.retire());
+        assert_eq!(clock.text(), None);
+        assert!(!clock.retire());
+        assert!(!clock.observe(at(36, 0, 0), &locale));
+        assert_eq!(clock.text(), None);
+
+        let replacement = ClockPresentation::new(preferences, at(36, 0, 0), &locale);
+        assert_eq!(replacement.text(), Some("12:36"));
+        assert!(!clock.observe(at(37, 0, 0), &locale));
+        assert_eq!(clock.text(), None);
+        assert_eq!(replacement.text(), Some("12:36"));
     }
 }
