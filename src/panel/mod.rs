@@ -10,6 +10,8 @@ pub mod calendar;
 #[cfg(feature = "gui")]
 pub mod calendar_view;
 pub mod clock;
+#[cfg(feature = "gui")]
+pub mod live_clock;
 
 pub mod tray;
 

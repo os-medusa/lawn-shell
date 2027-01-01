@@ -14,7 +14,7 @@ repository = "https://github.com/os-medusa/lawn-shell"
 
 [features]
 default = ["gui", "dbus"]
-gui = ["dep:gpui", "dep:gpui_platform", "lawn-toolkit/gpui-fast"]
+gui = ["dep:gpui", "dep:gpui_platform", "lawn-toolkit/gpui-fast", "jiff/tz-system", "jiff/tzdb-zoneinfo"]
 dbus = ["dep:zbus", "dep:async-channel", "dep:futures-lite"]
 dbus-tests = ["dbus", "zbus/p2p", "zbus/bus-impl"]
 native-locale = ["lawn-toolkit/native-locale"]
