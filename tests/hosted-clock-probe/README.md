@@ -28,10 +28,15 @@ and unchanged observations, and destruction. This fixed diagnostic requires
 the chosen output and role to stay live from selection until deliberate
 retirement, without a committed null detach after the first map. Display
 errors, unexpected role closure and selected output removal/release invalidate
-the proof. Every configure event advances the observed configure generation;
-an ack counts only after that observed event, and a receipt counts only for
-its current committed configure generation and buffer attachment. At
-retirement the existing empty-input reassertion may commit retained contents,
+the proof. Every configure event advances the observed configure generation.
+Wayland's received events can be logged in a batch before their handlers run;
+an ack can consume an earlier pending observed event and supersedes older
+pending events. A commit under that acknowledged geometry can be legitimate
+even when a newer configure awaits processing, but only the latest observed,
+acknowledged and actually committed generation and buffer attachment can earn
+a current presentation receipt. Duplicate/unknown/ambiguous acks cannot.
+At retirement the existing empty-input reassertion may commit retained
+contents,
 and final unmap/cleanup is allowed, but no new buffer submission or feedback
 request may follow retirement; late results cannot earn credit.
 

@@ -16,8 +16,9 @@ def check(lines):
     modes, scales, transforms, regions = {}, {}, {}, {}
     root = role = role_registry = None
     role_destroyed = root_destroyed = False
-    geometry = configured = ack = anchor = exclusive = keyboard = layer = None
+    geometry = configured = acknowledged = anchor = exclusive = keyboard = layer = None
     configure_generation = 0
+    pending_configures = []
     committed_config = None
     empty_input = False
     attach = None
@@ -37,15 +38,14 @@ def check(lines):
             root is not None and not root_destroyed and not role_destroyed
             and layer == 1 and anchor == 13 and exclusive == 0 and keyboard == 0
             and geometry == (800, 32) and empty_input
-            and configured is not None and configured[2:] == (800, 32)
-            and ack == configured[0]
+            and acknowledged is not None and acknowledged[2:] == (800, 32)
             and binding is not None and active.get(role_registry) == {binding[1]}
             and modes.get(selected) == (800, 600)
             and scales.get(selected) == 1 and transforms.get(selected) == 0
         )
 
     def witness():
-        if mapped and committed_config == configured and safe_role():
+        if mapped and committed_config == acknowledged == configured and safe_role():
             return attachment_epoch, configured
         return None
 
@@ -111,11 +111,19 @@ def check(lines):
                 # when the serial or dimensions happen to be the same.
                 configure_generation += 1
                 configured = (configure_generation, m[2], int(m[3]), int(m[4]))
-                ack = None
+                pending_configures.append(configured)
         if m := re.search(r"zwlr_layer_surface_v1#(\d+)\.ack_configure\((\d+)\)", line):
             if m[1] == role:
-                assert configured is not None and configured[1] == m[2], "ack lacks current observed configure"
-                ack = configured[0]
+                # libwayland can log several received configure events
+                # before dispatch handles/acks the first one. An ack may
+                # consume any already observed pending configure and
+                # supersedes all earlier ones, but never a future, duplicate,
+                # superseded or ambiguous serial.
+                matches = [(i, event) for i, event in enumerate(pending_configures)
+                           if event[1] == m[2]]
+                assert len(matches) == 1, "ack lacks unique pending observed configure"
+                index, acknowledged = matches[0]
+                del pending_configures[:index + 1]
         if m := re.search(r"zwlr_layer_surface_v1#(\d+)\.closed\(", line):
             if m[1] == role:
                 assert retired, "clock role closed before deliberate retirement"
@@ -157,11 +165,15 @@ def check(lines):
                     attachment_epoch += 1
                     mapped = submitted
                     if not submitted:
-                        configured = ack = None
+                        configured = acknowledged = None
+                        pending_configures.clear()
                 if mapped:
                     # Every mapped commit, including retained buffer commits.
+                    # An older observed/acked configure may legitimately be
+                    # committed while a newer event is queued. It is safe
+                    # geometry here, not a current positive witness.
                     assert safe_role(), "mapped clock lacks exact geometry, empty input, or zero reservation"
-                    committed_config = configured
+                    committed_config = acknowledged
                 else:
                     committed_config = None
                 for receipt in pending.values():

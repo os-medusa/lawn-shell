@@ -4,6 +4,7 @@
 import contextlib
 import io
 import unittest
+from pathlib import Path
 from check_trace import check
 
 
@@ -167,7 +168,7 @@ class ClockWireTests(unittest.TestCase):
         ack = 'zwlr_layer_surface_v1#31.ack_configure(71)'
         lines.remove(ack)
         lines.insert(lines.index(configure), ack)
-        self.reject(lines, 'ack lacks current observed configure')
+        self.reject(lines, 'ack lacks unique pending observed configure')
 
     def test_same_serial_new_configure_cannot_credit_previous_commit(self):
         for events in (
@@ -211,6 +212,52 @@ class ClockWireTests(unittest.TestCase):
         index = lines.index('PASS SHELL-PASSIVE-CLOCK content-only changed-minute retired no-actions')
         lines[index:index] = ['wl_output#17.release()', 'wl_registry#2.global_remove(7)']
         self.verify([line.replace('#', '@') for line in lines])
+
+    def test_literal_hosted_queued_configures(self):
+        trace = Path(__file__).parent / "fixtures" / "queued-configures-hosted.trace"
+        with trace.open(encoding="utf-8") as lines:
+            self.verify(lines)
+
+    def test_older_ack_commit_then_current_ack_and_fresh_receipt(self):
+        lines = fixture()
+        ack = lines.index('zwlr_layer_surface_v1#31.ack_configure(71)')
+        lines.insert(ack, 'zwlr_layer_surface_v1#31.configure(72, 800, 32)')
+        registration = lines.index('SHELL-CLOCK-REGISTER phase=1 attempt=1 text=12:34')
+        lines[registration:registration] = [
+            'wl_surface#21.attach(wl_buffer#84, 0, 0)',
+            'wl_surface#21.commit()',
+            'zwlr_layer_surface_v1#31.ack_configure(72)',
+        ]
+        self.verify(lines)
+
+    def test_newest_pending_ack_may_supersede_older(self):
+        lines = fixture()
+        index = lines.index('zwlr_layer_surface_v1#31.ack_configure(71)')
+        lines[index:index+1] = [
+            'zwlr_layer_surface_v1#31.configure(72, 800, 32)',
+            'zwlr_layer_surface_v1#31.ack_configure(72)',
+        ]
+        self.verify(lines)
+        # A previously superseded configure must not be acknowledged again.
+        lines.insert(index+2, 'zwlr_layer_surface_v1#31.ack_configure(71)')
+        self.reject(lines, 'ack lacks unique pending observed configure')
+
+    def test_older_commit_cannot_credit_receipt_with_newer_pending_or_acked(self):
+        for ack_newer in (False, True):
+            with self.subTest(ack_newer=ack_newer):
+                lines = fixture()
+                ack = lines.index('zwlr_layer_surface_v1#31.ack_configure(71)')
+                lines.insert(ack, 'zwlr_layer_surface_v1#31.configure(72, 800, 32)')
+                if ack_newer:
+                    marker = lines.index('SHELL-CLOCK-PRESENTED phase=1 attempt=1 text=12:34 output=Some(DisplayId(17))')
+                    lines.insert(marker, 'zwlr_layer_surface_v1#31.ack_configure(72)')
+                self.reject(lines, 'lacks matching current wire evidence')
+
+    def test_ambiguous_pending_serial_cannot_invent_ack_generation(self):
+        lines = fixture()
+        ack = lines.index('zwlr_layer_surface_v1#31.ack_configure(71)')
+        lines.insert(ack, 'zwlr_layer_surface_v1#31.configure(71, 800, 32)')
+        self.reject(lines, 'ack lacks unique pending observed configure')
 
 
 if __name__ == "__main__":
