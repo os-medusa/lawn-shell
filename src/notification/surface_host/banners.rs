@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Stages the real notification UI on the exact admitted LayerShell target. A
 //! positive presentation is content evidence only: no inputs or timers here.
-use super::{Registry, SurfaceHost};
+use super::{Registry, SurfaceHost, close_root, lifetime};
 #[path = "centre.rs"]
 mod centre;
 use crate::{
@@ -22,7 +22,7 @@ use centre::CentreState;
 use gpui::{
     AnyWindowHandle, App, AppContext, Context, Div, IntoElement, LayerSurfaceConfigureStatus,
     LayerSurfaceIdentity, Render, Styled, Subscription, Task, WaylandOutputRevision,
-    WaylandOutputToken, Window, div, px, size,
+    WaylandOutputToken, WaylandSurfaceObservation, Window, div, px, size,
 };
 use std::{
     cell::RefCell,
@@ -79,8 +79,18 @@ impl SurfaceHost {
         if !shared.borrow().is_admitted_owner(owner, admission) {
             return None;
         }
+        let connection = cx.wayland_connection_observation()?;
+        if !lifetime::connection_current(cx, &connection) {
+            return None;
+        }
         let reservation = modules.reserve_notification_host()?;
-        Some(Self::create(shared.clone(), owner, cx, Some(reservation)))
+        Some(Self::create(
+            shared.clone(),
+            owner,
+            cx,
+            Some(reservation),
+            connection,
+        ))
     }
 
     /// The trusted session host must invalidate/retire on every model, role,
@@ -108,6 +118,10 @@ impl SurfaceHost {
         mut centre: Option<CentreState>,
         cx: &mut App,
     ) -> bool {
+        if !lifetime::connection_current(cx, &self.connection) {
+            self.reconcile(cx);
+            return false;
+        }
         if (frame.role == Role::Centre) != centre.is_some() {
             return false;
         }
@@ -137,6 +151,8 @@ impl SurfaceHost {
         let requested = frame.clone();
         let expected_output = frame.output.display;
         let native_identity = (token.clone(), revision.clone());
+        let connection = self.connection.clone();
+        let validate_connection = connection.clone();
         let control = self.controller.clone();
         let failed_control = control.clone();
         let failed_assets = assets.clone();
@@ -150,35 +166,52 @@ impl SurfaceHost {
             // map. The native builder already required the exact output
             // token/revision; an observed different display is still fatal.
             move |w, cx| {
-                w.display(cx)
-                    .is_none_or(|d| u64::from(d.id()) == expected_output)
+                lifetime::observe_root(w, cx, &validate_connection).is_some()
+                    && w.display(cx)
+                        .is_none_or(|d| u64::from(d.id()) == expected_output)
             },
             move |valid, w, cx| {
-                let id = w.window_handle().window_id();
+                let handle = w.window_handle();
+                let id = handle.window_id();
+                let root = lifetime::observe_root(w, cx, &connection);
                 let identity = match w.layer_surface_configure() {
                     LayerSurfaceConfigureStatus::Pending { surface } => Some(surface),
                     LayerSurfaceConfigureStatus::Configured(c) => Some(c.surface),
                     _ => None,
                 };
-                let bound = identity
+                let bound = root
+                    .zip(identity)
                     .filter(|_| {
                         valid
                             && target(cx, &control, owner, &requested, mapping).as_ref()
                                 == Some(&native_identity)
                     })
-                    .and_then(|identity| {
+                    .and_then(|(root, identity)| {
+                        let registry = slots.upgrade()?;
+                        if !registry.borrow_mut().bind_root(&requested, handle, &root) {
+                            return None;
+                        }
                         assets
                             .borrow_mut()
                             .bind_view(&control.borrow(), owner, &requested, id)
-                            .map(|lease| (identity, lease))
+                            .map(|lease| (registry, root, identity, lease))
                     });
                 if bound.is_none() {
                     control.borrow_mut().withdraw(requested.pin);
-                    w.remove_window();
+                    close_root(w, cx);
                 }
                 let seen_display = w.display(cx).is_some();
                 cx.new(move |cx| NativeRoot {
-                    mount: bound.map(|(identity, lease)| {
+                    mount: bound.map(|(registry, root, identity, lease)| {
+                        let retired = lifetime::watch_root(
+                            cx,
+                            &control,
+                            owner,
+                            &registry,
+                            requested.clone(),
+                            handle,
+                            root.clone(),
+                        );
                         let release_control = control.clone();
                         let release_assets = assets.clone();
                         let pin = requested.pin;
@@ -200,6 +233,8 @@ impl SurfaceHost {
                             requested,
                             mapping,
                             native_identity,
+                            root,
+                            _retired: retired,
                             seen_display,
                             identity,
                             assets,
@@ -236,6 +271,8 @@ struct Bound {
     requested: Frame,
     mapping: MappingPin,
     native_identity: (WaylandOutputToken, WaylandOutputRevision),
+    root: WaylandSurfaceObservation,
+    _retired: Task<()>,
     seen_display: bool,
     identity: LayerSurfaceIdentity,
     assets: Assets,
@@ -251,8 +288,20 @@ struct Bound {
 }
 
 impl Bound {
+    fn root_current(&self, w: &Window, cx: &App) -> bool {
+        lifetime::observe_root(w, cx, self.root.connection()).as_ref() == Some(&self.root)
+            && self.slots.upgrade().is_some_and(|slots| {
+                slots
+                    .borrow()
+                    .owns_root(&self.requested, w.window_handle(), &self.root)
+            })
+    }
+
     // Independently sample this exact configured native root.
     fn native_state(&mut self, w: &Window, cx: &App) -> Option<(u64, Output)> {
+        if !self.root_current(w, cx) {
+            return None;
+        }
         let f = &self.requested;
         if target(cx, &self.control, self.owner, f, self.mapping).as_ref()
             != Some(&self.native_identity)
@@ -267,14 +316,6 @@ impl Bound {
             // Content can be authored but is not yet output-confirmed.
             None if !self.seen_display => {}
             _ => return None,
-        }
-        if !self
-            .slots
-            .upgrade()?
-            .borrow()
-            .complete(f, w.window_handle())
-        {
-            return None;
         }
         let LayerSurfaceConfigureStatus::Configured(configure) = w.layer_surface_configure() else {
             return None;
@@ -378,20 +419,31 @@ impl Bound {
         let requested = self.requested.clone();
         let owner = self.owner;
         let dispatch = self.dispatch.clone();
+        let root = self.root.clone();
         Rc::new(move |intent, cx: &mut App| {
-            if controller
-                .upgrade()
-                .is_some_and(|c| c.borrow().is_current(owner, &requested))
+            if root.is_current()
+                && lifetime::connection_current(cx, root.connection())
+                && controller
+                    .upgrade()
+                    .is_some_and(|c| c.borrow().is_current(owner, &requested))
             {
                 dispatch(intent, cx);
             }
         })
     }
 
-    fn retire(&self, w: &mut Window) {
-        self.control.borrow_mut().withdraw(self.requested.pin);
-        w.set_input_region(Some(&[]));
-        w.remove_window();
+    fn retire(&self, w: &mut Window, cx: &App) {
+        if !lifetime::connection_current(cx, self.root.connection())
+            && self.slots.upgrade().is_some()
+        {
+            self.control.borrow_mut().disconnect(self.owner);
+        } else {
+            // A rejected old frame is not a physical surface-loss report.
+            // The root watcher/on_window_closed separately retire the exact
+            // physical slot; never withdraw a successor under the same role.
+            self.control.borrow_mut().withdraw(self.requested.pin);
+        }
+        close_root(w, cx);
     }
 }
 
@@ -402,9 +454,13 @@ impl Bound {
         w: &mut Window,
         cx: &mut Context<NativeRoot>,
     ) -> bool {
+        if !self.root_current(w, cx) {
+            self.retire(w, cx);
+            return false;
+        }
         if let Some(observed) = &self.registered {
             if observed != &configure {
-                self.retire(w);
+                self.retire(w, cx);
                 return false;
             }
             return true;
@@ -418,7 +474,7 @@ impl Bound {
             configure.clone(),
         );
         let Ok(wait) = tracking else {
-            self.retire(w);
+            self.retire(w, cx);
             return false;
         };
         self.registered = Some(configure);
@@ -444,7 +500,7 @@ impl Bound {
                     result,
                 );
                 if outcome != Outcome::ContentOnly {
-                    host.retire(w);
+                    host.retire(w, cx);
                 }
             });
         }));
@@ -458,6 +514,10 @@ impl Render for NativeRoot {
         let Some(host) = self.mount.as_mut() else {
             return blank();
         };
+        if !host.root_current(w, cx) {
+            host.retire(w, cx);
+            return blank();
+        }
         if host.registered.is_none()
             && matches!(w.layer_surface_configure(),
             LayerSurfaceConfigureStatus::Pending { surface } if surface == host.identity)
@@ -466,16 +526,16 @@ impl Render for NativeRoot {
         }
         if host.centre.is_some() {
             return host.render_centre(w, cx).unwrap_or_else(|| {
-                host.retire(w);
+                host.retire(w, cx);
                 blank()
             });
         }
         let Some((configure, notes)) = host.projection(w, cx) else {
-            host.retire(w);
+            host.retire(w, cx);
             return blank();
         };
         let Some(body) = host.body(&notes, w, cx) else {
-            host.retire(w);
+            host.retire(w, cx);
             return blank();
         };
         if host.accept_projection(configure, w, cx) {

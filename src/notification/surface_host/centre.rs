@@ -272,7 +272,7 @@ impl Bound {
             })
         })();
         let Some(painted) = sampled else {
-            self.retire(w);
+            self.retire(w, cx);
             return false;
         };
         if !self.accept_projection(painted.configure.clone(), w, cx) {

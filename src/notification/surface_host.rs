@@ -8,6 +8,12 @@
     feature = "native-output-inventory"
 ))]
 mod banners;
+#[cfg(all(
+    feature = "dbus",
+    feature = "native-frame-presentation",
+    feature = "native-output-inventory"
+))]
+mod lifetime;
 use super::{
     admission::{Controller, Frame, Owner, Role},
     presentation::native::{SurfaceKind, options},
@@ -28,6 +34,12 @@ use gpui::{
     feature = "native-output-inventory"
 )))]
 use gpui::{AppContext, Context, IntoElement, Styled, div};
+#[cfg(all(
+    feature = "dbus",
+    feature = "native-frame-presentation",
+    feature = "native-output-inventory"
+))]
+use gpui::{Task, WaylandConnectionObservation, WaylandSurfaceObservation};
 use std::{cell::RefCell, rc::Rc};
 fn index(role: Role) -> usize {
     match role {
@@ -44,6 +56,12 @@ fn frame_live(controller: &Controller, owner: Owner, frame: &Frame) -> bool {
 struct Slot<H> {
     frame: Frame,
     handle: Option<H>,
+    #[cfg(all(
+        feature = "dbus",
+        feature = "native-frame-presentation",
+        feature = "native-output-inventory"
+    ))]
+    root: Option<WaylandSurfaceObservation>,
 }
 struct Registry<H> {
     slots: [Option<Slot<H>>; 2],
@@ -65,6 +83,12 @@ impl<H: Copy + Eq> Registry<H> {
         self.slots[index(frame.role)].replace(Slot {
             frame,
             handle: None,
+            #[cfg(all(
+                feature = "dbus",
+                feature = "native-frame-presentation",
+                feature = "native-output-inventory"
+            ))]
+            root: None,
         })
     }
     fn bind(&mut self, frame: &Frame, handle: H) -> bool {
@@ -139,6 +163,25 @@ impl Render for Blank {
         div().size_full()
     }
 }
+fn close_root(w: &mut Window, _app: &App) {
+    #[cfg(all(
+        feature = "dbus",
+        feature = "native-frame-presentation",
+        feature = "native-output-inventory"
+    ))]
+    if w.wayland_surface_observation().is_some_and(|root| {
+        root.is_current() && lifetime::connection_current(_app, root.connection())
+    }) {
+        w.set_input_region(Some(&[]));
+    }
+    #[cfg(not(all(
+        feature = "dbus",
+        feature = "native-frame-presentation",
+        feature = "native-output-inventory"
+    )))]
+    w.set_input_region(Some(&[]));
+    w.remove_window();
+}
 type RootBuilder<V> = Box<dyn FnOnce(&mut Window, &mut App) -> gpui::Entity<V>>;
 pub struct SurfaceHost {
     controller: Rc<RefCell<Controller>>,
@@ -149,6 +192,30 @@ pub struct SurfaceHost {
     // Native host reservation extends through pending opens and asynchronous
     // close. Stock blank hosts have no shared notification root authority.
     reservation: Option<Rc<()>>,
+    #[cfg(all(
+        feature = "dbus",
+        feature = "native-frame-presentation",
+        feature = "native-output-inventory"
+    ))]
+    connection: WaylandConnectionObservation,
+    #[cfg(all(
+        feature = "dbus",
+        feature = "native-frame-presentation",
+        feature = "native-output-inventory"
+    ))]
+    _connection_retired: Task<()>,
+    #[cfg(all(
+        feature = "dbus",
+        feature = "native-frame-presentation",
+        feature = "native-output-inventory"
+    ))]
+    _native_quit: Option<Subscription>,
+    #[cfg(all(
+        feature = "dbus",
+        feature = "native-frame-presentation",
+        feature = "native-output-inventory"
+    ))]
+    drop_cleanup: Rc<lifetime::PendingCleanup>,
 }
 impl SurfaceHost {
     #[cfg(not(all(
@@ -165,19 +232,56 @@ impl SurfaceHost {
         owner: Owner,
         cx: &App,
         reservation: Option<Rc<()>>,
+        #[cfg(all(
+            feature = "dbus",
+            feature = "native-frame-presentation",
+            feature = "native-output-inventory"
+        ))]
+        connection: WaylandConnectionObservation,
     ) -> Self {
         let registry = Rc::new(RefCell::new(Registry::<AnyWindowHandle>::default()));
         let slots = Rc::downgrade(&registry);
         let control = Rc::downgrade(&controller);
-        let closed = cx.on_window_closed(move |_, id| {
+        let closed = cx.on_window_closed(move |_app, id| {
             let Some(slots) = slots.upgrade() else {
                 return;
             };
             let slot = slots.borrow_mut().take_closed(|h| h.window_id() == id);
             if let (Some(slot), Some(control)) = (slot, control.upgrade()) {
+                #[cfg(all(
+                    feature = "dbus",
+                    feature = "native-frame-presentation",
+                    feature = "native-output-inventory"
+                ))]
+                lifetime::retire_slot(&control, owner, slot, _app);
+                #[cfg(not(all(
+                    feature = "dbus",
+                    feature = "native-frame-presentation",
+                    feature = "native-output-inventory"
+                )))]
                 control.borrow_mut().surface_lost(owner, slot.frame.surface);
             }
         });
+        #[cfg(all(
+            feature = "dbus",
+            feature = "native-frame-presentation",
+            feature = "native-output-inventory"
+        ))]
+        let connection_retired =
+            lifetime::watch_connection(cx, &controller, owner, &registry, connection.clone());
+        #[cfg(all(
+            feature = "dbus",
+            feature = "native-frame-presentation",
+            feature = "native-output-inventory"
+        ))]
+        let drop_cleanup = Rc::new(lifetime::PendingCleanup::default());
+        #[cfg(all(
+            feature = "dbus",
+            feature = "native-frame-presentation",
+            feature = "native-output-inventory"
+        ))]
+        let native_quit =
+            lifetime::on_quit(cx, &controller, owner, &registry, drop_cleanup.clone());
         Self {
             controller,
             owner,
@@ -185,22 +289,65 @@ impl SurfaceHost {
             app: cx.to_async(),
             _closed: closed,
             reservation,
+            #[cfg(all(
+                feature = "dbus",
+                feature = "native-frame-presentation",
+                feature = "native-output-inventory"
+            ))]
+            connection,
+            #[cfg(all(
+                feature = "dbus",
+                feature = "native-frame-presentation",
+                feature = "native-output-inventory"
+            ))]
+            _connection_retired: connection_retired,
+            #[cfg(all(
+                feature = "dbus",
+                feature = "native-frame-presentation",
+                feature = "native-output-inventory"
+            ))]
+            _native_quit: Some(native_quit),
+            #[cfg(all(
+                feature = "dbus",
+                feature = "native-frame-presentation",
+                feature = "native-output-inventory"
+            ))]
+            drop_cleanup,
         }
     }
     fn retire(&self, slot: Slot<AnyWindowHandle>, cx: &mut App) {
-        self.controller
-            .borrow_mut()
-            .surface_lost(self.owner, slot.frame.surface);
-        if let Some(h) = slot.handle {
-            let _ = h.update(cx, |_, w, _| {
-                w.set_input_region(Some(&[]));
-                w.remove_window();
-            });
+        #[cfg(all(
+            feature = "dbus",
+            feature = "native-frame-presentation",
+            feature = "native-output-inventory"
+        ))]
+        lifetime::retire_slot(&self.controller, self.owner, slot, cx);
+        #[cfg(not(all(
+            feature = "dbus",
+            feature = "native-frame-presentation",
+            feature = "native-output-inventory"
+        )))]
+        {
+            self.controller
+                .borrow_mut()
+                .surface_lost(self.owner, slot.frame.surface);
+            if let Some(h) = slot.handle {
+                let _ = h.update(cx, |_, w, app| close_root(w, app));
+            }
         }
     }
     /// Close revoked windows after an authenticated session/output change.
     /// Exact full admission is not itself evidence the surface was retired.
     pub fn reconcile(&self, cx: &mut App) {
+        #[cfg(all(
+            feature = "dbus",
+            feature = "native-frame-presentation",
+            feature = "native-output-inventory"
+        ))]
+        if !lifetime::connection_current(cx, &self.connection) {
+            lifetime::retire_connection(&self.controller, self.owner, &self.registry, cx);
+            return;
+        }
         let old: Vec<_> = {
             let control = self.controller.borrow();
             let mut slots = self.registry.borrow_mut();
@@ -208,9 +355,16 @@ impl SurfaceHost {
                 .slots
                 .iter_mut()
                 .filter_map(|s| {
-                    if s.as_ref()
-                        .is_some_and(|s| !frame_live(&control, self.owner, &s.frame))
-                    {
+                    if s.as_ref().is_some_and(|s| {
+                        let live = frame_live(&control, self.owner, &s.frame);
+                        #[cfg(all(
+                            feature = "dbus",
+                            feature = "native-frame-presentation",
+                            feature = "native-output-inventory"
+                        ))]
+                        let live = live && s.native_live(&self.connection);
+                        !live
+                    }) {
                         s.take()
                     } else {
                         None
@@ -253,6 +407,15 @@ impl SurfaceHost {
         build: impl FnOnce(bool, &mut Window, &mut App) -> gpui::Entity<V> + 'static,
         cancelled: impl FnOnce(&Frame, &mut App) + 'static,
     ) -> bool {
+        #[cfg(all(
+            feature = "dbus",
+            feature = "native-frame-presentation",
+            feature = "native-output-inventory"
+        ))]
+        if !lifetime::connection_current(cx, &self.connection) {
+            lifetime::retire_connection(&self.controller, self.owner, &self.registry, cx);
+            return false;
+        }
         if !self.controller.borrow().is_prepared(self.owner, &frame) {
             return false;
         }
@@ -305,7 +468,6 @@ impl SurfaceHost {
             Box::new(move |w, cx| {
                 // GPUI performs its first draw inside open_window before task completion.
                 // Set explicit empty input region before that draw, not in on_next_frame.
-                w.set_input_region(Some(&[]));
                 let valid = control
                     .upgrade()
                     .is_some_and(|c| c.borrow().is_prepared(owner, &requested))
@@ -313,8 +475,10 @@ impl SurfaceHost {
                     && slots
                         .upgrade()
                         .is_some_and(|s| s.borrow_mut().bind(&requested, w.window_handle()));
-                if !valid {
-                    w.remove_window();
+                if valid {
+                    w.set_input_region(Some(&[]));
+                } else {
+                    close_root(w, cx);
                 }
                 build(valid, w, cx)
             }),
@@ -323,9 +487,30 @@ impl SurfaceHost {
         let control = Rc::downgrade(&self.controller);
         let owner = self.owner;
         let reservation = self.reservation.clone();
+        #[cfg(all(
+            feature = "dbus",
+            feature = "native-frame-presentation",
+            feature = "native-output-inventory"
+        ))]
+        let connection = self.connection.clone();
         cx.spawn(async move |cx: &mut AsyncApp| {
             let _reservation = reservation;
             let result = task.await;
+            #[cfg(all(
+                feature = "dbus",
+                feature = "native-frame-presentation",
+                feature = "native-output-inventory"
+            ))]
+            let connection_live = cx.update(|app| {
+                if lifetime::connection_current(app, &connection) {
+                    true
+                } else {
+                    if let (Some(control), Some(slots)) = (control.upgrade(), slots.upgrade()) {
+                        lifetime::retire_connection(&control, owner, &slots, app);
+                    }
+                    false
+                }
+            });
             match result {
                 Ok(handle) => {
                     let h: AnyWindowHandle = handle.into();
@@ -335,6 +520,18 @@ impl SurfaceHost {
                         && slots
                             .upgrade()
                             .is_some_and(|s| s.borrow().complete(&frame, h));
+                    #[cfg(all(
+                        feature = "dbus",
+                        feature = "native-frame-presentation",
+                        feature = "native-output-inventory"
+                    ))]
+                    let valid = valid
+                        && connection_live
+                        && slots.upgrade().is_some_and(|s| {
+                            s.borrow()
+                                .get(&frame)
+                                .is_some_and(|slot| slot.native_live(&connection))
+                        });
                     if !valid {
                         let (retire, handles) = slots.upgrade().map_or((false, vec![h]), |s| {
                             s.borrow_mut().failed_completion(&frame, Some(h))
@@ -344,10 +541,7 @@ impl SurfaceHost {
                         }
                         cx.update(|app| cancelled(&frame, app));
                         for handle in handles {
-                            let _ = handle.update(cx, |_, w, _| {
-                                w.set_input_region(Some(&[]));
-                                w.remove_window();
-                            });
+                            let _ = handle.update(cx, |_, w, app| close_root(w, app));
                         }
                     }
                 }
@@ -360,10 +554,7 @@ impl SurfaceHost {
                     }
                     cx.update(|app| cancelled(&frame, app));
                     for handle in handles {
-                        let _ = handle.update(cx, |_, w, _| {
-                            w.set_input_region(Some(&[]));
-                            w.remove_window();
-                        });
+                        let _ = handle.update(cx, |_, w, app| close_root(w, app));
                     }
                 }
             }
@@ -372,6 +563,16 @@ impl SurfaceHost {
         true
     }
     pub fn shutdown(&self, cx: &mut App) {
+        // Foreground retirement futures may no longer be polled at shutdown.
+        #[cfg(all(
+            feature = "dbus",
+            feature = "native-frame-presentation",
+            feature = "native-output-inventory"
+        ))]
+        if !lifetime::connection_current(cx, &self.connection) {
+            lifetime::retire_connection(&self.controller, self.owner, &self.registry, cx);
+            return;
+        }
         let old = self.registry.borrow_mut().drain();
         for slot in old {
             self.retire(slot, cx);
@@ -380,29 +581,67 @@ impl SurfaceHost {
 }
 impl Drop for SurfaceHost {
     fn drop(&mut self) {
-        let slots = self.registry.borrow_mut().drain();
-        let mut handles = Vec::new();
-        for slot in slots {
-            self.controller
-                .borrow_mut()
-                .surface_lost(self.owner, slot.frame.surface);
-            if let Some(h) = slot.handle {
-                handles.push(h);
+        #[cfg(all(
+            feature = "dbus",
+            feature = "native-frame-presentation",
+            feature = "native-output-inventory"
+        ))]
+        {
+            if !self.connection.is_current() {
+                self.controller.borrow_mut().disconnect(self.owner);
+            }
+            let has_slots = {
+                let mut control = self.controller.borrow_mut();
+                let slots = self.registry.borrow();
+                for slot in slots.slots.iter().flatten() {
+                    control.surface_lost(self.owner, slot.frame.surface);
+                }
+                slots.slots.iter().any(Option::is_some)
+            };
+            if has_slots {
+                // Drop can occur inside an App update, where reborrowing
+                // AsyncApp synchronously would be invalid. Keep ALL exact
+                // slots (even those without native handles), the reservation,
+                // and existing synchronous quit observer alive until cleanup.
+                // If quit runs before this task, it drains the very same
+                // registry; the task then has nothing to release twice.
+                self.drop_cleanup.handoff(
+                    &self.app,
+                    self.controller.clone(),
+                    self.owner,
+                    self.registry.clone(),
+                    self.reservation.take(),
+                    self._native_quit.take(),
+                );
             }
         }
-        if !handles.is_empty() {
-            let reservation = self.reservation.take();
-            self.app
-                .spawn(async move |cx: &mut AsyncApp| {
-                    let _reservation = reservation;
-                    for h in handles {
-                        let _ = h.update(cx, |_, w, _| {
-                            w.set_input_region(Some(&[]));
-                            w.remove_window();
-                        });
-                    }
-                })
-                .detach();
+        #[cfg(not(all(
+            feature = "dbus",
+            feature = "native-frame-presentation",
+            feature = "native-output-inventory"
+        )))]
+        {
+            let slots = self.registry.borrow_mut().drain();
+            let mut handles = Vec::new();
+            for slot in slots {
+                self.controller
+                    .borrow_mut()
+                    .surface_lost(self.owner, slot.frame.surface);
+                if let Some(h) = slot.handle {
+                    handles.push(h);
+                }
+            }
+            if !handles.is_empty() {
+                let reservation = self.reservation.take();
+                self.app
+                    .spawn(async move |cx: &mut AsyncApp| {
+                        let _reservation = reservation;
+                        for h in handles {
+                            let _ = h.update(cx, |_, w, app| close_root(w, app));
+                        }
+                    })
+                    .detach();
+            }
         }
     }
 }
