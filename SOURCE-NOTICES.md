@@ -240,3 +240,14 @@ Launcher local SearchSession follows lawn-launcher
 150 ms input debounce and origin/category restoration. Original BSD
 attribution retained above. Local exact-frame drafts do not grant native
 input, launch, storage or timer ownership.
+
+The production Dock strip layout and painter in `src/dock/{strip_layout,strip_paint}.rs`
+reuse standalone Lawn Dock `c4d265cf2b80c9c160ad440bcfa77785b306bd49` `src/{dock_layout,dock_view}.rs`.
+The Medusa MIT and original Cutefish BSD-3-Clause notices above apply, including
+the running-dot AA strip adapted from Cutefish Toolkit `75e3245d`
+`src/ui/smooth_rectangle.cpp`. `src/dock/assets/{launchpad,application-missing}.svg`
+are the exact standalone Dock SVGs from Cutefish compositor
+`b9331feaf41b332672d4f0d4302056552a5a8323`, `data/shell/`.
+The local GPL-3.0-only adapter reuses the shared catalog and icon service;
+no standalone process, native previews or task/launch/material authority is
+copied. Host-owned frame preparation and hit targets are not native receipts.

@@ -150,9 +150,10 @@ impl LookupAdmission {
 mod native {
     use super::{IconRef, LookupAdmission};
     use crate::panel::tray_view::TrayThemeRef;
-    use gpui::{AnyElement, App, Window};
+    use gpui::{AnyElement, App, ImageSource, Window};
     use lawn_toolkit::ui::{
-        icon::{Icon, ThemeIcon, theme_icon_path},
+        icon::{Icon, ThemeIcon, theme_icon_path, theme_icon_resolution},
+        icon_loader,
         theme::Theme,
     };
     use std::cell::RefCell;
@@ -195,6 +196,69 @@ mod native {
         }
         Icon::new(fallback, f64::from(size)).element(cx)
     }
+    // Reuse the source Dock's provider raster at its nominal raster size,
+    // separately from the interpolated bounds. The same shared admission
+    // set protects the provider path; no scanner or new cache owner.
+    fn dock_resolution(
+        name: &str,
+        size: u32,
+        window: &Window,
+        cx: &App,
+    ) -> Option<lawn_toolkit::ui::icon_theme_lookup::Resolved> {
+        let admission = cx.try_global::<SharedAdmission>()?;
+        let theme = Theme::current(cx);
+        let scale = f64::from(window.scale_factor());
+        if !admission
+            .0
+            .borrow_mut()
+            .admit_name(name, &theme.icon_theme, size, scale)
+        {
+            return None;
+        }
+        theme_icon_resolution(&theme.icon_theme, name, size as i32, scale)
+    }
+    pub(crate) fn dock_artwork(
+        icon: &IconRef,
+        generation: u64,
+        size: u32,
+        window: &Window,
+        cx: &App,
+    ) -> Option<ImageSource> {
+        if generation == 0 || generation != icon.generation {
+            return None;
+        }
+        let first = dock_resolution(icon.theme_name(), size, window, cx);
+        // The legacy artwork's static fallback is tried by Toolkit's
+        // provider even if the primary file resolves but decoding fails.
+        let fallback = dock_resolution("application-x-desktop", size, window, cx);
+        let pixels = (f64::from(size) * f64::from(window.scale_factor()))
+            .round()
+            .clamp(1., 1024.) as u32;
+        icon_loader::provider_source(first, fallback, pixels)
+    }
+    /// Only the two static source Dock trash roles; caller supplies no name.
+    pub(crate) fn dock_trash_artwork(
+        full: bool,
+        size: u32,
+        window: &Window,
+        cx: &App,
+    ) -> Option<ImageSource> {
+        let first = dock_resolution(
+            if full {
+                "user-trash-full"
+            } else {
+                "user-trash-empty"
+            },
+            size,
+            window,
+            cx,
+        );
+        let fallback = dock_resolution("user-trash", size, window, cx);
+        let pixels = (f64::from(size) * f64::from(window.scale_factor()))
+            .round()
+            .clamp(1., 1024.) as u32;
+        icon_loader::provider_source(first, fallback, pixels)
+    }
     /// Exact frame-bound SNI name uses the same strict syntax and App-wide
     /// bounded lookup set as Launcher/Dock. No path, URI or raw public entry.
     pub(crate) fn tray_element(
@@ -207,7 +271,7 @@ mod native {
     }
 }
 #[cfg(feature = "gui")]
-pub(crate) use native::tray_element;
+pub(crate) use native::{dock_artwork, dock_trash_artwork, tray_element};
 #[cfg(feature = "gui")]
 pub use native::{element, init};
 #[cfg(test)]

@@ -84,6 +84,24 @@ pub struct Stamp {
     pub revision: u64,
     pub projection: u64,
 }
+#[cfg(feature = "gui")]
+impl Stamp {
+    pub(super) fn same_owner(self, other: Self) -> bool {
+        self.owner == other.owner
+    }
+    pub(super) fn same_lifetime(self, other: Self) -> bool {
+        self.same_owner(other) && self.scope == other.scope
+    }
+    // The model advances projection on every state change and advances scope
+    // on re-admission. A surface owner must not transfer to another model.
+    pub(super) fn follows(self, old: Self) -> bool {
+        self.same_owner(old)
+            && (self == old
+                || (self.projection > old.projection
+                    && self.scope >= old.scope
+                    && (self.scope != old.scope || self.revision >= old.revision)))
+    }
+}
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Row {
     pub id: String,

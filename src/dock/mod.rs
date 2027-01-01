@@ -7,3 +7,10 @@ pub mod presentation;
 pub mod view;
 
 pub mod roster_v3;
+
+#[cfg(feature = "gui")]
+pub mod strip;
+#[cfg(feature = "gui")]
+mod strip_layout;
+#[cfg(feature = "gui")]
+mod strip_paint;
