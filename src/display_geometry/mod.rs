@@ -12,5 +12,8 @@ pub mod wire;
 
 pub mod mapping;
 
+#[cfg(feature = "native-output-inventory")]
+pub mod native;
+
 #[cfg(all(test, feature = "dbus"))]
 mod wire_mapping_tests;

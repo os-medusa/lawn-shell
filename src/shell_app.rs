@@ -151,6 +151,12 @@ pub(crate) fn fail_host<E>(cx: &mut App, result: &RefCell<Option<E>>, error: E) 
         *first = Some(error);
     }
     stop_application_catalog(cx);
+    #[cfg(feature = "native-output-inventory")]
+    if cx.has_global::<ShellModules>() {
+        cx.global_mut::<ShellModules>()
+            .native_geometry_mut()
+            .retire();
+    }
     cx.quit();
     true
 }

@@ -39,6 +39,10 @@ pub struct CatalogUpdate {
 
 pub struct ShellModules {
     catalog: Catalog,
+    #[cfg(feature = "native-output-inventory")]
+    native_geometry: crate::display_geometry::native::NativeGeometry,
+    #[cfg(feature = "native-output-inventory")]
+    _native_geometry_quit: gpui::Subscription,
     registry_runtime: Option<CatalogRuntime>,
     registry_route_selected: bool,
     notification_admission: Controller,
@@ -68,6 +72,15 @@ impl ShellModules {
         let _ = cx;
         Self {
             catalog: Catalog::default(),
+            #[cfg(feature = "native-output-inventory")]
+            native_geometry: crate::display_geometry::native::NativeGeometry::default(),
+            #[cfg(feature = "native-output-inventory")]
+            _native_geometry_quit: cx.on_app_quit(|app| {
+                if app.has_global::<ShellModules>() {
+                    app.global_mut::<ShellModules>().native_geometry.retire();
+                }
+                async {}
+            }),
             registry_runtime: None,
             registry_route_selected: false,
             notification_admission: Controller::default(),
@@ -86,6 +99,20 @@ impl ShellModules {
             panel: PanelModel::default(),
         }
     }
+    /// The existing foreground host's single native output observer. It starts
+    /// unbound; an independently verified current session/connection must be
+    /// provided before reading. No output, role or service starts on install.
+    /// Use App::update_global (BorrowAppContext) when a method borrows App.
+    #[cfg(feature = "native-output-inventory")]
+    pub fn native_geometry(&self) -> &crate::display_geometry::native::NativeGeometry {
+        &self.native_geometry
+    }
+
+    #[cfg(feature = "native-output-inventory")]
+    pub fn native_geometry_mut(&mut self) -> &mut crate::display_geometry::native::NativeGeometry {
+        &mut self.native_geometry
+    }
+
     pub fn catalog(&self) -> &Catalog {
         &self.catalog
     }

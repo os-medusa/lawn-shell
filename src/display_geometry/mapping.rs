@@ -557,6 +557,58 @@ impl GeometryGate {
         });
         Step::Next(next)
     }
+    /// A current reply contradicting the independently verified connection
+    /// identity poisons that producer revision and retires the association.
+    /// Retain the producer floor for a fresh scope of the same D-Bus owner.
+    #[cfg(feature = "native-output-inventory")]
+    pub(crate) fn identity_mismatch(&mut self, ticket: ReadTicket, revision: u64) -> bool {
+        let current = match &self.pending {
+            Some(Pending::First(current))
+            | Some(Pending::Second {
+                ticket: current, ..
+            }) => *current == ticket,
+            _ => false,
+        };
+        if !current {
+            return false;
+        }
+        if revision != 0 && revision >= self.producer.high {
+            self.producer.high = revision;
+            self.producer.poisoned = Some(revision);
+        }
+        self.revoke(ticket.scope())
+    }
+
+    /// Actual native inventory failure consumed only for its exact pending
+    /// barrier. An unavailable inventory is not a complete empty output set.
+    #[cfg(feature = "native-output-inventory")]
+    pub(crate) fn roundtrip_failed(
+        &mut self,
+        ticket: RoundtripTicket,
+        replaced_by: Option<u64>,
+    ) -> Step<ReadTicket> {
+        if !matches!(&self.pending, Some(Pending::Roundtrip(current, _)) if *current == ticket) {
+            return Step::Stale;
+        }
+        // A successful but already replaced native snapshot is an actual
+        // invalidation even if its wake was consumed during this barrier.
+        // An unavailable/error snapshot alone supplies no new demand.
+        let permit = if let Some(revision) =
+            replaced_by.filter(|r| *r >= self.inventory_revision && *r != 0)
+        {
+            if revision > self.inventory_revision {
+                self.inventory_revision = revision;
+                self.inventory_witness = None;
+                self.inventory_poisoned = None;
+            }
+            Permit::Needed
+        } else {
+            Permit::WaitUpdate
+        };
+        self.retire(permit);
+        Step::Rejected
+    }
+
     /// G2 must still describe the exact G1, including applied correlation,
     /// and the current local inventory must not have changed after capture.
     pub fn finish_second(
