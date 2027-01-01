@@ -416,6 +416,27 @@ impl BlankPress {
 struct BlankRelease {
     intent: Option<Intent>,
 }
+/// This local render token identifies the editor and current owner projection;
+/// it grants no native keyboard or surface authority.
+struct RootSearchKey {
+    frame: SearchFrame,
+    metrics: Metrics,
+    wheel: Option<WheelFrame>,
+    editor: gpui::EntityId,
+}
+fn printable_search_key(event: &gpui::KeyDownEvent) -> Option<&str> {
+    let key = &event.keystroke;
+    let modifiers = key.modifiers;
+    if modifiers.control || modifiers.alt || modifiers.platform || modifiers.function {
+        return None;
+    }
+    // Existing Lawn Launcher prefers the layout's printable key_char and
+    // falls back only to a single scalar. Shift itself is not a shortcut.
+    let fallback = (key.key.chars().count() == 1).then_some(key.key.as_str());
+    key.key_char.as_deref().or(fallback).filter(|text| {
+        !text.is_empty() && text.len() <= 4096 && !text.chars().any(char::is_control)
+    })
+}
 enum BlankZone {
     SearchRow,
     SearchField,
@@ -802,6 +823,7 @@ pub struct LauncherView {
     wheel: WheelGate,
     blank_paint: Option<Rc<BlankPaint>>,
     blank_press: Option<BlankPress>,
+    root_search_key: Option<Rc<RootSearchKey>>,
     focus: FocusHandle,
     rename_field: Option<RenameField>,
     rename_modal: Option<RenameModal>,
@@ -919,6 +941,7 @@ impl LauncherView {
             wheel: WheelGate::default(),
             blank_paint: None,
             blank_press: None,
+            root_search_key: None,
             focus: cx.focus_handle(),
             rename_field: None,
             rename_modal: None,
@@ -962,6 +985,7 @@ impl LauncherView {
     ) {
         self.blank_paint = None;
         self.blank_press = None;
+        self.root_search_key = None;
         self.snapshot = snapshot;
         if self.search_bridge.is_some() {
             self.sync_search(window, cx);
@@ -1230,8 +1254,15 @@ impl LauncherView {
             let key_paint = paint.clone();
             root = root
                 .child(blank_capture(paint.clone(), cx.weak_entity()))
-                .capture_key_down(cx.listener(move |view, _: &gpui::KeyDownEvent, _, _| {
+                .capture_key_down(cx.listener(move |view, event: &gpui::KeyDownEvent, _, cx| {
+                    let held = view.current_blank_paint(&key_paint) && view.blank_press.is_some();
                     view.cancel_blank(&key_paint);
+                    // A held background gesture cannot be turned into an
+                    // editor focus/commit by this same key. Escape retains
+                    // the existing explicit cancellation/dismissal path.
+                    if held && event.keystroke.key != "escape" {
+                        cx.stop_propagation();
+                    }
                 }));
         }
         root
@@ -2720,8 +2751,93 @@ impl LauncherView {
             }
         }
     }
-    fn bind_navigation(
+    fn prepare_root_search_key(
         &self,
+        wheel: Option<&WheelFrame>,
+        w: &Window,
+        cx: &App,
+    ) -> Option<RootSearchKey> {
+        let frame = self.current_search_frame(w)?;
+        let pin = frame.pin;
+        let metrics = self.metrics(w);
+        if frame.scope != SearchScope::Root
+            || pin.context.authority == 0
+            || pin.context.session == 0
+            || pin.context.output == 0
+            || pin.context_revision == 0
+            || pin.catalog == 0
+            || pin.frame == 0
+            || self.wheel.has_pending()
+            || self.blank_press.is_some()
+            || cx.has_active_drag()
+            || self.search.read(cx).is_composing()
+            || self.search_pending.is_some()
+            || !self.search_results_current(w, cx)
+            || super::model::normalize_query(self.search.read(cx).value().as_str()) != frame.query
+            || self.wheel_frame(&metrics, w, cx).as_ref() != wheel
+            || wheel.is_some_and(|frame| !self.wheel.matches_current(frame))
+        {
+            return None;
+        }
+        Some(RootSearchKey {
+            frame,
+            metrics,
+            wheel: wheel.cloned(),
+            editor: self.search.entity_id(),
+        })
+    }
+
+    fn type_to_search(
+        &mut self,
+        expected: &Rc<RootSearchKey>,
+        event: &gpui::KeyDownEvent,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(text) = printable_search_key(event) else {
+            return false;
+        };
+        if !self
+            .root_search_key
+            .as_ref()
+            .is_some_and(|current| Rc::ptr_eq(current, expected))
+            || !self.focus.is_focused(w)
+            || self.search.read(cx).focus_handle(cx).is_focused(w)
+        {
+            return false;
+        }
+        let Some(current) = self.prepare_root_search_key(expected.wheel.as_ref(), w, cx) else {
+            return false;
+        };
+        if current.frame != expected.frame
+            || current.metrics != expected.metrics
+            || current.wheel != expected.wheel
+            || current.editor != expected.editor
+        {
+            return false;
+        }
+        let mut value = self.search.read(cx).value().to_string();
+        if value
+            .len()
+            .checked_add(text.len())
+            .is_none_or(|len| len > 4096)
+        {
+            return false;
+        }
+        value.push_str(text);
+        // A real local root key owns this first edit. Further native input
+        // goes to the now-focused stock editor and its existing subscription;
+        // do not issue a second Search intent or activate a result here.
+        self.root_search_key = None;
+        cx.stop_propagation();
+        self.search.update(cx, |field, cx| field.replace_all(value, w, cx));
+        w.focus(&self.search.read(cx).focus_handle(cx), cx);
+        cx.notify();
+        true
+    }
+
+    fn bind_navigation(
+        &mut self,
         root: Div,
         frame: Option<WheelFrame>,
         window: &Window,
@@ -2735,6 +2851,10 @@ impl LauncherView {
             .map_or(MenuScope::Root, |f| MenuScope::Folder(f.id.clone()));
         let key_frame = frame.clone();
         let key_scope = scope.clone();
+        let key_search = self
+            .prepare_root_search_key(frame.as_ref(), window, cx)
+            .map(Rc::new);
+        self.root_search_key = key_search.clone();
         let selected = self.exact_visible_selection(&self.metrics(window), window, cx, &scope);
         let root = root.track_focus(&self.focus).on_key_down(cx.listener(
             move |view, event: &gpui::KeyDownEvent, w, cx| {
@@ -2743,7 +2863,6 @@ impl LauncherView {
                     || view.snapshot.rename.is_some()
                     || cx.has_active_drag()
                     || view.search.read(cx).is_composing()
-                    || event.keystroke.modifiers.modified()
                 {
                     return;
                 }
@@ -2753,6 +2872,16 @@ impl LauncherView {
                     .as_ref()
                     .map_or(MenuScope::Root, |f| MenuScope::Folder(f.id.clone()));
                 if current_scope != key_scope {
+                    return;
+                }
+                if let Some(expected) = key_search.as_ref()
+                    && view.type_to_search(expected, event, w, cx)
+                {
+                    return;
+                }
+                // Existing navigation/escape stays unmodified-only. The
+                // first printable search key above may use Shift.
+                if event.keystroke.modifiers.modified() {
                     return;
                 }
                 let key = event.keystroke.key.as_str();
@@ -2870,6 +2999,7 @@ impl LauncherView {
 }
 impl Render for LauncherView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.root_search_key = None;
         let m = self.metrics(window);
         let now = cx.background_executor().now();
         self.sync_search(window, cx);
@@ -5357,6 +5487,377 @@ mod tests {
             )
         }
     }
+    fn exercise_root_type_to_search(cx: &mut TestAppContext, style: Style) {
+        use std::time::Duration;
+        cx.update(lawn_toolkit::ui::init);
+        let owner = Rc::new(RefCell::new(SearchFixture::new()));
+        let bridge: SearchBridge = owner.clone();
+        let pin = ViewPin {
+            context: ContextPin {
+                authority: 1,
+                session: 2,
+                output: 3,
+            },
+            context_revision: 4,
+            catalog: 5,
+            frame: 6,
+        };
+        let mut snapshot = owner.borrow().snapshot(pin, false);
+        snapshot.style = style;
+        let intents = Rc::new(RefCell::new(Vec::new()));
+        let capture = intents.clone();
+        let (host, visual) = cx.add_window_view(move |w, cx| {
+            LauncherView::new(
+                snapshot,
+                Rc::new(move |i, _| capture.borrow_mut().push(i)),
+                w,
+                cx,
+            )
+            .with_search_bridge(bridge)
+        });
+        visual.update(|w, cx| {
+            w.focus(&host.read(cx).focus_handle(), cx);
+            w.draw(cx).clear(cx);
+        });
+        let executor = visual.update(|_, cx| cx.background_executor().clone());
+        let old_key = visual.update(|w, cx| {
+            let view = host.read(cx);
+            assert!(view.focus.is_focused(w));
+            assert!(!view.search.read(cx).focus_handle(cx).is_focused(w));
+            view.root_search_key.as_ref().unwrap().clone()
+        });
+
+        // A printable shifted key is consumed once by the actual focused root
+        // and transferred to the stock editor. GPUI dispatches native text
+        // only when the originating key still propagates.
+        visual.simulate_keystrokes("shift-n");
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        let first = visual.update(|w, cx| {
+            let view = host.read(cx);
+            assert_eq!(view.search.read(cx).value().as_str(), "N");
+            assert!(view.search.read(cx).focus_handle(cx).is_focused(w));
+            view.search_pending.unwrap()
+        });
+        assert_eq!(owner.borrow().model.query(), "");
+        assert_eq!(owner.borrow().applied, 0);
+
+        // Subsequent input follows the focused editor's actual GPUI input
+        // handler, not the root handoff or a second synthetic insertion.
+        visual.simulate_keystrokes("e");
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        let second = visual.update(|w, cx| {
+            let view = host.read(cx);
+            assert_eq!(view.search.read(cx).value().as_str(), "Ne");
+            assert!(view.search.read(cx).focus_handle(cx).is_focused(w));
+            view.search_pending.unwrap()
+        });
+        assert_ne!(first, second);
+        assert!(intents.borrow().is_empty());
+
+        // A root re-focus before the exact owner's debounce must not append
+        // through the retired search handoff, or destroy its pending draft.
+        visual.update(|w, cx| {
+            w.focus(&host.read(cx).focus_handle(), cx);
+            w.draw(cx).clear(cx);
+        });
+        visual.simulate_keystrokes("x");
+        assert_eq!(
+            visual.update(|_, cx| {
+                let view = host.read(cx);
+                (view.search.read(cx).value().to_string(), view.search_pending)
+            }),
+            ("Ne".into(), Some(second))
+        );
+        executor.advance_clock(Duration::from_millis(149));
+        visual.run_until_parked();
+        assert_eq!(owner.borrow().applied, 0);
+        executor.advance_clock(Duration::from_millis(1));
+        visual.run_until_parked();
+        assert_eq!(owner.borrow().model.query(), "Ne");
+        assert_eq!(owner.borrow().applied, 1);
+        assert!(intents.borrow().is_empty());
+
+        let mut snapshot = owner.borrow().snapshot(ViewPin { frame: 7, ..pin }, false);
+        snapshot.style = style;
+        visual.update(|w, cx| host.update(cx, |v, cx| v.replace_snapshot(snapshot, w, cx)));
+        visual.update(|w, cx| {
+            w.focus(&host.read(cx).focus_handle(), cx);
+            w.draw(cx).clear(cx);
+        });
+        visual.update(|w, cx| {
+            host.update(cx, |view, cx| {
+                assert!(view.root_search_key.is_some());
+                assert!(!view.type_to_search(
+                    &old_key,
+                    &gpui::KeyDownEvent {
+                        keystroke: gpui::Keystroke {
+                            modifiers: Modifiers::default(),
+                            key: "x".into(),
+                            key_char: Some("x".into()),
+                        },
+                        is_held: false,
+                        prefer_character_input: false,
+                    },
+                    w,
+                    cx,
+                ));
+                assert_eq!(view.search.read(cx).value().as_str(), "Ne");
+            })
+        });
+    }
+
+    #[gpui::test]
+    fn classic_root_type_to_search_once_then_native_editor_debounce(cx: &mut TestAppContext) {
+        exercise_root_type_to_search(cx, Style::Classic);
+    }
+
+    #[gpui::test]
+    fn fullscreen_root_type_to_search_once_then_native_editor_debounce(cx: &mut TestAppContext) {
+        exercise_root_type_to_search(cx, Style::Fullscreen(Margins::default()));
+    }
+
+    #[gpui::test]
+    fn root_type_to_search_without_bridge_emits_each_real_edit_once(cx: &mut TestAppContext) {
+        cx.update(lawn_toolkit::ui::init);
+        let mut model = Model::new(Layout::default());
+        model.reconcile(vec![InstalledApp {
+            id: "fixture".into(),
+            name: "Fixture".into(),
+            ..Default::default()
+        }]);
+        let pin = ViewPin {
+            context: ContextPin {
+                authority: 1,
+                session: 2,
+                output: 3,
+            },
+            context_revision: 4,
+            catalog: 5,
+            frame: 6,
+        };
+        let snapshot = Snapshot::from_model(pin, Style::Classic, &model, 0, None, true);
+        let intents = Rc::new(RefCell::new(Vec::new()));
+        let capture = intents.clone();
+        let (host, visual) = cx.add_window_view(move |w, cx| {
+            LauncherView::new(
+                snapshot,
+                Rc::new(move |i, _| capture.borrow_mut().push(i)),
+                w,
+                cx,
+            )
+        });
+        visual.update(|w, cx| {
+            w.focus(&host.read(cx).focus_handle(), cx);
+            w.draw(cx).clear(cx);
+        });
+        visual.simulate_keystrokes("a");
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        assert_eq!(
+            &*intents.borrow(),
+            &[Intent {
+                pin,
+                operation: Op::Search("a".into()),
+            }]
+        );
+        visual.simulate_keystrokes("b");
+        assert_eq!(
+            &*intents.borrow(),
+            &[
+                Intent {
+                    pin,
+                    operation: Op::Search("a".into()),
+                },
+                Intent {
+                    pin,
+                    operation: Op::Search("ab".into()),
+                },
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn root_type_to_search_rejects_shortcuts_unavailable_modal_and_held_gesture(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::EntityInputHandler;
+        cx.update(lawn_toolkit::ui::init);
+        let owner = Rc::new(RefCell::new(SearchFixture::new()));
+        let bridge: SearchBridge = owner.clone();
+        let pin = ViewPin {
+            context: ContextPin {
+                authority: 1,
+                session: 2,
+                output: 3,
+            },
+            context_revision: 4,
+            catalog: 5,
+            frame: 6,
+        };
+        let snapshot = owner.borrow().snapshot(pin, false);
+        let drag = DragBridge {
+            begin: Rc::new(|_, _| None),
+            hover: Rc::new(|_, _| {}),
+            drop_at: Rc::new(|_, _| {}),
+            cancel: Rc::new(|_, _| {}),
+        };
+        let intents = Rc::new(RefCell::new(Vec::new()));
+        let capture = intents.clone();
+        let (host, visual) = cx.add_window_view(move |w, cx| {
+            LauncherView::new(
+                snapshot,
+                Rc::new(move |i, _| capture.borrow_mut().push(i)),
+                w,
+                cx,
+            )
+            .with_search_bridge(bridge)
+            .with_drag_bridge(drag)
+        });
+        visual.update(|w, cx| {
+            w.focus(&host.read(cx).focus_handle(), cx);
+            w.draw(cx).clear(cx);
+        });
+        let event = |modifiers: Modifiers, key: &str, text: &str| gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                modifiers,
+                key: key.into(),
+                key_char: Some(text.into()),
+            },
+            is_held: false,
+            prefer_character_input: false,
+        };
+        for modifiers in [
+            Modifiers {
+                control: true,
+                ..Default::default()
+            },
+            Modifiers {
+                alt: true,
+                ..Default::default()
+            },
+            Modifiers {
+                platform: true,
+                ..Default::default()
+            },
+            Modifiers {
+                function: true,
+                ..Default::default()
+            },
+        ] {
+            visual.simulate_event(event(modifiers, "x", "x"));
+        }
+        visual.simulate_event(event(Modifiers::default(), "enter", "\n"));
+        visual.simulate_event(event(Modifiers::default(), "x", "\u{0007}"));
+        assert!(visual.update(|w, cx| {
+            let view = host.read(cx);
+            view.focus.is_focused(w)
+                && view.search.read(cx).value().is_empty()
+                && view.search_pending.is_none()
+        }));
+        assert!(intents.borrow().is_empty());
+
+        // A same-pin actual resize retires the Search/Wheel projection;
+        // restoring the old geometry alone cannot re-admit a root key.
+        let original_size = visual.update(|w, _| w.bounds().size);
+        visual.simulate_resize(gpui::size(px(500.), px(400.)));
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        visual.simulate_resize(original_size);
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(visual.update(|_, cx| host.read(cx).root_search_key.is_none()));
+        visual.simulate_event(event(Modifiers::default(), "x", "x"));
+        assert!(visual.update(|_, cx| host.read(cx).search.read(cx).value().is_empty()));
+
+        let fresh = owner.borrow().snapshot(ViewPin { frame: 7, ..pin }, false);
+        visual.update(|w, cx| host.update(cx, |v, cx| v.replace_snapshot(fresh, w, cx)));
+        visual.update(|w, cx| {
+            w.focus(&host.read(cx).focus_handle(), cx);
+            w.draw(cx).clear(cx);
+            assert!(host.read(cx).root_search_key.is_some());
+        });
+        let blank = visual.update(|_, cx| {
+            let view = host.read(cx);
+            let frame = view.blank_paint.as_ref().unwrap().frame().unwrap();
+            let p = point(frame.root.left() + px(2.), frame.root.top() + px(2.));
+            assert!(frame.hit(p));
+            p
+        });
+        visual.simulate_mouse_down(blank, MouseButton::Left, Modifiers::default());
+        assert!(visual.update(|_, cx| host.read(cx).blank_press.is_some()));
+        visual.simulate_event(event(Modifiers::default(), "x", "x"));
+        visual.simulate_mouse_up(blank, MouseButton::Left, Modifiers::default());
+        assert!(visual.update(|_, cx| {
+            let view = host.read(cx);
+            view.blank_press.is_none()
+                && view.search.read(cx).value().is_empty()
+                && view.search_pending.is_none()
+        }));
+        assert!(intents.borrow().is_empty());
+
+        // Actual GPUI drag before the owner publishes its Drag frame.
+        let a = visual.debug_bounds("launcher-drag-icon-a").unwrap();
+        let tile = point(a.left() + a.size.width / 2., a.top() + a.size.height / 2.);
+        let no_mod = Modifiers::default();
+        visual.simulate_mouse_move(tile, None, no_mod);
+        visual.simulate_mouse_down(tile, MouseButton::Left, no_mod);
+        visual.simulate_mouse_move(point(tile.x + px(30.), tile.y), MouseButton::Left, no_mod);
+        assert!(visual.update(|_, cx| cx.has_active_drag()));
+        visual.update(|w, cx| {
+            w.focus(&host.read(cx).focus_handle(), cx);
+            w.draw(cx).clear(cx);
+        });
+        visual.simulate_event(event(no_mod, "x", "x"));
+        assert!(visual.update(|_, cx| host.read(cx).search.read(cx).value().is_empty()));
+        visual.simulate_mouse_move(blank, MouseButton::Left, no_mod);
+        visual.simulate_mouse_up(blank, MouseButton::Left, no_mod);
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(intents.borrow().is_empty());
+
+        let covered = owner
+            .borrow()
+            .snapshot(ViewPin { frame: 8, ..pin }, false)
+            .with_folder("missing-folder".into(), 0, None);
+        visual.update(|w, cx| host.update(cx, |v, cx| v.replace_snapshot(covered, w, cx)));
+        visual.update(|w, cx| {
+            w.focus(&host.read(cx).focus_handle(), cx);
+            w.draw(cx).clear(cx);
+        });
+        visual.simulate_event(event(Modifiers::default(), "x", "x"));
+        assert!(visual.update(|_, cx| host.read(cx).root_search_key.is_none()));
+
+        let mut unavailable = owner.borrow().snapshot(ViewPin { frame: 9, ..pin }, false);
+        unavailable.catalog_ready = false;
+        visual.update(|w, cx| host.update(cx, |v, cx| v.replace_snapshot(unavailable, w, cx)));
+        visual.update(|w, cx| {
+            w.focus(&host.read(cx).focus_handle(), cx);
+            w.draw(cx).clear(cx);
+        });
+        visual.simulate_event(event(Modifiers::default(), "x", "x"));
+        assert!(visual.update(|_, cx| {
+            let view = host.read(cx);
+            view.root_search_key.is_none() && view.search.read(cx).value().is_empty()
+        }));
+        assert!(intents.borrow().is_empty());
+
+        // A marked editor composition remains owned by its input handler.
+        let current = owner.borrow().snapshot(ViewPin { frame: 10, ..pin }, false);
+        visual.update(|w, cx| host.update(cx, |v, cx| v.replace_snapshot(current, w, cx)));
+        let before = visual.update(|w, cx| {
+            w.focus(&host.read(cx).focus_handle(), cx);
+            w.draw(cx).clear(cx);
+            let input = host.read(cx).search.clone();
+            input.update(cx, |state, cx| {
+                state.replace_and_mark_text_in_range(None, "仮", None, w, cx);
+                assert!(state.is_composing());
+                state.value().to_string()
+            })
+        });
+        visual.simulate_event(event(no_mod, "x", "x"));
+        assert!(visual.update(|_, cx| {
+            let input = host.read(cx).search.read(cx);
+            input.is_composing() && input.value().as_str() == before
+        }));
+        assert!(intents.borrow().is_empty());
+    }
+
     #[gpui::test]
     fn search_bridge_preserves_committed_edit_during_drag_stale_echo_and_exact_category_clear(
         cx: &mut TestAppContext,
