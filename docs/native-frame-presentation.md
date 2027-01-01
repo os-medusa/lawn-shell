@@ -6,14 +6,14 @@ start timers, admit actions or call `Controller::presented`. The normal dependen
 lock retains stock registry GPUI Fast 0.1.24; default and no-default builds do not
 need the overlays below. Enabling this feature, including via `--all-features`,
 requires the exact presentation overlays; a missing overlay is a build error,
-not a silent fallback. All-features also requires the usual optional ICU4C SDK.
+not a silent fallback. The separate `isolated-output-smoke` fixture additionally uses the matching native output inventory API (see tests/hosted-clock-probe/README.md); it does not enable production output mapping. All-features also requires the usual optional ICU4C SDK.
 
 ## Reproduce in a disposable checkout
 
 Use the exact Shell commit, Rust 1.100.1 and standard Linux build dependencies.
-The pinned Toolkit `6ba55a86d25c2b543159d9a282ab04f44f428304` (tree
-`2036176b6c3287fd3733d62b17f104908dd82785`) includes its helper and three patches
-from GPUI Fast presentation runtime `a9c02b894a65b308dbf80ece397921734e202159`.
+The pinned Toolkit `08173e425bc9824e9aefc545d81e744b54f06d02` (tree
+`eef3f62ad2d49eaf5f60635745830d200a3d34de`) includes its helper and three patches
+from GPUI Fast presentation and exact-output runtime `2d61e34d39c3995df3c5a204295331450cbe428d`. The earlier hosted reports below used the former presentation-only pin; the updated pin must pass the same hosted gates again.
 The helper checks original 0.1.24 registry archive SHA-256 against its lock and
 applies each patch without fuzz. The original archive hashes are:
 
@@ -34,10 +34,10 @@ mkdir "$trial/shell"
 git archive HEAD | tar -x -C "$trial/shell"
 git init -q "$trial/toolkit"
 git -C "$trial/toolkit" fetch --depth=1 --no-tags \
-  https://github.com/os-medusa/lawn-toolkit.git 6ba55a86d25c2b543159d9a282ab04f44f428304
+  https://github.com/os-medusa/lawn-toolkit.git 08173e425bc9824e9aefc545d81e744b54f06d02
 git -C "$trial/toolkit" checkout --detach FETCH_HEAD
-test "$(git -C "$trial/toolkit" rev-parse HEAD)" = 6ba55a86d25c2b543159d9a282ab04f44f428304
-test "$(git -C "$trial/toolkit" rev-parse HEAD^{tree})" = 2036176b6c3287fd3733d62b17f104908dd82785
+test "$(git -C "$trial/toolkit" rev-parse HEAD)" = 08173e425bc9824e9aefc545d81e744b54f06d02
+test "$(git -C "$trial/toolkit" rev-parse HEAD^{tree})" = eef3f62ad2d49eaf5f60635745830d200a3d34de
 python3 "$trial/toolkit/scripts/prepare-gpui-presentation.py" "$trial/overlay" --archives "$GPUI_ARCHIVES"
 cd "$trial/shell"
 export CARGO_TARGET_DIR="$trial/target"

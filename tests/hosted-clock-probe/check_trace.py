@@ -10,8 +10,14 @@ import re
 import sys
 
 
-def check(lines):
-    selected = None
+def check(lines, exact_output=False):
+    selected = selected_display = None
+    inventory_started = inventory_seen = barrier_done = False
+    barrier_callbacks = set()
+    inventory_registry = None
+    inventory_bindings = {}
+    layer_registries, presentation_registries = set(), set()
+    names, done, versions = {}, set(), {}
     registry_for, globals_for, active = {}, {}, {}
     modes, scales, transforms, regions = {}, {}, {}, {}
     root = role = role_registry = None
@@ -28,9 +34,30 @@ def check(lines):
     pending, positives = {}, {}
     next_pin = (1, 1)
     registered = None
+    selected_marker = False
     accepted = []
     unchanged = changed = retired = passed = False
     labels = {1: "12:34", 2: "12:35"}
+
+    def complete_outputs(registry):
+        bindings = {
+            obj: global_id for obj, (owner, global_id) in globals_for.items()
+            if owner == registry
+        }
+        current = active.get(registry, set())
+        if not exact_output:
+            return current == {bindings.get(selected)}
+        return (
+            len(current) == len(bindings) == 2
+            and set(bindings.values()) == current
+            and all(obj in done and versions.get(obj, 0) >= 4 and re.fullmatch(r"HEADLESS-[1-9]\d*", names.get(obj, ""))
+                    for obj in bindings)
+            and len({names[obj] for obj in bindings}) == 2
+            and selected in bindings
+            and (not inventory_seen or (
+                registry == inventory_registry and bindings == inventory_bindings
+            ))
+        )
 
     def safe_role():
         binding = globals_for.get(selected)
@@ -39,7 +66,7 @@ def check(lines):
             and layer == 1 and anchor == 13 and exclusive == 0 and keyboard == 0
             and geometry == (800, 32) and empty_input
             and acknowledged is not None and acknowledged[2:] == (800, 32)
-            and binding is not None and active.get(role_registry) == {binding[1]}
+            and binding is not None and complete_outputs(role_registry)
             and modes.get(selected) == (800, 600)
             and scales.get(selected) == 1 and transforms.get(selected) == 0
         )
@@ -52,23 +79,95 @@ def check(lines):
     for original in lines:
         line = original.replace("@", "#")
         assert not re.search(r"wl_display#\d+\.error\(", line), "clock fixture protocol error"
+        if "SHELL-CLOCK-INVENTORY-BEGIN output-only no-G1-G2" in line:
+            assert exact_output and not inventory_started and selected is None
+            inventory_started = True
+        if m := re.search(r"wl_display#\d+\.sync\(new id wl_callback#(\d+)\)", line):
+            if inventory_started and not inventory_seen:
+                assert m[1] not in barrier_callbacks, "ambiguous pending barrier callback"
+                barrier_callbacks.add(m[1])
+        if m := re.search(r"wl_callback#(\d+)\.done\(", line):
+            if m[1] in barrier_callbacks:
+                barrier_callbacks.remove(m[1])
+                barrier_done = True
+        if m := re.search(
+            r"SHELL-CLOCK-INVENTORY rows=2 name=(HEADLESS-[1-9]\d*) resource=(\d+) revision=(\d+) "
+            r"selected=DisplayId\((\d+)\) control=(HEADLESS-[1-9]\d*)", line
+        ):
+            assert exact_output and inventory_started and barrier_done and not inventory_seen
+            assert not barrier_callbacks, "retained output inventory precedes final sync completion"
+            assert int(m[2]) > 0 and int(m[3]) > 0, "invalid retained target"
+            assert int(m[1].split("-")[1]) > int(m[5].split("-")[1]), "not the named second fixture output"
+            # GPUI's actual role/presentation registry owns these two live
+            # bindings. Mesa/WSI may enumerate the same globals in auxiliary
+            # registries; discovering those is not an inventory mutation.
+            owners = layer_registries & presentation_registries
+            matches = [
+                obj for obj, name in names.items()
+                if name == m[1] and obj in globals_for and globals_for[obj][0] in owners
+            ]
+            assert len(matches) == 1, "literal output name not unique in candidate owner registries"
+            selected = matches[0]
+            inventory_registry = globals_for[selected][0]
+            assert complete_outputs(inventory_registry), "inventory lacks two complete named output bindings"
+            inventory_bindings = {
+                obj: global_id for obj, (owner, global_id) in globals_for.items()
+                if owner == inventory_registry
+            }
+            assert {names[obj] for obj in inventory_bindings} == {m[1], m[5]}, "wrong literal control name"
+            # The opaque resource ID and DisplayId are not wire object IDs.
+            selected_display = m[4]
+            inventory_seen = True
         if m := re.search(r"SHELL-CLOCK-SELECTED output=Some\(DisplayId\((\d+)\)\) viewport=800x600", line):
-            assert selected is None, "duplicate output selection"
-            selected = m[1]
-            assert selected in globals_for, "selected output is not a live binding"
+            if exact_output:
+                assert inventory_seen and selected_display == m[1] and not selected_marker
+            else:
+                assert selected is None, "duplicate output selection"
+                selected = selected_display = m[1]
+                assert selected in globals_for, "selected output is not a live binding"
+            selected_marker = True
         if m := re.search(r'wl_registry#(\d+)\.global\((\d+), "wl_output", \d+\)', line):
+            if inventory_seen and m[1] == inventory_registry:
+                assert retired, "output inventory changed after barrier"
             active.setdefault(m[1], set()).add(m[2])
         if m := re.search(r'wl_registry#(\d+)\.global_remove\((\d+)\)', line):
+            if inventory_seen and m[1] == inventory_registry and m[2] in inventory_bindings.values():
+                assert retired, "output inventory removed after barrier"
             assert retired or globals_for.get(selected) != (m[1], m[2]), "selected output removed before retirement"
             active.setdefault(m[1], set()).discard(m[2])
-        if m := re.search(r'wl_registry#(\d+)\.bind\((\d+), "(wp_presentation|zwlr_layer_shell_v1|wl_output)", \d+, new id [^#]+#(\d+)\)', line):
-            registry_for[m[4]] = m[1]
-            if m[3] == "wl_output":
-                globals_for[m[4]] = (m[1], m[2])
+        if m := re.search(r'wl_registry#(\d+)\.bind\((\d+), "(wp_presentation|zwlr_layer_shell_v1|wl_output)", (\d+), new id [^#]+#(\d+)\)', line):
+            registry_for[m[5]] = m[1]
+            if m[3] == "wp_presentation":
+                presentation_registries.add(m[1])
+            elif m[3] == "zwlr_layer_shell_v1":
+                layer_registries.add(m[1])
+            elif m[3] == "wl_output":
+                if inventory_seen and (m[1] == inventory_registry or m[5] in inventory_bindings):
+                    assert retired, "output rebound after barrier"
+                names.pop(m[5], None)
+                done.discard(m[5])
+                versions[m[5]] = int(m[4])
+                globals_for[m[5]] = (m[1], m[2])
         if m := re.search(r"wl_output#(\d+)\.release\(", line):
+            if inventory_seen and m[1] in inventory_bindings:
+                assert retired, "output binding released after barrier"
             assert retired or m[1] != selected, "selected output released before retirement"
+            names.pop(m[1], None)
+            done.discard(m[1])
+            versions.pop(m[1], None)
             globals_for.pop(m[1], None)
             registry_for.pop(m[1], None)
+        if m := re.search(r"wl_output#(\d+)\.(geometry|mode|scale|name|description|done)\(", line):
+            if exact_output and m[1] in globals_for:
+                if inventory_seen and m[1] in inventory_bindings:
+                    assert retired, "output event after retained inventory"
+                if m[2] == "done":
+                    done.add(m[1])
+                else:
+                    done.discard(m[1])
+        if m := re.search(r'wl_output#(\d+)\.name\("([^"]+)"\)', line):
+            if exact_output and m[1] in globals_for:
+                names[m[1]] = m[2]
         if m := re.search(r'wl_output#(\d+)\.mode\((\d+), (\d+), (\d+), \d+\)', line):
             if int(m[2]) & 1:
                 modes[m[1]] = (int(m[3]), int(m[4]))
@@ -82,11 +181,13 @@ def check(lines):
             line), "unexpected native app/popup/subsurface role"
         if m := re.search(r'zwlr_layer_shell_v1#(\d+)\.get_layer_surface\(new id zwlr_layer_surface_v1#(\d+), wl_surface#(\d+), (wl_output#\d+|nil|null), (\d+), "lawn-shell-passive-clock-fixture"\)', line):
             manager, new_role, new_root, output, initial_layer = m.groups()
-            assert selected is not None and root is None, "unexpected second fixture root"
+            assert selected_marker and selected is not None and root is None, "unexpected second fixture root"
             assert output == f"wl_output#{selected}" and initial_layer == "1", "unexpected output or non-Bottom layer"
             role_registry = registry_for[manager]
             assert globals_for.get(selected, (None, None))[0] == role_registry
-            assert active.get(role_registry) == {globals_for[selected][1]}
+            if exact_output:
+                assert inventory_registry == role_registry, "role does not use the retained inventory owner"
+            assert complete_outputs(role_registry)
             role, root, layer = new_role, new_root, int(initial_layer)
         elif re.search(r"zwlr_layer_shell_v1#\d+\.get_layer_surface\(", line):
             raise AssertionError("unexpected LayerShell namespace/role")
@@ -195,7 +296,7 @@ def check(lines):
             next_pin = (before[0], int(m[3]))
         if m := re.search(r"SHELL-CLOCK-PRESENTED phase=(\d+) attempt=(\d+) text=(\d+:\d+) output=Some\(DisplayId\((\d+)\)\)", line):
             key = (int(m[1]), int(m[2]))
-            assert key == registered == next_pin and m[3] == labels.get(key[0]) and m[4] == selected
+            assert key == registered == next_pin and m[3] == labels.get(key[0]) and m[4] == selected_display
             assert witness() is not None and witness() in positives.get(key, set()), "clock receipt lacks matching current wire evidence"
             assert key[0] == len(accepted) + 1 and not retired and not root_destroyed
             accepted.append(key[0])
@@ -222,9 +323,15 @@ def check(lines):
             passed = True
     assert passed and accepted == [1, 2] and unchanged and changed and retired
     assert root_destroyed and role_destroyed
+    if exact_output:
+        assert inventory_seen and barrier_done
+        print("PASS SHELL-CLOCK-EXACT-OUTPUT two named bindings, actual barrier and named second fixture target")
     print("PASS SHELL-CLOCK-WIRE exact selected output, Bottom 800x32, zero reservation and empty input; two current root receipts and retirement")
 
 
 if __name__ == "__main__":
+    assert len(sys.argv) in (2, 3)
+    exact = len(sys.argv) == 3
+    assert not exact or sys.argv[2] == "--exact-output"
     with open(sys.argv[1], encoding="utf-8", errors="replace") as trace:
-        check(trace)
+        check(trace, exact_output=exact)

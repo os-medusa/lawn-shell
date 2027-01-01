@@ -53,3 +53,32 @@ For the actual hosted control the workflow runs
 in a clean environment. This launches only one disposable independent headless
 server and two bounded diagnostic processes. A real native test requires
 the pinned presentation overlay; synthetic checker passes are not native evidence.
+
+
+## Exact output-only control (separate opt-in)
+
+With the matching presentation/output overlay, `isolated-output-smoke` adds
+`--isolated-output-smoke ABSOLUTE_PRIVATE_SOCKET`. The hosted runner's
+`exact` mode creates two private 800 × 600 outputs. It uses the same App,
+passive clock view, zero reservation, empty input region, controlled
+two-minute values, presentation tracker and teardown as the original
+single-output clock run. The original mode remains unchanged.
+
+The Shell specifically waits for a fresh Toolkit output barrier on the
+rendering connection, retains that exact inventory, selects the higher numeric
+HEADLESS-n fixture name relative to the lower named control (Wayland has no
+primary display) and opens using the live opaque resource, **not** a
+display index or implicit placement. Registration and receipt consumption
+recheck the original live inventory against the current App revision. The
+independent checker requires two complete named bindings, an actual completed
+sync after the fixture's barrier marker, the literal selected name's role
+and both receipt sync outputs, with no changes to that exact owner's two bindings before retirement. Auxiliary renderer registry announcements do not mutate the owning inventory. All tracked pre-window barrier syncs must complete.
+GPUI-local display IDs are used only for the clock presentation receipt and
+the selected window geometry check; they are not wire resource provenance.
+
+This is an ordinary output-only control. Sway is a disposable CI compositor,
+not a supported Lawn runtime. The private startup preflight still requires
+absent D-Bus endpoints. No Lawn DisplayConfig1 G1/G2 reads or independently
+verified same-instance/session association are available here; no Scope or
+complete mapping is manufactured. Live Lawn presentation/placement/input
+authority and normal no-argument startup remain unqualified and disabled.

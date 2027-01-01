@@ -17,7 +17,7 @@ the Rust port or later Lawn work:
 > found in the LICENSE file.
 
 The existing Lawn Toolkit is used as a separately licensed dependency pinned
-to revision `6ba55a86d25c2b543159d9a282ab04f44f428304`. Shell does not
+to revision `08173e425bc9824e9aefc545d81e744b54f06d02`. Shell does not
 depend on or compile the compositor source tree.
 
 The source `src/shell/notification/centre_card_content.rs` additionally carries
