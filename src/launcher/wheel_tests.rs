@@ -28,6 +28,7 @@ fn source_three_lines_one_notch_then_wait_exact_new_page_and_settle() {
     let mut w = WheelGate::default();
     let root = Scope::Root;
     assert!(w.observe(frame(1, 0, root.clone()), t));
+    assert!(!w.has_pending());
     for _ in 0..2 {
         assert!(
             w.wheel(pin(1), &root, WheelDelta::Lines(0., -1.), t)
@@ -42,11 +43,14 @@ fn source_three_lines_one_notch_then_wait_exact_new_page_and_settle() {
             page: 1
         })
     );
+    assert!(w.has_pending());
     assert!(
         w.wheel(pin(1), &root, WheelDelta::Pages(0., -1.), t)
             .is_none()
     );
+    assert!(w.has_pending());
     assert!(w.observe(frame(2, 1, root.clone()), t));
+    assert!(!w.has_pending());
     assert!(
         w.wheel(pin(1), &root, WheelDelta::Pages(0., -1.), t)
             .is_none()
