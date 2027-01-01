@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Stages the real banner stack on the exact admitted LayerShell target. A
+//! Stages the real notification UI on the exact admitted LayerShell target. A
 //! positive presentation is content evidence only: no inputs or timers here.
 use super::{Registry, SurfaceHost};
+#[path = "centre.rs"]
+mod centre;
 use crate::{
     display_geometry::mapping::MappingPin,
     notification::{
-        admission::{Content, Controller, Frame, Owner, Role},
+        admission::{Content, Controller, Frame, Output, Owner, Role},
         content_gate::{ConfigureContent, Outcome},
         frame_assets::{FrameAssets, ViewLease, measured_stack},
         model::Notification,
@@ -15,6 +17,8 @@ use crate::{
     },
     shell_modules::ShellModules,
 };
+pub use centre::CentrePresentation;
+use centre::CentreState;
 use gpui::{
     AnyWindowHandle, App, AppContext, Context, Div, IntoElement, LayerSurfaceConfigureStatus,
     LayerSurfaceIdentity, Render, Styled, Subscription, Task, WaylandOutputRevision,
@@ -93,6 +97,20 @@ impl SurfaceHost {
         if frame.role != Role::Banners {
             return false;
         }
+        self.open_native(frame, mapping, dispatch, None, cx)
+    }
+
+    fn open_native(
+        &self,
+        frame: Frame,
+        mapping: MappingPin,
+        dispatch: Dispatch,
+        mut centre: Option<CentreState>,
+        cx: &mut App,
+    ) -> bool {
+        if (frame.role == Role::Centre) != centre.is_some() {
+            return false;
+        }
         let Some((token, revision)) = target(cx, &self.controller, self.owner, &frame, mapping)
         else {
             return false;
@@ -106,7 +124,14 @@ impl SurfaceHost {
         let Some(service) = runtime.coordinator() else {
             return false;
         };
-        if !service.can_present() || service.center_open() || service.state().banners_suppressed() {
+        if !service.can_present() {
+            return false;
+        }
+        if let Some(state) = centre.as_mut() {
+            if !state.bind(service, &frame) {
+                return false;
+            }
+        } else if service.center_open() || service.state().banners_suppressed() {
             return false;
         }
         let requested = frame.clone();
@@ -152,7 +177,7 @@ impl SurfaceHost {
                     w.remove_window();
                 }
                 let seen_display = w.display(cx).is_some();
-                cx.new(move |cx| BannerRoot {
+                cx.new(move |cx| NativeRoot {
                     mount: bound.map(|(identity, lease)| {
                         let release_control = control.clone();
                         let release_assets = assets.clone();
@@ -182,6 +207,7 @@ impl SurfaceHost {
                             slots,
                             loop_owner,
                             dispatch,
+                            centre,
                             gate: NativeContentGate::default(),
                             registered: None,
                             receipt: None,
@@ -200,7 +226,7 @@ impl SurfaceHost {
     }
 }
 
-struct BannerRoot {
+struct NativeRoot {
     mount: Option<Bound>,
 }
 
@@ -217,6 +243,7 @@ struct Bound {
     slots: Weak<RefCell<Registry<AnyWindowHandle>>>,
     loop_owner: crate::gpui_worker::WakeOwner,
     dispatch: Dispatch,
+    centre: Option<CentreState>,
     gate: NativeContentGate,
     registered: Option<ConfigureContent>,
     receipt: Option<Task<()>>,
@@ -224,14 +251,8 @@ struct Bound {
 }
 
 impl Bound {
-    /// Both root drawing and the terminal callback reconstruct this projection
-    /// from the live service and the exact leased image set. It never comes
-    /// from an echoed Frame, guessed epoch, or prior feedback.
-    fn projection(
-        &mut self,
-        w: &Window,
-        cx: &App,
-    ) -> Option<(ConfigureContent, Vec<(BannerKey, Notification)>)> {
+    // Independently sample this exact configured native root.
+    fn native_state(&mut self, w: &Window, cx: &App) -> Option<(u64, Output)> {
         let f = &self.requested;
         if target(cx, &self.control, self.owner, f, self.mapping).as_ref()
             != Some(&self.native_identity)
@@ -267,11 +288,30 @@ impl Bound {
         {
             return None;
         }
+        Some((configure.revision, self.control.borrow().selected_output()?))
+    }
+
+    fn coordinator<'a>(
+        &self,
+        cx: &'a App,
+    ) -> Option<&'a crate::notification::coordinator::NotificationCoordinator> {
         let runtime = cx.try_global::<ShellModules>()?.live_notifications()?;
         if runtime.owner() != self.loop_owner {
             return None;
         }
-        let service = runtime.coordinator()?;
+        runtime.coordinator()
+    }
+
+    /// Reconstruct banner rows from the sole current notification service
+    /// and the exact measured/leased assets.
+    fn projection(
+        &mut self,
+        w: &Window,
+        cx: &App,
+    ) -> Option<(ConfigureContent, Vec<(BannerKey, Notification)>)> {
+        let (epoch, out) = self.native_state(w, cx)?;
+        let f = &self.requested;
+        let service = self.coordinator(cx)?;
         let state = service.state();
         if !service.can_present() || service.center_open() || state.banners_suppressed() {
             return None;
@@ -290,7 +330,6 @@ impl Bound {
             .collect::<Option<Vec<_>>>()?;
         notes.reverse(); // NotificationState appends new banners; Stack is newest-first.
         let control = self.control.borrow();
-        let out = control.selected_output()?;
         let reference = self.assets.borrow();
         let snapshot = reference.prepared_snapshot(&control, self.lease)?;
         let stack = reference.prepared_stack(&control, self.lease)?;
@@ -304,7 +343,7 @@ impl Bound {
         }
         Some((
             ConfigureContent {
-                epoch: configure.revision,
+                epoch,
                 surface: f.surface,
                 role: Role::Banners,
                 output: out,
@@ -321,29 +360,32 @@ impl Bound {
         let assets = self.assets.borrow();
         let snapshot = assets.prepared_snapshot(&control, self.lease)?;
         let stack = assets.prepared_stack(&control, self.lease)?;
+        banner_stack_with_thumbnails(
+            stack,
+            self.requested.pin,
+            notes,
+            Some(snapshot),
+            self.guarded_dispatch(),
+            w,
+            cx,
+        )
+    }
+
+    fn guarded_dispatch(&self) -> Dispatch {
         // Even accidental GPUI callbacks cannot dispatch before separate
         // full input admission. There is never such a grant from this mount.
         let controller = Rc::downgrade(&self.control);
         let requested = self.requested.clone();
         let owner = self.owner;
         let dispatch = self.dispatch.clone();
-        let guarded = Rc::new(move |intent, cx: &mut App| {
+        Rc::new(move |intent, cx: &mut App| {
             if controller
                 .upgrade()
                 .is_some_and(|c| c.borrow().is_current(owner, &requested))
             {
                 dispatch(intent, cx);
             }
-        });
-        banner_stack_with_thumbnails(
-            stack,
-            self.requested.pin,
-            notes,
-            Some(snapshot),
-            guarded,
-            w,
-            cx,
-        )
+        })
     }
 
     fn retire(&self, w: &mut Window) {
@@ -353,53 +395,44 @@ impl Bound {
     }
 }
 
-impl Render for BannerRoot {
-    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let blank = || div().size_full();
-        let Some(host) = self.mount.as_mut() else {
-            return blank();
-        };
-        if host.registered.is_none()
-            && matches!(w.layer_surface_configure(),
-            LayerSurfaceConfigureStatus::Pending { surface } if surface == host.identity)
-        {
-            return blank();
-        }
-        let Some((configure, notes)) = host.projection(w, cx) else {
-            host.retire(w);
-            return blank();
-        };
-        let Some(body) = host.body(&notes, w, cx) else {
-            host.retire(w);
-            return blank();
-        };
-        if let Some(observed) = &host.registered {
+impl Bound {
+    fn accept_projection(
+        &mut self,
+        configure: ConfigureContent,
+        w: &mut Window,
+        cx: &mut Context<NativeRoot>,
+    ) -> bool {
+        if let Some(observed) = &self.registered {
             if observed != &configure {
-                host.retire(w);
-                return blank();
+                self.retire(w);
+                return false;
             }
-            return body;
+            return true;
         }
         let tracking = track_root(
-            &mut host.gate,
-            &mut host.control.borrow_mut(),
-            host.owner,
-            &host.requested,
+            &mut self.gate,
+            &mut self.control.borrow_mut(),
+            self.owner,
+            &self.requested,
             w,
             configure.clone(),
         );
         let Ok(wait) = tracking else {
-            host.retire(w);
-            return blank();
+            self.retire(w);
+            return false;
         };
-        host.registered = Some(configure);
-        host.receipt = Some(cx.spawn_in(w, async move |weak, cx| {
+        self.registered = Some(configure);
+        self.receipt = Some(cx.spawn_in(w, async move |weak, cx| {
             let result = wait.await;
             let _ = weak.update_in(cx, |root, w, cx| {
                 let Some(host) = root.mount.as_mut() else {
                     return;
                 };
-                let now = host.projection(w, cx).map(|(config, _)| config);
+                let now = if host.centre.is_some() {
+                    host.current_centre(w, cx)
+                } else {
+                    host.projection(w, cx).map(|(config, _)| config)
+                };
                 // observe_root uses independent compositor sync_output via
                 // Toolkit's for_current; initial output placement or Unknown
                 // is never accepted as an output-specific positive result.
@@ -415,6 +448,40 @@ impl Render for BannerRoot {
                 }
             });
         }));
-        body
+        true
+    }
+}
+
+impl Render for NativeRoot {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let blank = || div().size_full().into_any_element();
+        let Some(host) = self.mount.as_mut() else {
+            return blank();
+        };
+        if host.registered.is_none()
+            && matches!(w.layer_surface_configure(),
+            LayerSurfaceConfigureStatus::Pending { surface } if surface == host.identity)
+        {
+            return blank();
+        }
+        if host.centre.is_some() {
+            return host.render_centre(w, cx).unwrap_or_else(|| {
+                host.retire(w);
+                blank()
+            });
+        }
+        let Some((configure, notes)) = host.projection(w, cx) else {
+            host.retire(w);
+            return blank();
+        };
+        let Some(body) = host.body(&notes, w, cx) else {
+            host.retire(w);
+            return blank();
+        };
+        if host.accept_projection(configure, w, cx) {
+            body.into_any_element()
+        } else {
+            blank()
+        }
     }
 }

@@ -592,6 +592,20 @@ impl HistoryTimeLabels {
             .collect();
         Some(Self { generation, rows })
     }
+    #[cfg(all(
+        feature = "dbus",
+        feature = "native-frame-presentation",
+        feature = "native-output-inventory"
+    ))]
+    pub(super) fn matches_history(&self, generation: u64, history: &[Notification]) -> bool {
+        self.generation == generation
+            && self.rows.len() == history.len()
+            && self
+                .rows
+                .iter()
+                .zip(history)
+                .all(|((created, _), note)| *created == note.created)
+    }
     pub fn label(&self, generation: u64, index: usize, created: Option<i64>) -> Option<&str> {
         if self.generation != generation {
             return None;
@@ -673,13 +687,88 @@ fn peek_layers(hidden: usize, expanded: bool) -> Vec<PeekLayer> {
         })
         .collect()
 }
-fn centre_peek(card: Div, index: usize, hidden: usize, expanded: bool, cx: &App) -> Div {
+type ObserveRow = Rc<dyn Fn(usize, gpui::Bounds<gpui::Pixels>)>;
+
+// Transparent GPUI element adapter: the lead card's actual laid out bounds
+// and effective ancestor clip determine geometric visibility. Backing peek
+// layers and group headers never represent a notification row.
+struct ObservedRow {
+    inner: AnyElement,
+    index: usize,
+    observe: ObserveRow,
+}
+impl gpui::Element for ObservedRow {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+    fn id(&self) -> Option<gpui::ElementId> {
+        None
+    }
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+    fn request_layout(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        w: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, ()) {
+        (self.inner.request_layout(w, cx), ())
+    }
+    fn prepaint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        bounds: gpui::Bounds<gpui::Pixels>,
+        _: &mut (),
+        w: &mut Window,
+        cx: &mut App,
+    ) {
+        // GPUI fast scroll layers can prepaint overscan beyond content_mask's
+        // real viewport. surface_clip intersects that mask with the actual
+        // compositing viewport, rather than counting retained backing pixels.
+        let clip = bounds.intersect(&w.surface_clip());
+        (self.observe)(self.index, clip);
+        self.inner.prepaint(w, cx);
+    }
+    fn paint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        _: gpui::Bounds<gpui::Pixels>,
+        _: &mut (),
+        _: &mut (),
+        w: &mut Window,
+        cx: &mut App,
+    ) {
+        self.inner.paint(w, cx);
+    }
+}
+
+fn centre_peek(
+    card: Div,
+    index: usize,
+    hidden: usize,
+    expanded: bool,
+    observe: Option<&ObserveRow>,
+    cx: &App,
+) -> AnyElement {
     let theme = Theme::current(cx);
     let layers = peek_layers(hidden, expanded);
     let lead = card
         .w_full()
         .flex_none()
         .debug_selector(move || format!("centre-lead-{index}"));
+    let lead = lead.into_any_element();
+    let lead = if let Some(observe) = observe {
+        gpui::Element::into_any(ObservedRow {
+            inner: lead,
+            index,
+            observe: observe.clone(),
+        })
+    } else {
+        lead
+    };
     if layers.is_empty() {
         return lead;
     }
@@ -713,7 +802,7 @@ fn centre_peek(card: Div, index: usize, hidden: usize, expanded: bool, cx: &App)
                 .debug_selector(move || format!("centre-peek-{index}-{level}")),
         );
     }
-    row.child(lead)
+    row.child(lead).into_any_element()
 }
 // Source center uses a short subdued group count inside the lead card.
 // Preserve the real Button semantics, not a fake clickable text element.
@@ -787,6 +876,41 @@ pub fn centre_panel_with_thumbnails(
     window: &mut Window,
     cx: &App,
 ) -> Div {
+    centre_panel_impl(snapshot, thumbnails, dispatch, None, window, cx)
+}
+
+#[cfg(all(
+    feature = "dbus",
+    feature = "native-frame-presentation",
+    feature = "native-output-inventory"
+))]
+pub(super) fn tracked_centre_panel(
+    snapshot: &CentreSnapshot<'_>,
+    thumbnails: &ThumbnailSnapshot,
+    dispatch: Dispatch,
+    scroll: &gpui::ScrollHandle,
+    observer: ObserveRow,
+    window: &mut Window,
+    cx: &App,
+) -> Div {
+    centre_panel_impl(
+        snapshot,
+        Some(thumbnails),
+        dispatch,
+        Some((scroll, observer)),
+        window,
+        cx,
+    )
+}
+
+fn centre_panel_impl(
+    snapshot: &CentreSnapshot<'_>,
+    thumbnails: Option<&ThumbnailSnapshot>,
+    dispatch: Dispatch,
+    tracked: Option<(&gpui::ScrollHandle, ObserveRow)>,
+    window: &mut Window,
+    cx: &App,
+) -> Div {
     let theme = Theme::current(cx);
     let frame = snapshot.frame;
     let generation = snapshot.generation;
@@ -854,6 +978,9 @@ pub fn centre_panel_with_thumbnails(
         .flex_1()
         .min_h_0()
         .overflow_y_scroll();
+    if let Some((scroll, _)) = tracked.as_ref() {
+        list = list.track_scroll(scroll);
+    }
     if snapshot.history.is_empty() {
         list = list.child(
             div()
@@ -1034,7 +1161,14 @@ pub fn centre_panel_with_thumbnails(
                         cx,
                     ));
                 }
-                list = list.child(centre_peek(card, index, hidden, expanded, cx));
+                list = list.child(centre_peek(
+                    card,
+                    index,
+                    hidden,
+                    expanded,
+                    tracked.as_ref().map(|(_, observer)| observer),
+                    cx,
+                ));
             }
         }
     }

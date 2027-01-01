@@ -12,6 +12,12 @@ use super::{
     admission::{Controller, Frame, Owner, Role},
     presentation::native::{SurfaceKind, options},
 };
+#[cfg(all(
+    feature = "dbus",
+    feature = "native-frame-presentation",
+    feature = "native-output-inventory"
+))]
+pub use banners::CentrePresentation;
 use gpui::{
     AnyWindowHandle, App, AsyncApp, DisplayId, Render, Subscription, Window, WindowKind,
     layer_shell::KeyboardInteractivity,
