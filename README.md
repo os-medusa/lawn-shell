@@ -178,6 +178,21 @@ not a new compositor service.
 | Panel native protocols | [#23](https://github.com/os-medusa/lawn-compositor/issues/23) |
 | Menu/tray ownership | [#24](https://github.com/os-medusa/lawn-compositor/issues/24) |
 
+The compositor `develop` snapshot [`d165943`](https://github.com/os-medusa/lawn-compositor/blob/d16594355dfc1d6f2e8c450b938cfadd034c39a5/docs/usable-output-geometry.md)
+provides the advisory `DisplayConfig1.GetUsableGeometry` read and invalidation
+hint. Shell validates exact wire rows and separates withdrawn geometry from a
+settled empty output set. Its local gate requires G1, a complete post-G1 Wayland
+inventory, then exactly matching G2; transient `Failed` permits only bounded
+later-turn retries, not polling. The [hosted fixtures](https://github.com/os-medusa/lawn-shell/actions/runs/53091818623)
+with the identical tree of [`c3dde50`](https://github.com/os-medusa/lawn-shell/commit/c3dde50b8eb1e114abc84c36de0385f67a61277a)
+passed 630 GUI, 529 D-Bus-core and 410 neutral tests, including six constructed
+wire/model scenarios. This is synthetic consumer evidence. Native qualification still needs the [existing shared GPUI/Toolkit lifecycle extension](https://github.com/os-medusa/lawn-compositor/issues/15#issuecomment-8273175355)
+(#21/#22): a live non-reused output token, literal v4 name/done/removal,
+asynchronous post-G1 barrier on the same rendering connection, independently
+verified instance/session association, and exact-output LayerShell creation
+rejecting stale/missing targets. No native mapping, role, input or visibility
+grant follows from these local fixtures.
+
 ## Module migration and acceptance
 
 The internal modules are developed independently and can be implemented and
