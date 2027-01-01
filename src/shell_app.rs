@@ -106,8 +106,9 @@ fn inherited_launch_preflight(socket_present: bool, token_present: bool) -> Resu
 /// threads start. A verified inherited-FD launch would require its own
 /// explicitly reviewed adapter; it is not silently substituted here.
 /// Own the one native platform and event loop. This entry is intentionally
-/// not called by the executable until the real presentation contract and
-/// storage-owner handoff are supported. `on_started` supplies internal module
+/// not called by normal executable startup until the real presentation
+/// contract and storage-owner handoff are supported. The separately built
+/// disposable diagnostic may exercise it without mounting a service. `on_started` supplies internal module
 /// bindings, not another App or renderer.
 pub fn run_wayland_host(
     environment: GraphicalEnvironment,

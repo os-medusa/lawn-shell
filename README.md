@@ -244,3 +244,10 @@ model or rendered fixture is not evidence of a deployed desktop integration.
 - **Launcher, Dock, Panel:** independent internal modules;
   preserve the compositor's external surface/task contracts and keep the
   existing component repositories unchanged by this migration.
+
+The [isolated startup smoke](docs/native-frame-presentation.md#run-the-real-shell-binary-in-a-disposable-fixture)
+passed [hosted validation](https://github.com/os-medusa/lawn-shell/actions/runs/53121747550/job/164498358823)
+at `07d9dfb`: two independent launches of the actual opt-in diagnostic
+executable on a disposable inputless Sway, with native presentation and
+clean exit. This is not a desktop activation path; ordinary no-argument
+startup remains disabled.
