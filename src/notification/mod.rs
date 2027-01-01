@@ -63,3 +63,13 @@ mod content_gate;
     reason = "Optional native content feedback is intentionally unwired"
 )]
 mod native_frame_presentation;
+
+// Compiled only for the explicit disposable diagnostic, never default startup.
+#[cfg(feature = "isolated-content-smoke")]
+#[path = "../../tests/hosted-content-probe/hosted_content_probe.rs"]
+mod hosted_content_probe;
+#[cfg(feature = "isolated-content-smoke")]
+mod isolated_smoke_target;
+#[cfg(feature = "isolated-content-smoke")]
+#[doc(hidden)]
+pub use hosted_content_probe::run as run_isolated_content_smoke;

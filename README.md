@@ -242,3 +242,5 @@ model or rendered fixture is not evidence of a deployed desktop integration.
 - **Launcher, Dock, Panel:** independent internal modules;
   preserve the compositor's external surface/task contracts and keep the
   existing component repositories unchanged by this migration.
+
+A separate [isolated startup smoke](docs/native-frame-presentation.md#run-the-real-shell-binary-in-a-disposable-fixture) exercises the actual executable on a disposable headless Sway; it is not a desktop activation path.

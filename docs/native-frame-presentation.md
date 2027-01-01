@@ -117,3 +117,42 @@ action was activated. Actual Lawn lock/session authority, usable output geometry
 per-surface role grant, input-install and exact teardown/asset release proofs
 remain separate requirements. Production mounting stays disabled. See the
 [notification contract](notification-integration.md).
+
+## Run the real Shell binary in a disposable fixture
+
+The separate `isolated-content-smoke` feature reuses the qualified
+`9f875c0` fixture and checker above; the difference is that the normal
+`lawn-shell` binary now enters its **one shared Wayland host** and installs its
+dormant modules. The fixture constructs its own synthetic empty notification
+controller, not an authenticated owner of any application service. The
+production executable has **no** diagnostic option or startup change.
+
+In GitHub Actions choose **Isolated Lawn Shell startup** on the intended ref.
+The job builds Rust 1.100.1 with the same three exact disposable overlays and
+`--no-default-features --features isolated-content-smoke --bin lawn-shell`
+(no Shell D-Bus feature). The script owns an inputless headless Sway, private
+home/runtime directories, absent session and system bus endpoints and a
+software Vulkan device. It runs the actual binary twice against the same
+temporary server. Each process must independently open, present and retire
+three passive native roots under the wire check above and exit on its own.
+The strengthened checker requires each root to be destroyed before the next
+is opened (the last before completion); only the exact Top role, currently
+mapped buffer/acknowledged configure and selected output can credit the
+receipt. Unexpected LayerShell namespaces and XDG roles fail the check.
+This is graceful restart smoke and Sway liveness, not an abrupt-disconnect
+or surviving ordinary-client test.
+A render callback alone, a dry-run or the old validation-branch result is
+not evidence that this binary passed. No physical scanout or live service
+activation is asserted.
+
+With the same dependencies (including Sway, wayland-utils and Lavapipe) and
+an overlay-built executable, run under a non-root user:
+```sh
+env -i PATH=/usr/bin:/bin LC_ALL=C bash tests/hosted-content-probe/run.sh \
+  /absolute/path/to/debug/lawn-shell tests/hosted-content-probe/check_trace.py /tmp/lawn-smoke-logs
+```
+The executable takes only the fixture's explicit private socket. The worker
+rejects inherited displays/activation and non-fixture home/bus paths. These
+checks prevent accidental connection to a desktop; they are not a security
+boundary against the same account and grant no authority. Never use a live
+Wayland socket here. Stock no-argument startup remains disabled.
