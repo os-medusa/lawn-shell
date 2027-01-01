@@ -180,3 +180,129 @@ fn same_pin_geometry_aba_after_revoke_never_matches_old_frame() {
     assert!(w.observe(next.clone(), t));
     assert!(w.matches_current(&next));
 }
+
+#[test]
+fn pointer_uses_source_flick_and_shares_wheel_pending_and_settle() {
+    let t = Instant::now();
+    let mut gate = WheelGate::default();
+    let root = Scope::Root;
+    let a = frame(1, 0, root.clone());
+    assert!(gate.observe(a.clone(), t));
+    let mut swipe = gate.begin_pointer(&a, 600., t).unwrap();
+    assert_eq!(swipe.update(595., t + Duration::from_millis(1)), Some(false));
+    assert_eq!(swipe.update(580., t + Duration::from_millis(10)), Some(true));
+    assert_eq!(swipe.update(180., t + Duration::from_millis(20)), Some(true));
+    let release = t + Duration::from_millis(30);
+    match gate.end_pointer(swipe, 160., release) {
+        PointerEnd::Settled(Some(intent)) => assert_eq!(
+            intent,
+            PageIntent {
+                pin: pin(1),
+                scope: root.clone(),
+                page: 1
+            }
+        ),
+        _ => panic!("expected source flick page"),
+    }
+    assert!(gate.has_pending());
+    assert!(gate.begin_pointer(&a, 200., release).is_none());
+    assert!(
+        gate.wheel(pin(1), &root, WheelDelta::Pages(0., -1.), release)
+            .is_none()
+    );
+    let b = frame(2, 1, root.clone());
+    assert!(gate.observe(b.clone(), release));
+    assert!(!gate.has_pending());
+    assert!(
+        gate.wheel(pin(2), &root, WheelDelta::Pages(0., -1.), release)
+            .is_none()
+    );
+
+    let later = t + Duration::from_millis(400);
+    let mut reverse = gate.begin_pointer(&b, 180., later).unwrap();
+    assert_eq!(
+        reverse.update(200., later + Duration::from_millis(10)),
+        Some(true)
+    );
+    assert_eq!(
+        reverse.update(600., later + Duration::from_millis(20)),
+        Some(true)
+    );
+    assert!(matches!(
+        gate.end_pointer(reverse, 620., later + Duration::from_millis(30)),
+        PointerEnd::Settled(Some(PageIntent { page: 0, .. }))
+    ));
+    assert!(gate.has_pending());
+}
+
+#[test]
+fn pointer_current_edge_same_page_and_click_are_distinct() {
+    let t = Instant::now();
+    let mut gate = WheelGate::default();
+    let a = frame(1, 0, Scope::Root);
+    assert!(gate.observe(a.clone(), t));
+    let click = gate.begin_pointer(&a, 200., t).unwrap();
+    assert!(matches!(gate.end_pointer(click, 205., t), PointerEnd::Click));
+    let mut edge = gate.begin_pointer(&a, 200., t).unwrap();
+    assert_eq!(edge.update(210., t), Some(true));
+    assert_eq!(edge.update(700., t), Some(true));
+    assert!(matches!(
+        gate.end_pointer(edge, 710., t + Duration::from_millis(1)),
+        PointerEnd::Settled(None)
+    ));
+    assert!(!gate.has_pending());
+    let mut single = a;
+    single.pin = pin(2);
+    single.pages = 1;
+    let later = t + Duration::from_millis(500);
+    assert!(gate.observe(single.clone(), later));
+    let mut swipe = gate.begin_pointer(&single, 600., later).unwrap();
+    assert_eq!(swipe.update(580., later), Some(true));
+    assert_eq!(swipe.update(180., later), Some(true));
+    assert!(matches!(
+        gate.end_pointer(swipe, 160., later),
+        PointerEnd::Settled(None)
+    ));
+    assert!(!gate.has_pending());
+}
+
+#[test]
+fn pointer_epoch_is_retired_on_replacement_wheel_suspend_or_bad_sample() {
+    let t = Instant::now();
+    let mut gate = WheelGate::default();
+    let a = frame(1, 0, Scope::Root);
+    assert!(gate.observe(a.clone(), t));
+    let old = gate.begin_pointer(&a, 600., t).unwrap();
+    let replacement = gate.begin_pointer(&a, 600., t).unwrap();
+    assert!(matches!(gate.end_pointer(old, 600., t), PointerEnd::Ignored));
+    assert!(matches!(
+        gate.end_pointer(replacement, 600., t),
+        PointerEnd::Click
+    ));
+
+    let old = gate.begin_pointer(&a, 600., t).unwrap();
+    assert!(
+        gate.wheel(a.pin, &a.scope, WheelDelta::Lines(0., -1.), t)
+            .is_none()
+    );
+    assert!(matches!(gate.end_pointer(old, 600., t), PointerEnd::Ignored));
+
+    let old = gate.begin_pointer(&a, 600., t).unwrap();
+    gate.suspend(t);
+    assert!(matches!(gate.end_pointer(old, 600., t), PointerEnd::Ignored));
+
+    let mut old = gate.begin_pointer(&a, 600., t).unwrap();
+    assert_eq!(old.update(900., t), None);
+    assert!(matches!(gate.end_pointer(old, 600., t), PointerEnd::Ignored));
+    let old = gate.begin_pointer(&a, 600., t).unwrap();
+    let b = frame(2, 0, Scope::Root);
+    assert!(gate.observe(b.clone(), t));
+    assert!(matches!(gate.end_pointer(old, 600., t), PointerEnd::Ignored));
+    let old = gate.begin_pointer(&b, 600., t).unwrap();
+    let mut recreated = WheelGate::default();
+    assert!(recreated.observe(b, t));
+    assert!(matches!(
+        recreated.end_pointer(old, 600., t),
+        PointerEnd::Ignored
+    ));
+}
