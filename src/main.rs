@@ -12,6 +12,8 @@ enum Command {
     Smoke(std::path::PathBuf),
     #[cfg(feature = "isolated-content-smoke")]
     ClockSmoke(std::path::PathBuf),
+    #[cfg(feature = "isolated-output-smoke")]
+    OutputSmoke(std::path::PathBuf),
 }
 
 fn command(args: &[OsString]) -> Command {
@@ -23,6 +25,8 @@ fn command(args: &[OsString]) -> Command {
         [flag, socket] if flag == "--isolated-content-smoke" => Command::Smoke(socket.into()),
         #[cfg(feature = "isolated-content-smoke")]
         [flag, socket] if flag == "--isolated-clock-smoke" => Command::ClockSmoke(socket.into()),
+        #[cfg(feature = "isolated-output-smoke")]
+        [flag, socket] if flag == "--isolated-output-smoke" => Command::OutputSmoke(socket.into()),
         _ => Command::Invalid,
     }
 }
@@ -41,6 +45,10 @@ fn main() -> ExitCode {
             #[cfg(feature = "isolated-content-smoke")]
             println!(
                 "Test build: --isolated-clock-smoke ABSOLUTE_PRIVATE_SOCKET (disposable harness only)."
+            );
+            #[cfg(feature = "isolated-output-smoke")]
+            println!(
+                "Test build: --isolated-output-smoke ABSOLUTE_PRIVATE_SOCKET (disposable two-output harness only)."
             );
             return ExitCode::SUCCESS;
         }
@@ -63,6 +71,12 @@ fn main() -> ExitCode {
         Command::ClockSmoke(socket) => match lawn_shell::panel::run_isolated_clock_smoke(&socket) {
             Ok(()) => return ExitCode::SUCCESS,
             Err(error) => eprintln!("Isolated clock smoke refused or failed: {error}."),
+        },
+        #[cfg(feature = "isolated-output-smoke")]
+        Command::OutputSmoke(socket) => match lawn_shell::panel::run_isolated_output_smoke(&socket)
+        {
+            Ok(()) => return ExitCode::SUCCESS,
+            Err(error) => eprintln!("Isolated output smoke refused or failed: {error}."),
         },
     }
     ExitCode::FAILURE
@@ -115,5 +129,29 @@ mod tests {
         assert_eq!(command(&args), Command::Invalid);
         #[cfg(feature = "isolated-content-smoke")]
         assert_eq!(command(&args), Command::ClockSmoke("/tmp/a".into()));
+    }
+    #[test]
+    fn exact_output_smoke_remains_explicit_and_opt_in() {
+        assert_eq!(command(&[]), Command::Dormant);
+        for args in [
+            vec!["--isolated-output-smoke"],
+            vec!["--help", "--isolated-output-smoke"],
+            vec![
+                "--isolated-output-smoke",
+                "/tmp/a",
+                "--isolated-clock-smoke",
+                "/tmp/b",
+            ],
+        ] {
+            assert_eq!(
+                command(&args.into_iter().map(OsString::from).collect::<Vec<_>>()),
+                Command::Invalid
+            );
+        }
+        let args = ["--isolated-output-smoke".into(), "/tmp/a".into()];
+        #[cfg(not(feature = "isolated-output-smoke"))]
+        assert_eq!(command(&args), Command::Invalid);
+        #[cfg(feature = "isolated-output-smoke")]
+        assert_eq!(command(&args), Command::OutputSmoke("/tmp/a".into()));
     }
 }

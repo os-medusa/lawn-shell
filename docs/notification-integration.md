@@ -5,7 +5,7 @@ is one restartable process and shared Toolkit/Wayland runtime. The compositor
 retains window management, input, outputs, rendering and secure presentation.
 No compositor, Dock, Panel or Lawn Auth changes are proposed in this repository.
 Compositor reference: `3b2dad0c87e13a240acd3f4da1e8bd651538a321`;
-Toolkit `6ba55a86d25c2b543159d9a282ab04f44f428304`, stock GPUI Fast 0.1.24.
+Toolkit `08173e425bc9824e9aefc545d81e744b54f06d02`, stock GPUI Fast 0.1.24.
 The optional [native frame feedback adapter](native-frame-presentation.md)
 is disabled by default and has no production host. Its content-only consumer
 passed a disposable [hosted Sway probe](https://github.com/os-medusa/lawn-shell/actions/runs/52999248489/job/164101002658)

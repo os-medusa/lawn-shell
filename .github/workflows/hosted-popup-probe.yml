@@ -42,10 +42,10 @@ jobs:
           mkdir "$trial/shell" "$trial/archives"
           git archive HEAD | tar -xf - -C "$trial/shell"
           git init -q "$trial/toolkit"
-          git -C "$trial/toolkit" fetch --depth=1 --no-tags https://github.com/os-medusa/lawn-toolkit.git 6ba55a86d25c2b543159d9a282ab04f44f428304
+          git -C "$trial/toolkit" fetch --depth=1 --no-tags https://github.com/os-medusa/lawn-toolkit.git 08173e425bc9824e9aefc545d81e744b54f06d02
           git -C "$trial/toolkit" checkout --detach FETCH_HEAD
-          test "$(git -C "$trial/toolkit" rev-parse HEAD)" = 6ba55a86d25c2b543159d9a282ab04f44f428304
-          test "$(git -C "$trial/toolkit" rev-parse HEAD^{tree})" = 2036176b6c3287fd3733d62b17f104908dd82785
+          test "$(git -C "$trial/toolkit" rev-parse HEAD)" = 08173e425bc9824e9aefc545d81e744b54f06d02
+          test "$(git -C "$trial/toolkit" rev-parse HEAD^{tree})" = eef3f62ad2d49eaf5f60635745830d200a3d34de
           cd "$trial/shell"
           cp Cargo.lock "$trial/canonical.Cargo.lock"
           # Pure checker regression; not counted as native feedback evidence.

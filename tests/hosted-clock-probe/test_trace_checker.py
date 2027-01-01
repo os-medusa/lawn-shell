@@ -5,7 +5,7 @@ import contextlib
 import io
 import unittest
 from pathlib import Path
-from check_trace import check
+from check_trace import check, parse_fixture_layout, same_fixture_layout
 
 
 def fixture(retry=False):
@@ -59,6 +59,187 @@ def fixture(retry=False):
         'PASS SHELL-PASSIVE-CLOCK content-only changed-minute retired no-actions',
     ])
     return lines
+
+
+def exact_fixture():
+    # Match the real hosted trace's repeated global 44 on auxiliary
+    # registries, while preserving distinct local object IDs.
+    lines = [line.replace('global(7, "wl_output"', 'global(45, "wl_output"')
+             .replace('bind(7, "wl_output"', 'bind(45, "wl_output"') for line in fixture()]
+    i = lines.index('SHELL-CLOCK-SELECTED output=Some(DisplayId(17)) viewport=800x600')
+    lines[i:i] = [
+        'wl_output#17.name("HEADLESS-2")',
+        'wl_output#17.done()',
+        'wl_registry#2.global(44, "wl_output", 4)',
+        'wl_registry#2.bind(44, "wl_output", 4, new id wl_output#20)',
+        'wl_output#20.name("HEADLESS-1")',
+        'wl_output#20.done()',
+        'SHELL-CLOCK-INVENTORY-BEGIN output-only no-G1-G2',
+        'wl_display#1.sync(new id wl_callback#80)',
+        'wl_callback#80.done(12)',
+        'SHELL-CLOCK-INVENTORY rows=2 name=HEADLESS-2 resource=400 revision=401 selected=DisplayId(77) control=HEADLESS-1',
+    ]
+    # The wire output object #17 is deliberately NOT the opaque resource,
+    # backend display ID or inventory revision.
+    return [line.replace('Some(DisplayId(17))', 'Some(DisplayId(77))') for line in lines]
+
+
+def actual_xdg_fixture():
+    return (Path(__file__).parent / "fixtures/hosted-two-output-xdg.globals").read_text()
+
+
+class ExactOutputClockWireTests(unittest.TestCase):
+    def verify(self, lines, exact=True):
+        layout = parse_fixture_layout(actual_xdg_fixture()) if exact else None
+        with contextlib.redirect_stdout(io.StringIO()):
+            check(lines, exact_output=exact, fixture_layout=layout)
+
+    def reject(self, lines, exact=True):
+        layout = parse_fixture_layout(actual_xdg_fixture()) if exact else None
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(AssertionError):
+            check(lines, exact_output=exact, fixture_layout=layout)
+
+    def test_actual_hosted_fixture_logical_rects_not_legacy_placeholder_origins(self):
+        raw = actual_xdg_fixture()
+        # Both wl_output x/y are placeholders; actual XDG rectangles are distinct.
+        self.assertEqual(raw.count("x: 0, y: 0, scale: 1,"), 2)
+        self.assertEqual(parse_fixture_layout(raw), {
+            "44": ("HEADLESS-1", 0, 0, 800, 600),
+            "45": ("HEADLESS-2", 800, 0, 800, 600),
+        })
+        self.assertEqual(same_fixture_layout(raw, raw), parse_fixture_layout(raw))
+
+    def test_incomplete_malformed_or_overlapping_xdg_layout_refused(self):
+        raw = actual_xdg_fixture()
+        for before, after in (
+            ("logical_x: 800, logical_y: 0", "logical_x: 0, logical_y: 0"),
+            ("logical_x: 800, logical_y: 0", "logical_x: 799, logical_y: 0"),
+            ("logical_width: 800, logical_height: 600", "logical_width: 801, logical_height: 600"),
+            ("output: 45", "output: 44"),
+            ("name: 'HEADLESS-2'", "name: 'HEADLESS-1'"),
+            ("name: HEADLESS-2", "name: HEADLESS-3"),
+            ("logical_x: 800, logical_y: 0", "logical_x: invalid, logical_y: 0"),
+            ("logical_x: 800, logical_y: 0", ""),
+            ("logical_x: 800, logical_y: 0", "logical_x: 800, logical_y: 0\n\t\tlogical_x: malformed"),
+            ("name: 'HEADLESS-2'", "name: 'HEADLESS-2'\n\t\tname: malformed"),
+            ("scale: 1,", "scale: 2,"),
+            ("output_transform: normal,", "output_transform: 90,"),
+            ("flags: current", "flags: preferred"),
+        ):
+            with self.subTest(before=before, after=after), self.assertRaises(AssertionError):
+                parse_fixture_layout(raw.replace(before, after, 1))
+
+    def test_stale_layout_or_unrelated_registry_rows_never_credit_output(self):
+        raw = actual_xdg_fixture()
+        # Valid nonoverlapping layout, but logical positions exchanged.
+        changed = raw.replace("logical_x: 800, logical_y: 0", "logical_x: 1600, logical_y: 0")
+        parse_fixture_layout(changed)
+        with self.assertRaises(AssertionError):
+            same_fixture_layout(raw, changed)
+        # A fixture on another display server, or stale global incarnation,
+        # cannot prove the current rendering connection's exact row identity.
+        lines = [line.replace('global(45, "wl_output"', 'global(46, "wl_output"')
+                 .replace('bind(45, "wl_output"', 'bind(46, "wl_output"')
+                 for line in exact_fixture()]
+        self.reject(lines)
+
+    def test_exact_trace_requires_independent_fixture_layout(self):
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(AssertionError):
+            check(exact_fixture(), exact_output=True)
+
+    def test_two_complete_live_names_barrier_and_exact_role(self):
+        self.verify(exact_fixture())
+        self.reject(exact_fixture(), exact=False)
+        self.reject(fixture())
+
+    def test_actual_shaped_secondary_registry_discovery_does_not_retire_owner_inventory(self):
+        lines = exact_fixture()
+        i = lines.index('SHELL-CLOCK-UNCHANGED phase=1 text=12:34')
+        # These three literal global announcements are from the qualified
+        # prior clock trace, shell-1.trace sha256 e0e669f273607381f634de81b2969e17466bd1de3811d0026ed60735ad76033b.
+        # Insertion into this two-head fixture is synthetic, not a two-head native log.
+        lines[i:i] = [
+            '[3306421.693] wl_registry@28.global(44, "wl_output", 4)',
+            '[3306423.196] wl_registry@29.global(44, "wl_output", 4)',
+            '[3306426.454] wl_registry@31.global(44, "wl_output", 4)',
+            'wl_registry@28.bind(44, "wl_output", 4, new id wl_output@90)',
+            'wl_output@90.name("HEADLESS-1")',
+            'wl_output@90.done()',
+            'wl_output@90.release()',
+            'wl_registry@28.global_remove(44)',
+        ]
+        self.verify(lines)
+
+    def test_auxiliary_named_binding_never_substitutes_for_owner_registry(self):
+        lines = exact_fixture()
+        marker = next(i for i, line in enumerate(lines) if line.startswith('SHELL-CLOCK-INVENTORY rows='))
+        lines[marker:marker] = [
+            'wl_registry@28.global(44, "wl_output", 4)',
+            'wl_registry@28.bind(44, "wl_output", 4, new id wl_output@90)',
+            'wl_registry@28.bind(16, "wp_presentation", 1, new id wp_presentation@91)',
+            'wl_output@90.name("HEADLESS-1")',
+            'wl_output@90.done()',
+        ]
+        self.verify(lines)
+        # The original binding remains live, but an auxiliary role manager
+        # is not the frozen inventory owner's manager.
+        i = next(i for i, line in enumerate(lines) if '.get_layer_surface(' in line)
+        lines.insert(i, 'wl_registry@28.bind(9, "zwlr_layer_shell_v1", 4, new id zwlr_layer_shell_v1@92)')
+        self.reject([line.replace('zwlr_layer_shell_v1#19.get_layer_surface',
+                                  'zwlr_layer_shell_v1@92.get_layer_surface') for line in lines])
+
+    def test_followup_sync_must_also_complete_before_inventory(self):
+        lines = exact_fixture()
+        i = next(i for i, line in enumerate(lines) if line.startswith('SHELL-CLOCK-INVENTORY rows='))
+        lines[i:i] = ['wl_display#1.sync(new id wl_callback#81)', 'wl_callback#81.done(13)']
+        self.verify(lines)
+        self.reject([line for line in lines if line != 'wl_callback#81.done(13)'])
+
+    def test_missing_barrier_or_done_is_not_complete(self):
+        for omission in (
+            'wl_display#1.sync(new id wl_callback#80)',
+            'wl_callback#80.done(12)',
+            'wl_output#17.done()',
+            'wl_output#20.done()',
+            'wl_output#17.name("HEADLESS-2")',
+        ):
+            self.reject([line for line in exact_fixture() if line != omission])
+
+    def test_ambiguous_or_wrong_fixture_selection_rejected(self):
+        for before, after in (
+            ('wl_output#20.name("HEADLESS-1")', 'wl_output#20.name("HEADLESS-2")'),
+            ('control=HEADLESS-1', 'control=HEADLESS-2'),
+            ('control=HEADLESS-1', 'control=HEADLESS-3'),
+            ('resource=400', 'resource=0'),
+            ('bind(44, "wl_output", 4,', 'bind(44, "wl_output", 3,'),
+            ('revision=401', 'revision=0'),
+            ('name=HEADLESS-2 resource=', 'name=HEADLESS-3 resource='),
+        ):
+            self.reject([line.replace(before, after) for line in exact_fixture()])
+
+    def test_wrong_native_output_or_feedback_is_rejected_independently_of_display(self):
+        for old, new in (
+            ('wl_output#17, 1, "lawn-shell-passive-clock-fixture"', 'wl_output#20, 1, "lawn-shell-passive-clock-fixture"'),
+            ('wl_output#17, 1, "lawn-shell-passive-clock-fixture"', 'nil, 1, "lawn-shell-passive-clock-fixture"'),
+            ('sync_output(wl_output#17)', 'sync_output(wl_output#20)'),
+            ('SHELL-CLOCK-SELECTED output=Some(DisplayId(77))', 'SHELL-CLOCK-SELECTED output=Some(DisplayId(17))'),
+        ):
+            self.reject([line.replace(old, new) for line in exact_fixture()])
+
+    def test_retained_inventory_must_not_change_between_phases(self):
+        for event in (
+            'wl_registry#2.global_remove(45)',
+            'wl_registry#2.global_remove(44)',
+            'wl_registry#2.bind(44, "wl_output", 4, new id wl_output#91)',
+            'wl_output#17.release()',
+            'wl_output#20.release()',
+            'wl_output#20.done()',
+            'wl_output#20.name("HEADLESS-1")',
+            'wl_registry#2.global(11, "wl_output", 4)',
+        ):
+            lines = exact_fixture()
+            lines.insert(lines.index('SHELL-CLOCK-UNCHANGED phase=1 text=12:34'), event)
+            self.reject(lines)
 
 
 class ClockWireTests(unittest.TestCase):

@@ -65,10 +65,10 @@ jobs:
           cmp Cargo.lock "$scratch/shell/Cargo.lock"
           cp Cargo.lock "$scratch/canonical.Cargo.lock"
           git init -q "$scratch/toolkit"
-          git -C "$scratch/toolkit" -c protocol.file.allow=never fetch --depth=1 --no-tags https://github.com/os-medusa/lawn-toolkit.git 6ba55a86d25c2b543159d9a282ab04f44f428304
+          git -C "$scratch/toolkit" -c protocol.file.allow=never fetch --depth=1 --no-tags https://github.com/os-medusa/lawn-toolkit.git 08173e425bc9824e9aefc545d81e744b54f06d02
           git -C "$scratch/toolkit" checkout --detach FETCH_HEAD
-          test "$(git -C "$scratch/toolkit" rev-parse HEAD)" = 6ba55a86d25c2b543159d9a282ab04f44f428304
-          test "$(git -C "$scratch/toolkit" rev-parse HEAD^{tree})" = 2036176b6c3287fd3733d62b17f104908dd82785
+          test "$(git -C "$scratch/toolkit" rev-parse HEAD)" = 08173e425bc9824e9aefc545d81e744b54f06d02
+          test "$(git -C "$scratch/toolkit" rev-parse HEAD^{tree})" = eef3f62ad2d49eaf5f60635745830d200a3d34de
           test -z "$(git -C "$scratch/toolkit" status --porcelain)"
 
           # Obtain only the three known release archives, not moving branches.
@@ -129,7 +129,7 @@ jobs:
                   expected = '0.1.24' if name == 'gpui-fast-platform' else '1.1.0'
                   assert row['version'] == expected and row['source'].startswith('registry+'), name
               elif name == 'lawn-toolkit':
-                  assert row['source'] == 'git+https://github.com/os-medusa/lawn-toolkit.git?rev=6ba55a86d25c2b543159d9a282ab04f44f428304#6ba55a86d25c2b543159d9a282ab04f44f428304'
+                  assert row['source'] == 'git+https://github.com/os-medusa/lawn-toolkit.git?rev=08173e425bc9824e9aefc545d81e744b54f06d02#08173e425bc9824e9aefc545d81e744b54f06d02'
                   assert 'native-frame-presentation' in features
               else:
                   assert 'native-frame-presentation' in features

@@ -42,10 +42,10 @@ jobs:
           mkdir "$trial/shell" "$trial/archives"
           git archive HEAD | tar -xf - -C "$trial/shell"
           git init -q "$trial/toolkit"
-          git -C "$trial/toolkit" fetch --depth=1 --no-tags https://github.com/os-medusa/lawn-toolkit.git 6ba55a86d25c2b543159d9a282ab04f44f428304
+          git -C "$trial/toolkit" fetch --depth=1 --no-tags https://github.com/os-medusa/lawn-toolkit.git 08173e425bc9824e9aefc545d81e744b54f06d02
           git -C "$trial/toolkit" checkout --detach FETCH_HEAD
-          test "$(git -C "$trial/toolkit" rev-parse HEAD)" = 6ba55a86d25c2b543159d9a282ab04f44f428304
-          test "$(git -C "$trial/toolkit" rev-parse HEAD^{tree})" = 2036176b6c3287fd3733d62b17f104908dd82785
+          test "$(git -C "$trial/toolkit" rev-parse HEAD)" = 08173e425bc9824e9aefc545d81e744b54f06d02
+          test "$(git -C "$trial/toolkit" rev-parse HEAD^{tree})" = eef3f62ad2d49eaf5f60635745830d200a3d34de
           cd "$trial/shell"
           cp Cargo.lock "$trial/canonical.Cargo.lock"
           # Pure checker regression; not counted as native feedback evidence.
@@ -58,7 +58,7 @@ jobs:
             cp "${matches[0]}" "$trial/archives/"
           done
           python3 "$trial/toolkit/scripts/prepare-gpui-presentation.py" "$trial/overlay" --archives "$trial/archives"
-          cargo +1.100.1 --config "$trial/overlay/patch.toml" metadata --offline --format-version=1 --filter-platform x86_64-unknown-linux-gnu --no-default-features --features isolated-content-smoke > "$trial/metadata.json"
+          cargo +1.100.1 --config "$trial/overlay/patch.toml" metadata --offline --format-version=1 --filter-platform x86_64-unknown-linux-gnu --no-default-features --features isolated-output-smoke > "$trial/metadata.json"
           python3 - "$trial/canonical.Cargo.lock" Cargo.lock <<'PY'
           import sys, tomllib
           def packages(path):
@@ -76,14 +76,17 @@ jobs:
               assert new[key] == {k: v for k, v in old[key].items() if k not in ("source", "checksum")}, key
           print("PASS exact three presentation overlay package identities; no dependency drift")
           PY
-          cargo +1.100.1 --config "$trial/overlay/patch.toml" build --locked --offline --no-default-features --features isolated-content-smoke --bin lawn-shell
-          cargo +1.100.1 --config "$trial/overlay/patch.toml" test --locked --offline --no-default-features --features isolated-content-smoke --bin lawn-shell
-          cargo +1.100.1 --config "$trial/overlay/patch.toml" test --locked --offline --no-default-features --features isolated-content-smoke --lib notification::isolated_smoke_target::tests::only_explicit_private_socket_and_absent_bus_pass -- --exact | tee "$trial/preflight.log"
+          cargo +1.100.1 --config "$trial/overlay/patch.toml" build --locked --offline --no-default-features --features isolated-output-smoke --bin lawn-shell
+          cargo +1.100.1 --config "$trial/overlay/patch.toml" test --locked --offline --no-default-features --features isolated-output-smoke --bin lawn-shell | tee "$trial/cli.log"
+          grep -Fx 'test tests::exact_output_smoke_remains_explicit_and_opt_in ... ok' "$trial/cli.log"
+          grep -E '^test result: ok[.] 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;' "$trial/cli.log"
+          cargo +1.100.1 --config "$trial/overlay/patch.toml" test --locked --offline --no-default-features --features isolated-output-smoke --lib notification::isolated_smoke_target::tests::only_explicit_private_socket_and_absent_bus_pass -- --exact | tee "$trial/preflight.log"
           grep -Fx "running 1 test" "$trial/preflight.log"
           grep -E "^test result: ok[.] 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;" "$trial/preflight.log"
           env -i PATH=/usr/bin:/bin LC_ALL=C bash tests/hosted-content-probe/run.sh "$trial/target/debug/lawn-shell" tests/hosted-content-probe/check_trace.py "$GITHUB_WORKSPACE/hosted-content-probe-logs"
           python3 -B tests/hosted-clock-probe/test_trace_checker.py -v
           env -i PATH=/usr/bin:/bin LC_ALL=C bash tests/hosted-clock-probe/run.sh "$trial/target/debug/lawn-shell" tests/hosted-clock-probe/check_trace.py "$GITHUB_WORKSPACE/hosted-content-probe-logs/clock"
+          env -i PATH=/usr/bin:/bin LC_ALL=C bash tests/hosted-clock-probe/run.sh "$trial/target/debug/lawn-shell" tests/hosted-clock-probe/check_trace.py "$GITHUB_WORKSPACE/hosted-content-probe-logs/clock-exact-output" exact
           cd "$GITHUB_WORKSPACE"
           git diff --exit-code -- Cargo.toml Cargo.lock src
       - name: Keep actual hosted test-compositor traces

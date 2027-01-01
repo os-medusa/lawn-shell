@@ -19,11 +19,13 @@ dbus = ["dep:zbus", "dep:async-channel", "dep:futures-lite"]
 dbus-tests = ["dbus", "zbus/p2p", "zbus/bus-impl"]
 native-locale = ["lawn-toolkit/native-locale"]
 isolated-content-smoke = ["native-frame-presentation", "dep:async-channel"]
+# Exact rendering-connection output selection, disposable clock fixture only.
+isolated-output-smoke = ["isolated-content-smoke", "lawn-toolkit/native-output-inventory"]
 native-frame-presentation = ["gui", "lawn-toolkit/native-frame-presentation"]
 ui-tests = ["gui", "gpui/test-support", "lawn-toolkit/gpui-test-support"]
 
 [dependencies]
-lawn-toolkit = { git = "https://github.com/os-medusa/lawn-toolkit.git", rev = "6ba55a86d25c2b543159d9a282ab04f44f428304", default-features = false }
+lawn-toolkit = { git = "https://github.com/os-medusa/lawn-toolkit.git", rev = "08173e425bc9824e9aefc545d81e744b54f06d02", default-features = false }
 jiff = { version = "=1.1.1", default-features = false, features = ["std"] }
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
