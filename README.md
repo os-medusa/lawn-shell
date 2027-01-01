@@ -157,15 +157,17 @@ contract requirements](docs/notification-integration.md) for the missing
 facts, ownership handoff, shared resource lifecycle, integration gates and
 questions to align with Lawn Auth after the compositor merges.
 
-The [hosted anchored-popup probe](https://github.com/os-medusa/lawn-shell/actions/runs/53120193688/job/164493474050)
-passed on the identical tree of [`e64008e`](https://github.com/os-medusa/lawn-shell/commit/e64008e2ec52e0cdaef374206a40051d9f43a671).
+The [hosted anchored-popup probe](https://github.com/os-medusa/lawn-shell/actions/runs/53121220961/job/164496698379)
+passed on the identical tree of [`4921d68`](https://github.com/os-medusa/lawn-shell/commit/4921d680a48a07aba2437221baaf1f490886e531).
 On one isolated headless Sway output it qualifies separate actual Toolkit
 LayerShell-parent and anchored-popup feedback, exact parent linkage, current
 configure/ack/new-buffer evidence, empty input, controlled child-first teardown
-and stale handles. All 13 trace-checker tests passed. This does not qualify
-automatic parent-to-child retirement, late feedback cancellation, mixed-scale
-placement or actual Lawn session/role/input authority; see
-[#16](https://github.com/os-medusa/lawn-compositor/issues/16#issuecomment-8278165434).
+and stale handles. A second observer of the same positively presented popup
+draw remains unread until teardown, then reports `Cancelled`; the successor
+presents independently. All 18 trace-checker tests passed. This does not qualify
+automatic parent-to-child retirement, cancellation of an actually pending server
+feedback callback, mixed-scale placement or actual Lawn session/role/input
+authority; see [#16](https://github.com/os-medusa/lawn-compositor/issues/16#issuecomment-8278327605).
 
 ### Compositor integration contracts
 
