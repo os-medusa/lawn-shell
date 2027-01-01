@@ -28,3 +28,4 @@ pub mod application_catalog;
 pub mod shell_modules;
 
 pub mod application_icons;
+pub mod display_geometry;

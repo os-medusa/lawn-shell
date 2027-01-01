@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Advisory output geometry shared by Lawn Shell modules. This neutral model
+//! owns neither display configuration nor native output, session, role,
+//! input or presentation authority. See the compositor's read-only
+//! docs/usable-output-geometry.md at d16594355dfc1d6f2e8c450b938cfadd034c39a5.
+mod model;
+
+pub use model::{GeometryRead, MAX_DESTINATIONS, MAX_OUTPUTS, MAX_TEXT_BYTES, OutputRow, Rect};
+
+#[cfg(feature = "dbus")]
+pub mod wire;
