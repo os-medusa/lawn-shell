@@ -41,13 +41,14 @@ The migration is based on the reviewed Lawn Compositor snapshot `3b2dad0c87e13a2
 
 ## Build and run
 
-The workspace pins Rust 1.100.1 and Lawn Toolkit `72ff3ae`. Ordinary builds use
+The workspace pins Rust 1.100.1. Lawn Toolkit follows its Git `main` branch;
+`Cargo.lock` records the exact commit for a reproducible build. Ordinary builds use
 stock GPUI Fast 0.1.24; native frame feedback and exact output inventory are
 not enabled by default. On Linux with the
 standard GPUI Fast Wayland build dependencies installed:
 
 ```sh
-cargo build --locked
+./scripts/build-stock
 cargo test --locked --no-default-features
 cargo test --locked --no-default-features --features dbus-tests
 cargo test --locked
@@ -55,7 +56,30 @@ cargo test --locked --features ui-tests,dbus-tests
 cargo run --locked -- --version
 ```
 
-For the optional original native short-date formatter, install ICU4C development files and pkg-config (Debian/Ubuntu: `libicu-dev`, `pkg-config`), then run `cargo build --locked --features native-locale`. Its deterministic native tests use `TZ=UTC LC_ALL=C cargo test --locked --no-default-features --features native-locale`.
+For development, `./scripts/build-stock` (Bash and Python 3.11+) reconciles the
+tracked `Cargo.lock` when `Cargo.toml` requires it, then runs `cargo build --locked`.
+Normal online development builds compare the locked Toolkit commit with its
+published `main` branch. When it has moved, Cargo refreshes that dependency
+with a source-qualified `cargo update -p … --precise <observed-commit>`.
+An unchanged upstream does not trigger a new resolution.
+Other dependencies retain their lock versions unless Cargo needs to change them
+to resolve the manifest or the selected update. There is no blanket update.
+Stock build options such as `--release` and `--features native-locale` are forwarded.
+Lock resolution includes every target; the fetch downloads host dependencies,
+and a cross-target build can download its additional locked dependencies.
+`--offline`, `--locked`, and `--frozen` bypass preparation and go directly to
+Cargo, avoiding downloads for unselected features. Offline builds may reconcile
+a stale manifest from the cache; locked/frozen builds never change the lock.
+Plain `cargo build` reconciles stale manifests but does not refresh a moving
+Git dependency already in the lockfile.
+Commit the resulting lock with the source change. The helper's `--sync-only`
+checks manifest consistency without chasing moving branches; source validation
+rejects any lock drift from the source commit. Releases use that committed lock,
+not the latest branch at package-build time. Native GPUI uses a separate disposable
+[overlay lock](docs/native-frame-presentation.md), never copied into the source tree.
+
+For the optional original native short-date formatter, install ICU4C development files and pkg-config (Debian/Ubuntu: `libicu-dev`, `pkg-config`), then run `./scripts/build-stock --features native-locale` for development, or
+`cargo build --locked --features native-locale` to reproduce the committed lock. Its deterministic native tests use `TZ=UTC LC_ALL=C cargo test --locked --no-default-features --features native-locale`.
 
 The optional, unmounted [native frame feedback adapter](docs/native-frame-presentation.md)
 and optional `native-output-inventory` require explicitly prepared GPUI

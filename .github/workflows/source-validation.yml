@@ -59,6 +59,14 @@ jobs:
           export DBUS_SYSTEM_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/no-system-bus"
           cargo +1.100.1 fmt --all --check
 
+          # Fail before building if the source commit omits its reconciled lock.
+          git ls-files --error-unmatch Cargo.lock >/dev/null
+          ./scripts/build-stock --sync-only
+          git diff --exit-code HEAD -- Cargo.lock || {
+            echo "Run ./scripts/build-stock and commit Cargo.lock with the manifest." >&2
+            exit 1
+          }
+
           check_suite() {
             local log="$1" minimum="$2"
             awk -v minimum="$minimum" '
@@ -130,6 +138,14 @@ jobs:
           export DBUS_SYSTEM_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/no-system-bus"
           cargo +1.100.1 fmt --all --check
 
+          # Fail before building if the source commit omits its reconciled lock.
+          git ls-files --error-unmatch Cargo.lock >/dev/null
+          ./scripts/build-stock --sync-only
+          git diff --exit-code HEAD -- Cargo.lock || {
+            echo "Run ./scripts/build-stock and commit Cargo.lock with the manifest." >&2
+            exit 1
+          }
+
           # The default normal/build graph must have only the native
           # Wayland backend. Published gpui-base 1.1.0 enables gpui-fast's
           # default features, including its empty generic x11 API flag.
@@ -151,7 +167,8 @@ jobs:
           fi
           # Show the exact public Toolkit and stock test graph separately.
           cargo +1.100.1 tree --locked --features ui-tests,dbus-tests -e features -i lawn-toolkit | tee "$scratch/toolkit-graph.log"
-          grep -E 'lawn-toolkit v0[.]1[.]0 .*#72ff3aef' "$scratch/toolkit-graph.log"
+          toolkit_rev=$(python3 scripts/locked-toolkit-rev Cargo.lock)
+          grep -F "https://github.com/os-medusa/lawn-toolkit.git?branch=main#${toolkit_rev:0:8})" "$scratch/toolkit-graph.log"
           cargo +1.100.1 tree --locked --features ui-tests,dbus-tests -e features > "$scratch/stock-graph.log"
           grep -E 'gpui-fast v0[.]1[.]24([[:space:]]|$)' "$scratch/stock-graph.log"
           if grep -E '(lawn-shell|lawn-toolkit|gpui-fast|gpui-fast-platform|gpui-fast-linux) feature "native-frame-presentation"' "$scratch/stock-graph.log"; then

@@ -1,0 +1,22 @@
+"""Print the exact Toolkit revision recorded in a Lawn Shell Cargo.lock."""
+import re
+import sys
+import tomllib
+from pathlib import Path
+
+if len(sys.argv) != 2:
+    sys.exit("usage: python3 locked-toolkit-rev Cargo.lock")
+packages = tomllib.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))["package"]
+expected = {"lawn-toolkit", "lawn-locale-icu"}
+rows = [row for row in packages if row["name"] in expected]
+if len(rows) != len(expected) or {row["name"] for row in rows} != expected:
+    sys.exit("expected one lock entry for each Toolkit package")
+sources = {row.get("source", "") for row in rows}
+if len(sources) != 1:
+    sys.exit("Toolkit packages do not share a locked Git source")
+source = sources.pop()
+prefix = "git+https://github.com/os-medusa/lawn-toolkit.git?branch=main#"
+revision = source.removeprefix(prefix)
+if not source.startswith(prefix) or not re.fullmatch("[0-9a-f]{40}", revision):
+    sys.exit("expected an exact Lawn Toolkit main revision in Cargo.lock")
+print(revision)

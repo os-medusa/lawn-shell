@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Developer build of the stock workspace. Native overlays belong in a disposable copy.
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+
+if [[ $# == 1 && $1 == --sync-only ]]; then
+    exec cargo fetch --target host-tuple
+fi
+
+direct=false
+for arg in "$@"; do
+    case "$arg" in
+        --offline|--locked|--frozen|--help|-h) direct=true ;;
+        --manifest-path*|--config*|--lockfile-path*|-C*|-Z*|--sync-only)
+            echo "build-stock: $arg is not a stock-workspace build option" >&2
+            exit 2 ;;
+    esac
+done
+# Do not prefetch unrelated optional/dev dependencies for offline builds.
+# Strict invocations never repair their input lockfile.
+if [[ $direct == true ]]; then exec cargo build "$@"; fi
+cargo fetch --target host-tuple
+
+# Refresh only the first-party main-branch dependency explicitly approved
+# for this workspace. Exact rev/tag pins are never promoted by the build.
+# CI's --sync-only only checks manifest/lock consistency.
+moving_package=$(python3 - <<'PYTHON'
+import tomllib
+
+with open("Cargo.toml", "rb") as manifest:
+    dependency = tomllib.load(manifest)["dependencies"].get("lawn-toolkit")
+if (
+    isinstance(dependency, dict)
+    and dependency.get("git") == "https://github.com/os-medusa/lawn-toolkit.git"
+    and dependency.get("branch") == "main"
+    and dependency.get("package", "lawn-toolkit") == "lawn-toolkit"
+    and not {"rev", "tag", "path", "workspace"} & dependency.keys()
+):
+    print("git+https://github.com/os-medusa/lawn-toolkit.git?branch=main#lawn-toolkit")
+PYTHON
+)
+if [[ -n $moving_package ]]; then
+    locked_rev=$(python3 scripts/locked-toolkit-rev Cargo.lock)
+    remote_ref=$(git ls-remote --exit-code --refs https://github.com/os-medusa/lawn-toolkit.git refs/heads/main)
+    remote_rev=${remote_ref%%$'\t'*}
+    if [[ ! $remote_rev =~ ^[0-9a-f]{40}$ || $remote_ref != "$remote_rev"$'\t'refs/heads/main ]]; then
+        echo "build-stock: expected one exact Lawn Toolkit main revision" >&2
+        exit 1
+    fi
+    # Even a targeted Cargo update can re-resolve otherwise unrelated edges.
+    # Do nothing if already current; if main moved, resolve the observed tip.
+    if [[ $remote_rev != "$locked_rev" ]]; then
+        cargo update -p "$moving_package" --precise "$remote_rev"
+    fi
+fi
+exec cargo build --locked "$@"

@@ -3167,7 +3167,7 @@ dependencies = [
 [[package]]
 name = "lawn-locale-icu"
 version = "0.1.0"
-source = "git+https://github.com/os-medusa/lawn-toolkit.git?rev=72ff3aef2aeddcdf82417314af0b2746384b4415#72ff3aef2aeddcdf82417314af0b2746384b4415"
+source = "git+https://github.com/os-medusa/lawn-toolkit.git?branch=main#72ff3aef2aeddcdf82417314af0b2746384b4415"
 dependencies = [
  "pkg-config",
 ]
@@ -3197,7 +3197,7 @@ dependencies = [
 [[package]]
 name = "lawn-toolkit"
 version = "0.1.0"
-source = "git+https://github.com/os-medusa/lawn-toolkit.git?rev=72ff3aef2aeddcdf82417314af0b2746384b4415#72ff3aef2aeddcdf82417314af0b2746384b4415"
+source = "git+https://github.com/os-medusa/lawn-toolkit.git?branch=main#72ff3aef2aeddcdf82417314af0b2746384b4415"
 dependencies = [
  "dlib",
  "flate2",

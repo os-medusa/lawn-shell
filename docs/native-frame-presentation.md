@@ -11,7 +11,9 @@ not a silent fallback. All-features also requires the usual optional ICU4C SDK.
 ## Reproduce in a disposable checkout
 
 Use the exact Shell commit, Rust 1.100.1 and standard Linux build dependencies.
-The pinned Toolkit `72ff3aef2aeddcdf82417314af0b2746384b4415` (tree
+Toolkit follows `main` for development; a native build must use the exact
+Toolkit commit recorded in the archived Shell lock, **not** the current branch tip.
+The reviewed Toolkit reference `72ff3aef2aeddcdf82417314af0b2746384b4415` (tree
 `a67a5d0fbe611fd3c280aed1a609261856bf35c7`) includes its helper and three patches
 from GPUI Fast presentation and output runtime
 `2d61e34d39c3995df3c5a204295331450cbe428d`.
@@ -37,12 +39,36 @@ set -eu
 trial=$(mktemp -d)
 mkdir "$trial/shell"
 git archive HEAD | tar -x -C "$trial/shell"
+toolkit_rev=$(python3 "$trial/shell/scripts/locked-toolkit-rev" "$trial/shell/Cargo.lock")
 git init -q "$trial/toolkit"
 git -C "$trial/toolkit" fetch --depth=1 --no-tags \
-  https://github.com/os-medusa/lawn-toolkit.git 72ff3aef2aeddcdf82417314af0b2746384b4415
+  https://github.com/os-medusa/lawn-toolkit.git "$toolkit_rev"
 git -C "$trial/toolkit" checkout --detach FETCH_HEAD
-test "$(git -C "$trial/toolkit" rev-parse HEAD)" = 72ff3aef2aeddcdf82417314af0b2746384b4415
-test "$(git -C "$trial/toolkit" rev-parse HEAD^{tree})" = a67a5d0fbe611fd3c280aed1a609261856bf35c7
+test "$(git -C "$trial/toolkit" rev-parse HEAD)" = "$toolkit_rev"
+# An unrelated Toolkit update is fine. A changed native helper or patch set
+# must be reviewed before it can replace the qualified GPUI overlay.
+overlay_files=$(git -C "$trial/toolkit" ls-tree -r HEAD -- scripts/prepare-gpui-presentation.py \
+  patches/gpui-fast-0.1.24-presentation.patch patches/gpui-fast-linux-0.1.24-presentation.patch \
+  patches/gpui-fast-wgpu-0.1.24-presentation.patch)
+test "$(printf '%s\n' "$overlay_files" | sha256sum | cut -d' ' -f1)" = \
+  f0f2fb044324c5cb0adea6e427c8000e216e0f5c4557a4248fc38159727ea1c7
+# The helper verifies archive bytes against its own lock; require the
+# qualified upstream inputs in both checkouts, even after Toolkit moves.
+python3 - "$trial/shell/Cargo.lock" "$trial/toolkit/Cargo.lock" <<'PY'
+import sys, tomllib
+
+expected = {
+    "gpui-fast": "f7124dfc2d1ac20f672de5723b8bbe9d13e25e7c099854c80f9e8f9a86324c69",
+    "gpui-fast-linux": "6cc51a31e5e6ced7a24010af692016d99c3748c5aaa00873e6f9179dd94e24ec",
+    "gpui-fast-wgpu": "7df1e27a9689cb0d26b5107473baacd1210dae6ef12913b98f5f253a683731e9",
+}
+for path in sys.argv[1:]:
+    with open(path, "rb") as lock:
+        rows = [p for p in tomllib.load(lock)["package"]
+                if p["name"] in expected and p["version"] == "0.1.24"]
+    if len(rows) != 3 or {p["name"]: p.get("checksum") for p in rows} != expected:
+        sys.exit(f"qualified GPUI archive checksums differ in {path}")
+PY
 python3 "$trial/toolkit/scripts/prepare-gpui-presentation.py" "$trial/overlay" --archives "$GPUI_ARCHIVES"
 cd "$trial/shell"
 export CARGO_TARGET_DIR="$trial/target"

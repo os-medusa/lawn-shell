@@ -16,8 +16,9 @@ the Rust port or later Lawn work:
 > Use of this source code is governed by a BSD-style license that can be
 > found in the LICENSE file.
 
-The existing Lawn Toolkit is used as a separately licensed dependency pinned
-to revision `72ff3aef2aeddcdf82417314af0b2746384b4415`. Shell does not
+Lawn Toolkit is a separately licensed dependency from the `main` branch of
+`os-medusa/lawn-toolkit`. The source checkout's `Cargo.lock` records the exact
+revision used in a release. Shell does not
 depend on or compile the compositor source tree.
 
 The source `src/shell/notification/centre_card_content.rs` additionally carries

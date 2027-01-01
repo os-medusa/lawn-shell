@@ -24,7 +24,7 @@ native-output-inventory = ["gui", "lawn-toolkit/native-output-inventory"]
 ui-tests = ["gui", "gpui/test-support", "lawn-toolkit/gpui-test-support"]
 
 [dependencies]
-lawn-toolkit = { git = "https://github.com/os-medusa/lawn-toolkit.git", rev = "72ff3aef2aeddcdf82417314af0b2746384b4415", default-features = false }
+lawn-toolkit = { git = "https://github.com/os-medusa/lawn-toolkit.git", branch = "main", default-features = false }
 jiff = { version = "=1.1.1", default-features = false, features = ["std"] }
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
