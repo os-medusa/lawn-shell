@@ -53,6 +53,8 @@ def trace():
             f'wp_presentation_feedback#{g}.presented(0, 0, 0, 0, 0, 0, 0)',
             f'POP-PRESENT pair={pair} kind=popup draw=1 output=Some(DisplayId(4))',
         ]
+        if pair == 1:
+            rows.append("POP-HELD pair=1 kind=popup draw=1 same_surface=true")
         if pair == 2:
             rows.append("POP-STALE old=1 successor=2 old-handles-invalid=true")
         rows += [
@@ -62,6 +64,8 @@ def trace():
             f'wl_surface#{p}.destroy()',
             f'POP-RETIRE pair={pair} child-first=true',
         ]
+        if pair == 1:
+            rows.append("POP-HELD-TERMINAL pair=1 kind=popup draw=1 outcome=Cancelled")
     return rows + ["PASS POPUP-OWN-FEEDBACK controlled-child-first single-output noninteractive"]
 
 
@@ -120,6 +124,24 @@ class TraceTests(unittest.TestCase):
 
     def test_no_new_child_buffer(self):
         self.reject(lambda rows: [r for r in rows if r != "wl_surface#102.attach(wl_buffer#93, 0, 0)"])
+
+    def test_no_held_observer(self):
+        self.reject(lambda rows: [r for r in rows if not r.startswith("POP-HELD pair=")])
+
+    def test_held_wrong_scene(self):
+        self.reject(lambda rows: [r.replace("POP-HELD pair=1 kind=popup draw=1", "POP-HELD pair=1 kind=popup draw=2") for r in rows])
+
+    def test_held_wrong_surface(self):
+        self.reject(lambda rows: [r.replace("POP-HELD pair=1 kind=popup", "POP-HELD pair=1 kind=parent") for r in rows])
+
+    def test_held_terminal_not_cancelled(self):
+        self.reject(lambda rows: [r.replace("outcome=Cancelled", "outcome=Presented") for r in rows])
+
+    def test_held_terminal_before_teardown(self):
+        self.reject(lambda rows: [r for row in rows for r in (
+            [row, "POP-HELD-TERMINAL pair=1 kind=popup draw=1 outcome=Cancelled"]
+            if row.startswith("POP-HELD pair=1 kind=popup") else [row]
+        ) if not row.startswith("POP-HELD-TERMINAL")])
 
     def test_child_configure_mismatch(self):
         self.reject(lambda rows: [r.replace("xdg_surface#104.ack_configure(18)", "xdg_surface#104.ack_configure(17)") for r in rows])

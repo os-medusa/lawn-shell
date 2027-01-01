@@ -13,6 +13,7 @@ def check(lines):
     modes, scales, transforms, regions = {}, {}, {}, {}
     feedback, positives, accepted, retired = {}, {}, set(), set()
     stale = passed = False
+    held = cancelled = None
 
     def add(key, surface, registry):
         assert opening == key and key not in entries and surface not in surfaces
@@ -35,7 +36,7 @@ def check(lines):
             if opening[1] == "popup":
                 assert (opening[0], "parent") in accepted
             elif opening[0] == 2:
-                assert 1 in retired
+                assert 1 in retired and cancelled is not None
         if m := re.search(r'wl_registry#(\d+)\.global\((\d+), "wl_output", \d+\)', line):
             globals_live.setdefault(m[1], set()).add(m[2])
         if m := re.search(r"wl_registry#(\d+)\.global_remove\((\d+)\)", line):
@@ -185,6 +186,22 @@ def check(lines):
                 assert parent["keyboard"] == parent["exclusive"] == 0
                 assert parent["cfg"] is not None and parent["ack"] == parent["cfg"][0]
             accepted.add(key)
+        if m := re.search(r"POP-HELD pair=(\d+) kind=(parent|popup) draw=(\d+) same_surface=true", line):
+            key, draw = (int(m[1]), m[2]), int(m[3])
+            e = entries[key]
+            assert held is None and key == (1, "popup") and key in accepted
+            assert key == opening and not e["dead"] and not e["role_dead"] and e["mapped"] and e["input"]
+            cfg = positives.get((key, draw))
+            assert e["draw"] == draw and cfg is not None and e["cfg"] == cfg and e["ack"] == cfg[0]
+            parent = e["parent"]
+            assert parent is not None and not parent["dead"] and not parent["role_dead"] and parent["mapped"]
+            held = (key, draw)
+        if m := re.search(r"POP-HELD-TERMINAL pair=(\d+) kind=(parent|popup) draw=(\d+) outcome=Cancelled", line):
+            key, draw = (int(m[1]), m[2]), int(m[3])
+            assert cancelled is None and held == (key, draw)
+            assert key == (1, "popup") and 1 in retired and (2, "parent") not in entries
+            assert entries[key]["dead"] and entries[(1, "parent")]["dead"]
+            cancelled = (key, draw)
         if m := re.search(r"xdg_popup#(\d+)\.destroy\(", line):
             if e := popups.pop(m[1], None):
                 e["role_dead"] = True
@@ -208,6 +225,7 @@ def check(lines):
         if "PASS POPUP-OWN-FEEDBACK controlled-child-first single-output noninteractive" in line:
             passed = True
     assert passed and stale and retired == {1, 2}
+    assert held is not None and cancelled == held
     assert accepted == set(entries) == {(p, k) for p in (1, 2) for k in ("parent", "popup")}
     print("PASS POPUP-WIRE own configured child feedback + exact parent linkage + controlled child-first teardown")
 

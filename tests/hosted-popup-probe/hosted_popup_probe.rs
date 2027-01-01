@@ -38,6 +38,7 @@ fn selected(cx: &App) -> Result<DisplayId> {
 struct Registration {
     native: (WindowId, PresentationSurface),
     receipt: FramePresentation,
+    held: Option<FramePresentation>,
 }
 struct Probe {
     pair: u64,
@@ -65,7 +66,19 @@ impl Render for Probe {
                 self.native = Some(native.clone());
                 eprintln!("POP-REGISTER pair={} kind={} draw={}", self.pair, self.kind.name(), self.requested);
                 let receipt = w.frame_presentation().map_err(|err| format!("native receipt: {err:?}"))?;
-                Ok(Registration { native, receipt })
+                // A second observer of the *same authored scene*. Only the
+                // first is consumed while this actual native child is live.
+                let held = if self.pair == 1 && self.kind == Kind::Popup {
+                    Some(w.frame_presentation().map_err(|err| format!("held receipt: {err:?}"))?)
+                } else {
+                    None
+                };
+                if receipt.surface() != &native.1
+                    || held.as_ref().is_some_and(|other| other.surface() != &native.1)
+                {
+                    return Err("receipt does not name this native surface".into());
+                }
+                Ok(Registration { native, receipt, held })
             })();
             let _ = self.reports.try_send(result);
         }
@@ -75,6 +88,8 @@ impl Render for Probe {
 struct Presented {
     handle: WindowHandle<Probe>,
     native: (WindowId, PresentationSurface),
+    draw: u64,
+    held: Option<FramePresentation>,
 }
 async fn open_presented(
     cx: &mut AsyncApp, display: DisplayId, pair: u64, parent: Option<AnyWindowHandle>,
@@ -109,7 +124,7 @@ async fn open_presented(
         cx.new(|_| Probe { pair, kind, requested: 1, registered: 0, native: None, reports })
     }).await.map_err(|err| format!("open {kind:?}: {err:?}"))?;
     for draw in 1..=MAX_DRAWS {
-        let Registration { native, receipt } = receiver.recv().await.map_err(|_| "missing registration")??;
+        let Registration { native, receipt, held } = receiver.recv().await.map_err(|_| "missing registration")??;
         match receipt.await {
             FramePresentationOutcome::Presented { output } if output == Some(display) => {
                 let current = handle.update(cx, |view, w, cx| {
@@ -123,7 +138,10 @@ async fn open_presented(
                 }).map_err(|err| format!("current sample: {err:?}"))?;
                 if !current { return Err("presented callback does not match current native viewport".into()); }
                 eprintln!("POP-PRESENT pair={pair} kind={} draw={draw} output={output:?}", kind.name());
-                return Ok(Presented { handle, native });
+                if held.is_some() {
+                    eprintln!("POP-HELD pair={pair} kind={} draw={draw} same_surface=true", kind.name());
+                }
+                return Ok(Presented { handle, native, draw, held });
             }
             terminal @ (FramePresentationOutcome::Cancelled | FramePresentationOutcome::Discarded) => {
                 let reauthored = handle.update(cx, |view, w, cx| {
@@ -162,12 +180,23 @@ async fn pair(cx: &mut AsyncApp, display: DisplayId, id: u64) -> Result<(Present
 async fn verify(cx: &mut AsyncApp) -> Result<()> {
     let display = cx.update(|cx| selected(cx))?;
     eprintln!("POP-SELECT output={:?} viewport=800x600", Some(display));
-    let (old_parent, old_popup) = pair(cx, display, 1).await?;
+    let (old_parent, mut old_popup) = pair(cx, display, 1).await?;
     // Controlled teardown: explicitly close popup before its parent. This
     // does not claim host/compositor automatic parent-to-child retirement.
     close(cx, &old_popup)?;
     close(cx, &old_parent)?;
     eprintln!("POP-RETIRE pair=1 child-first=true");
+    // The independent observer already proved positive wire feedback for this
+    // authored draw. Do not poll the held observer until the actual child and
+    // parent have been removed. Surface lifetime, not completed success,
+    // determines whether that still-unconsumed receipt can be accepted.
+    let held = old_popup.held.take().ok_or("missing unconsumed child receipt")?;
+    if held.surface() != &old_popup.native.1
+        || held.await != FramePresentationOutcome::Cancelled
+    {
+        return Err("retired child returned an unconsumed non-cancelled receipt".into());
+    }
+    eprintln!("POP-HELD-TERMINAL pair=1 kind=popup draw={} outcome=Cancelled", old_popup.draw);
     let (new_parent, new_popup) = pair(cx, display, 2).await?;
     if old_parent.native.1 == new_parent.native.1 || old_popup.native.1 == new_popup.native.1
         || old_parent.handle.update(cx, |_, _, _| ()).is_ok()
