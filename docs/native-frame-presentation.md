@@ -15,10 +15,12 @@ Toolkit follows `main` for development; a native build must use the exact
 Toolkit commit recorded in the canonical generated or retained Shell lock,
 **not** the latest branch tip after resolution. Resolve once for a new build;
 for reproducing a previous build, restore its exact source-bound lock.
-The reviewed Toolkit reference `a462d307d94e52cccc5b9d133bbb0c9416e455ea` (tree
-`efde59a3f3134562ef354b8fe81c6f3de6498f54`) includes the helper and three patches
-for GPUI Fast presentation, exact output and LayerShell configure observation
-through `e24b2845c024bfcc19965ec76d67c0eb5ec8f861`.
+The reviewed Toolkit reference `7fa3b009833f8ea2993e060731d11748d31824b2` (tree
+`3ff9fe36d5ed1e68d780dca834d62fb0dc1915d2`) includes the helper and three patches
+for GPUI Fast presentation, exact output, LayerShell configure, host lifecycle
+and advisory display instance labels through
+`f837203be3caff8a9a70466ecb0fb8f4c0e8a80c`. Those observations do not authenticate
+a session or grant native roles.
 The helper verifies the original 0.1.24 registry archive bytes against its own
 immutable SHA-256 constants and applies each patch without fuzz. Both native features are required by a
 production native host; the commands below retain the existing opt-in
@@ -82,7 +84,7 @@ overlay_files=$(git -C "$trial/toolkit" ls-tree -r HEAD -- scripts/prepare-gpui-
   patches/gpui-fast-0.1.24-presentation.patch patches/gpui-fast-linux-0.1.24-presentation.patch \
   patches/gpui-fast-wgpu-0.1.24-presentation.patch)
 test "$(printf '%s\n' "$overlay_files" | sha256sum | cut -d' ' -f1)" = \
-  750272d181f0d7a445a7f323bd7c736d32f56f2431f7f0231f00fb21c74a4105
+  21d26b8ba03e05d54e6dcb32b7b64ace0dccc99345b84bee2ab204f4db70ebce
 # The pinned helper verifies archive bytes. Independently require that the
 # canonical Shell lock selects the same upstream registry archives.
 python3 - "$trial/canonical/Cargo.lock" <<'PY'
@@ -106,7 +108,9 @@ cd "$trial/shell"
 export CARGO_TARGET_DIR="$trial/target"
 cargo fetch --locked --target x86_64-unknown-linux-gnu
 cmp Cargo.lock "$trial/canonical/Cargo.lock"
-# Only the disposable lock changes to resolve the three local overlay sources.
+# Only the disposable lock changes. The new overlay adds one direct
+# gpui-fast-linux edge to the already resolved wayland-scanner package for
+# generating the read-only display-instance protocol; no package/version drift.
 cargo --config "$trial/overlay/patch.toml" metadata --offline --format-version=1 \
   --filter-platform x86_64-unknown-linux-gnu \
   --features native-frame-presentation,ui-tests,dbus-tests > "$trial/metadata.json"
@@ -125,10 +129,21 @@ assert old.keys() == new.keys(), 'package/version drift'
 changed = {key for key in old if old[key] != new[key]}
 assert changed == {(name, '0.1.24') for name in
                    ('gpui-fast', 'gpui-fast-linux', 'gpui-fast-wgpu')}, changed
+scanner = [key for key in old if key[0] == 'wayland-scanner']
+assert len(scanner) == 1, 'expected existing unambiguous scanner package'
+assert old[scanner[0]]['source'] == 'registry+https://github.com/rust-lang/crates.io-index'
+assert 'checksum' in old[scanner[0]]
 for key in changed:
-    assert old[key]['source'].startswith('registry+') and 'checksum' in old[key]
-    assert new[key] == {k: v for k, v in old[key].items()
-                       if k not in ('source', 'checksum')}, key
+    assert old[key]['source'] == 'registry+https://github.com/rust-lang/crates.io-index'
+    assert 'checksum' in old[key]
+    expected = {k: v for k, v in old[key].items()
+                if k not in ('source', 'checksum')}
+    if key == ('gpui-fast-linux', '0.1.24'):
+        # Qualified Wayland scanner dependency edge, using the existing node.
+        deps = expected['dependencies']
+        assert 'wayland-scanner' not in deps
+        expected['dependencies'] = sorted([*deps, 'wayland-scanner'])
+    assert new[key] == expected, key
 PY
 cargo --config "$trial/overlay/patch.toml" test --locked --offline \
   --features native-frame-presentation,ui-tests,dbus-tests --lib
