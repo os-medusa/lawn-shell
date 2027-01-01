@@ -742,6 +742,9 @@ pub fn status_text(ui: &CaptureUi, now_ms: u64) -> String {
         }
         Phase::Awaiting(_) => "Waiting for compositor result".into(),
         Phase::Finished(Outcome::Saved(_)) => "Screenshot saved".into(),
+        Phase::Finished(Outcome::IncompleteFiles { .. }) => {
+            "Some screenshots were saved; others could not be saved.".into()
+        }
         Phase::Finished(Outcome::Copied) => "Copied to the clipboard".into(),
         Phase::Finished(Outcome::Taken) => "Capture completed".into(),
         Phase::Finished(Outcome::RecordingStarted(_)) => "Recording started".into(),
