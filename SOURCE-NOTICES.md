@@ -74,8 +74,10 @@ I/O, capture, notification delivery or activation authority.
 Dock models and presentation were developed from the standalone Lawn Dock
 snapshot `34de19fb2ebd624425cd6beec36a603be149350d` and pinned Lawn
 Compositor `3b2dad0c87e13a240acd3f4da1e8bd651538a321`.
-The existing standalone Dock `src/presentation.rs` is ported with algorithm
-and tests retained and original source notice preserved (BSD-3-Clause,
+The standalone Dock `src/presentation.rs` is ported from
+`c4d265cf2b80c9c160ad440bcfa77785b306bd49`, including its monotonic
+magnifier timing and hold/resume behavior. Its algorithm, tests and original
+source notice are retained (BSD-3-Clause,
 Copyright 2026 Reion Wong <reionwong@gmail.com>).
 The independent Dock repository's MIT notice is retained in
 `LICENSES/Medusa-MIT.txt`.
