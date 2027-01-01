@@ -17,6 +17,7 @@ use super::{
     },
     metrics::{Direction, Margins, Metrics, Rect, pages_for},
     model::{Model, Row},
+    motion::FLICK_THRESHOLD,
     rename::{self, Presentation as RenamePresentation, Ticket as RenameTicket},
     search::{
         Frame as SearchFrame, Outcome as SearchOutcome, Scope as SearchScope,
@@ -263,6 +264,164 @@ fn icon_marker(grid: PaintGrid, index: usize) -> impl IntoElement {
             if let Some(t) = grid.borrow_mut().tiles.get_mut(index) {
                 t.icon = Some(bounds);
             }
+        },
+    )
+    .absolute()
+    .left(px(0.))
+    .top(px(0.))
+    .size_full()
+}
+/// One completed local render's measured blank-background hit regions.
+/// This is not a compositor input/presentation receipt.
+#[derive(Clone, PartialEq)]
+struct BlankFrame {
+    pin: ViewPin,
+    style: Style,
+    metrics: Metrics,
+    root: Bounds<Pixels>,
+    blocked: Vec<Bounds<Pixels>>,
+}
+impl BlankFrame {
+    fn hit(&self, point: Point<Pixels>) -> bool {
+        let contains = |bounds: &Bounds<Pixels>| {
+            point.x >= bounds.left()
+                && point.x < bounds.right()
+                && point.y >= bounds.top()
+                && point.y < bounds.bottom()
+        };
+        contains(&self.root) && !self.blocked.iter().any(contains)
+    }
+}
+struct BlankPaint {
+    pin: ViewPin,
+    style: Style,
+    metrics: Metrics,
+    root: Cell<Option<Bounds<Pixels>>>,
+    search: Cell<Option<Bounds<Pixels>>>,
+    search_field: Cell<Option<Bounds<Pixels>>>,
+    indicator: Cell<Option<Bounds<Pixels>>>,
+    tiles: PaintGrid,
+}
+impl BlankPaint {
+    fn frame(&self) -> Option<BlankFrame> {
+        let valid = |bounds: &Bounds<Pixels>| {
+            [bounds.left(), bounds.top(), bounds.right(), bounds.bottom()]
+                .iter()
+                .all(|p| f32::from(*p).is_finite())
+                && bounds.left() < bounds.right()
+                && bounds.top() < bounds.bottom()
+        };
+        let root = self.root.get()?;
+        if !valid(&root)
+            || f32::from(root.size.width) as i32 != self.metrics.width
+            || f32::from(root.size.height) as i32 != self.metrics.height
+        {
+            return None;
+        }
+        let mut blocked = Vec::new();
+        // Search is rendered even on degenerate fullscreen layouts. Never
+        // infer blank space when its interactive bounds are unavailable.
+        if self.metrics.search_row.is_empty() {
+            return None;
+        }
+        blocked.push(self.search.get()?);
+        blocked.push(self.search_field.get()?);
+        if !self.metrics.indicator_row.is_empty() {
+            blocked.push(self.indicator.get()?);
+        }
+        for tile in &self.tiles.borrow().tiles {
+            blocked.push(tile.slot?);
+        }
+        if !blocked.iter().all(valid) {
+            return None;
+        }
+        Some(BlankFrame {
+            pin: self.pin,
+            style: self.style,
+            metrics: self.metrics.clone(),
+            root,
+            blocked,
+        })
+    }
+}
+struct BlankPress {
+    frame: BlankFrame,
+    start: Point<Pixels>,
+}
+impl BlankPress {
+    fn matches(&self, frame: &BlankFrame, point: Point<Pixels>) -> bool {
+        &self.frame == frame
+            && frame.hit(point)
+            && f64::from(f32::from(point.x - self.start.x)).abs() < FLICK_THRESHOLD
+    }
+}
+enum BlankZone {
+    SearchRow,
+    SearchField,
+    Indicator,
+}
+fn blank_zone(paint: Rc<BlankPaint>, zone: BlankZone) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| (),
+        move |bounds, _, _, _| match zone {
+            BlankZone::SearchRow => paint.search.set(Some(bounds)),
+            BlankZone::SearchField => paint.search_field.set(Some(bounds)),
+            BlankZone::Indicator => paint.indicator.set(Some(bounds)),
+        },
+    )
+    .absolute()
+    .left(px(0.))
+    .top(px(0.))
+    .size_full()
+}
+/// A no-hitbox canvas records actual root bounds and captures only this
+/// window's pointer events, even if a child consumes the bubble event.
+fn blank_capture(paint: Rc<BlankPaint>, weak: gpui::WeakEntity<LauncherView>) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| (),
+        move |bounds, _, w, _| {
+            paint.root.set(Some(bounds));
+            let down = weak.clone();
+            let down_paint = paint.clone();
+            w.on_mouse_event(move |e: &gpui::MouseDownEvent, phase, w, cx| {
+                if phase == gpui::DispatchPhase::Capture {
+                    let _ = down.update(cx, |view, cx| {
+                        if view.blank_down(&down_paint, e, w, cx) {
+                            cx.stop_propagation();
+                        }
+                    });
+                }
+            });
+            let moved = weak.clone();
+            let move_paint = paint.clone();
+            w.on_mouse_event(move |e: &gpui::MouseMoveEvent, phase, w, cx| {
+                if phase == gpui::DispatchPhase::Capture {
+                    let _ = moved.update(cx, |view, cx| {
+                        view.blank_move(&move_paint, e, w, cx);
+                    });
+                }
+            });
+            let up = weak.clone();
+            let up_paint = paint.clone();
+            w.on_mouse_event(move |e: &gpui::MouseUpEvent, phase, w, cx| {
+                if phase == gpui::DispatchPhase::Capture {
+                    let _ = up.update(cx, |view, cx| {
+                        if let Some(intent) = view.blank_up(&up_paint, e, w, cx) {
+                            cx.stop_propagation();
+                            (view.dispatch)(intent, cx);
+                        }
+                    });
+                }
+            });
+            let exited = weak.clone();
+            let exit_paint = paint.clone();
+            w.on_mouse_event(move |_: &gpui::MouseExitEvent, phase, _, cx| {
+                if phase == gpui::DispatchPhase::Capture {
+                    let _ = exited.update(cx, |view, _| {
+                        view.cancel_blank(&exit_paint);
+                    });
+                }
+            });
         },
     )
     .absolute()
@@ -566,6 +725,8 @@ pub struct LauncherView {
     search_resync: bool,
     drag_bridge: Option<DragBridge>,
     wheel: WheelGate,
+    blank_paint: Option<Rc<BlankPaint>>,
+    blank_press: Option<BlankPress>,
     focus: FocusHandle,
     rename_field: Option<RenameField>,
     rename_modal: Option<RenameModal>,
@@ -603,6 +764,9 @@ fn search_entities(
         |view, field, event: &InputEvent, window, cx| {
             if field.entity_id() != view.search.entity_id() {
                 return;
+            }
+            if matches!(event, InputEvent::Change | InputEvent::PressEnter { .. }) {
+                view.blank_press = None;
             }
             if view.search_bridge.is_some() {
                 view.on_search(event, window, cx);
@@ -678,6 +842,8 @@ impl LauncherView {
             search_resync: false,
             drag_bridge: None,
             wheel: WheelGate::default(),
+            blank_paint: None,
+            blank_press: None,
             focus: cx.focus_handle(),
             rename_field: None,
             rename_modal: None,
@@ -719,6 +885,8 @@ impl LauncherView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.blank_paint = None;
+        self.blank_press = None;
         self.snapshot = snapshot;
         if self.search_bridge.is_some() {
             self.sync_search(window, cx);
@@ -741,6 +909,161 @@ impl LauncherView {
     }
 }
 impl LauncherView {
+    fn blank_eligible(&self, w: &Window, cx: &App) -> bool {
+        let s = &self.snapshot;
+        matches!(s.style, Style::Fullscreen(_))
+            && s.pin.context.authority != 0
+            && s.pin.context.session != 0
+            && s.pin.context.output != 0
+            && s.pin.context_revision != 0
+            && s.pin.catalog != 0
+            && s.pin.frame != 0
+            && s.folder.is_none()
+            && s.menu.is_none()
+            && s.rename.is_none()
+            && !s.search_dragging
+            && !cx.has_active_drag()
+            && !self.search.read(cx).is_composing()
+            && super::model::normalize_query(self.search.read(cx).value().as_str()) == s.query
+            && self.search_pending.is_none()
+            && !self.wheel.has_pending()
+            && self.current_search_frame(w).is_some()
+            && self.search_results_current(w, cx)
+    }
+
+    fn prepare_blank(
+        &mut self,
+        metrics: &Metrics,
+        tiles: PaintGrid,
+        w: &Window,
+        cx: &App,
+    ) -> Option<Rc<BlankPaint>> {
+        if !self.blank_eligible(w, cx) {
+            self.blank_paint = None;
+            self.blank_press = None;
+            return None;
+        }
+        // A redraw can preserve a held press only if the previous completed
+        // paint still matches it. A→B→A geometry must not revive the press.
+        if self.blank_press.as_ref().is_some_and(|press| {
+            self.blank_paint
+                .as_ref()
+                .and_then(|old| old.frame())
+                .as_ref()
+                != Some(&press.frame)
+                || press.frame.pin != self.snapshot.pin
+                || press.frame.style != self.snapshot.style
+                || &press.frame.metrics != metrics
+        }) {
+            self.blank_press = None;
+        }
+        let paint = Rc::new(BlankPaint {
+            pin: self.snapshot.pin,
+            style: self.snapshot.style,
+            metrics: metrics.clone(),
+            root: Cell::new(None),
+            search: Cell::new(None),
+            search_field: Cell::new(None),
+            indicator: Cell::new(None),
+            tiles,
+        });
+        self.blank_paint = Some(paint.clone());
+        Some(paint)
+    }
+
+    fn current_blank_paint(&self, paint: &Rc<BlankPaint>) -> bool {
+        self.blank_paint
+            .as_ref()
+            .is_some_and(|p| Rc::ptr_eq(p, paint))
+    }
+
+    fn blank_frame(&self, paint: &Rc<BlankPaint>, w: &Window, cx: &App) -> Option<BlankFrame> {
+        if !self.current_blank_paint(paint)
+            || !self.blank_eligible(w, cx)
+            || self.snapshot.pin != paint.pin
+            || self.snapshot.style != paint.style
+            || self.metrics(w) != paint.metrics
+        {
+            return None;
+        }
+        paint.frame()
+    }
+
+    fn blank_down(
+        &mut self,
+        paint: &Rc<BlankPaint>,
+        event: &gpui::MouseDownEvent,
+        w: &Window,
+        cx: &App,
+    ) -> bool {
+        if !self.current_blank_paint(paint) {
+            return false;
+        }
+        self.blank_press = None;
+        if event.button != MouseButton::Left {
+            return false;
+        }
+        let Some(frame) = self
+            .blank_frame(paint, w, cx)
+            .filter(|frame| frame.hit(event.position))
+        else {
+            return false;
+        };
+        self.blank_press = Some(BlankPress {
+            frame,
+            start: event.position,
+        });
+        true
+    }
+
+    fn blank_move(
+        &mut self,
+        paint: &Rc<BlankPaint>,
+        event: &gpui::MouseMoveEvent,
+        w: &Window,
+        cx: &App,
+    ) {
+        if !self.current_blank_paint(paint) || self.blank_press.is_none() {
+            return;
+        }
+        if event.pressed_button != Some(MouseButton::Left)
+            || !self.blank_frame(paint, w, cx).is_some_and(|frame| {
+                self.blank_press
+                    .as_ref()
+                    .is_some_and(|press| press.matches(&frame, event.position))
+            })
+        {
+            self.blank_press = None;
+        }
+    }
+
+    fn blank_up(
+        &mut self,
+        paint: &Rc<BlankPaint>,
+        event: &gpui::MouseUpEvent,
+        w: &Window,
+        cx: &App,
+    ) -> Option<Intent> {
+        if !self.current_blank_paint(paint) {
+            return None;
+        }
+        let press = self.blank_press.take()?;
+        if event.button != MouseButton::Left {
+            return None;
+        }
+        let frame = self.blank_frame(paint, w, cx)?;
+        press.matches(&frame, event.position).then_some(Intent {
+            pin: frame.pin,
+            operation: Op::DismissLauncher,
+        })
+    }
+
+    fn cancel_blank(&mut self, paint: &Rc<BlankPaint>) {
+        if self.current_blank_paint(paint) {
+            self.blank_press = None;
+        }
+    }
+
     fn current_search_frame(&self, w: &Window) -> Option<SearchFrame> {
         let s = &self.snapshot;
         if !s.catalog_ready {
@@ -2354,6 +2677,8 @@ impl Render for LauncherView {
         } else {
             self.wheel.revoke();
         }
+        let painted = PaintGrid::default();
+        let blank = self.prepare_blank(&m, painted.clone(), window, cx);
         if self.snapshot.rename.is_some() {
             self.sync_rename(window, cx);
             return self.render_rename(&m, window, cx);
@@ -2372,6 +2697,14 @@ impl Render for LauncherView {
             .size_full()
             .relative()
             .bg(gpui::Rgba::from(theme.background));
+        if let Some(paint) = blank.as_ref() {
+            let key_paint = paint.clone();
+            root = root
+                .child(blank_capture(paint.clone(), cx.weak_entity()))
+                .capture_key_down(cx.listener(move |view, _: &gpui::KeyDownEvent, _, _| {
+                    view.cancel_blank(&key_paint);
+                }));
+        }
         if matches!(s.style, Style::Classic) {
             let menu_emit = self.dispatch.clone();
             let menu_pin = s.pin;
@@ -2418,24 +2751,28 @@ impl Render for LauncherView {
             }
             root = root.child(side);
         }
-        root = root.child(
-            place(div(), m.search_row)
-                .debug_selector(|| "launcher-search-bounds".into())
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .w(px(m.search_field_width.max(1) as f32))
-                        .max_w_full()
-                        .child(self.search_frame.clone()),
-                ),
-        );
+        let mut search_field = div()
+            .relative()
+            .w(px(m.search_field_width.max(1) as f32))
+            .max_w_full()
+            .child(self.search_frame.clone());
+        if let Some(paint) = blank.as_ref() {
+            search_field = search_field.child(blank_zone(paint.clone(), BlankZone::SearchField));
+        }
+        let mut search = place(div(), m.search_row)
+            .debug_selector(|| "launcher-search-bounds".into())
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(search_field);
+        if let Some(paint) = blank.as_ref() {
+            search = search.child(blank_zone(paint.clone(), BlankZone::SearchRow));
+        }
+        root = root.child(search);
         let drag_bridge = self
             .drag_bridge
             .as_ref()
             .filter(|_| s.catalog_ready && s.query.is_empty() && s.category == super::model::ALL);
-        let painted = PaintGrid::default();
         if drag_bridge.is_some() {
             root = root.child(place(div(), m.grid_area).child(grid_marker(painted.clone())));
         }
@@ -2554,7 +2891,7 @@ impl Render for LauncherView {
                 let mut wrapper = place(div(), m.cell_rect(idx))
                     .debug_selector(move || format!("launcher-tile-bounds-{id}"))
                     .child(tile);
-                if drag_bridge.is_some() {
+                if drag_bridge.is_some() || blank.is_some() {
                     wrapper = wrapper.child(slot_marker(painted.clone(), drag_index));
                 }
                 root = root.child(wrapper);
@@ -2571,6 +2908,9 @@ impl Render for LauncherView {
                 pages,
             );
             let mut indicator = place(div(), row).overflow_hidden();
+            if let Some(paint) = blank.as_ref() {
+                indicator = indicator.child(blank_zone(paint.clone(), BlankZone::Indicator));
+            }
             for index in g.visible(0., f64::from(row.w)) {
                 let r = g.dot_rect(index);
                 let pin = s.pin;
@@ -2610,6 +2950,14 @@ impl Render for LauncherView {
                 indicator = indicator.child(control);
             }
             root = root.child(indicator);
+        } else if let Some(paint) = blank.as_ref()
+            && !m.indicator_row.is_empty()
+        {
+            // The source excludes the entire indicator row, including when
+            // no dot is drawn. Record it without any interactive child.
+            root = root.child(
+                place(div(), m.indicator_row).child(blank_zone(paint.clone(), BlankZone::Indicator)),
+            );
         }
         let root = bind_drag_grid(root, drag_bridge, s.pin, MenuScope::Root, painted);
         self.bind_navigation(root, wheel_frame, window, cx)
@@ -2698,6 +3046,279 @@ mod tests {
         );
         assert_eq!(emitted.borrow().len(), 1);
     }
+    #[gpui::test]
+    fn fullscreen_background_requires_exact_blank_press_and_release(cx: &mut TestAppContext) {
+        cx.update(lawn_toolkit::ui::init);
+        let mut model = Model::new(Layout::default());
+        model.reconcile(vec![InstalledApp {
+            id: "fixture.desktop".into(),
+            name: "Fixture".into(),
+            ..Default::default()
+        }]);
+        let pin = ViewPin {
+            context: ContextPin {
+                authority: 1,
+                session: 2,
+                output: 3,
+            },
+            context_revision: 4,
+            catalog: 5,
+            frame: 6,
+        };
+        let style = Style::Fullscreen(Margins::default());
+        let snapshot = Snapshot::from_model(pin, style, &model, 0, None, true);
+        let emitted = Rc::new(RefCell::new(Vec::new()));
+        let capture = emitted.clone();
+        let (host, visual) = cx.add_window_view(move |w, cx| {
+            LauncherView::new(
+                snapshot,
+                Rc::new(move |event, _| capture.borrow_mut().push(event)),
+                w,
+                cx,
+            )
+        });
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        let blank = visual.update(|_, cx| {
+            let frame = host.read(cx).blank_paint.as_ref().unwrap().frame().unwrap();
+            let p = point(frame.root.left() + px(2.), frame.root.top() + px(2.));
+            assert!(frame.hit(p));
+            assert!(frame.hit(point(p.x + px(20.), p.y)));
+            p
+        });
+        let tile = visual
+            .debug_bounds("launcher-tile-bounds-fixture.desktop")
+            .unwrap();
+        let tile = point(
+            tile.left() + tile.size.width / 2.,
+            tile.top() + tile.size.height / 2.,
+        );
+        let search = visual.debug_bounds("launcher-search-bounds").unwrap();
+        let search = point(
+            search.left() + search.size.width / 2.,
+            search.top() + search.size.height / 2.,
+        );
+        let no_mod = Modifiers::default();
+
+        // Ordinary redraw of the exact same geometry preserves a legitimate
+        // held background press, but it can be consumed only once.
+        visual.simulate_mouse_down(blank, MouseButton::Left, no_mod);
+        assert!(visual.update(|_, cx| host.read(cx).blank_press.is_some()));
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        visual.simulate_mouse_up(point(blank.x + px(5.), blank.y), MouseButton::Left, no_mod);
+        visual.simulate_mouse_up(blank, MouseButton::Left, no_mod);
+        assert_eq!(
+            &*emitted.borrow(),
+            &[Intent {
+                pin,
+                operation: Op::DismissLauncher,
+            }]
+        );
+        emitted.borrow_mut().clear();
+
+        // Stock controls keep their own click semantics and cannot dismiss.
+        visual.simulate_click(tile, no_mod);
+        assert_eq!(
+            &*emitted.borrow(),
+            &[Intent {
+                pin,
+                operation: Op::Launch("fixture.desktop".into()),
+            }]
+        );
+        emitted.borrow_mut().clear();
+        visual.simulate_click(search, no_mod);
+        assert!(emitted.borrow().is_empty());
+        for (down, up) in [
+            (blank, tile),
+            (tile, blank),
+            (blank, search),
+            (search, blank),
+        ] {
+            visual.simulate_mouse_down(down, MouseButton::Left, no_mod);
+            visual.simulate_mouse_up(up, MouseButton::Left, no_mod);
+            assert!(emitted.borrow().is_empty());
+        }
+        for button in [MouseButton::Right, MouseButton::Middle] {
+            visual.simulate_mouse_down(blank, button, no_mod);
+            visual.simulate_mouse_up(blank, button, no_mod);
+        }
+        visual.simulate_mouse_down(blank, MouseButton::Left, no_mod);
+        visual.simulate_mouse_up(blank, MouseButton::Right, no_mod);
+        visual.simulate_mouse_up(blank, MouseButton::Left, no_mod);
+        assert!(emitted.borrow().is_empty());
+
+        // Crossing the source flick threshold and returning never becomes
+        // a dismissal. Swipe motion itself is not wired by this slice.
+        visual.simulate_mouse_down(blank, MouseButton::Left, no_mod);
+        visual.simulate_mouse_move(point(blank.x + px(10.), blank.y), MouseButton::Left, no_mod);
+        visual.simulate_mouse_move(blank, MouseButton::Left, no_mod);
+        visual.simulate_mouse_up(blank, MouseButton::Left, no_mod);
+        assert!(emitted.borrow().is_empty());
+
+        visual.simulate_mouse_down(blank, MouseButton::Left, no_mod);
+        visual.simulate_event(gpui::MouseExitEvent {
+            position: point(px(-1.), blank.y),
+            pressed_button: Some(MouseButton::Left),
+            modifiers: no_mod,
+        });
+        visual.simulate_mouse_up(blank, MouseButton::Left, no_mod);
+        visual.simulate_mouse_down(blank, MouseButton::Left, no_mod);
+        visual.simulate_mouse_move(blank, None, no_mod);
+        visual.simulate_mouse_up(blank, MouseButton::Left, no_mod);
+        assert!(emitted.borrow().is_empty());
+
+        // At this height the stock Search FieldFrame is taller than its
+        // logical row. The actual protruding child remains excluded.
+        visual.simulate_resize(gpui::size(px(1000.), px(600.)));
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        let protrusion = visual.update(|_, cx| {
+            let paint = host.read(cx).blank_paint.as_ref().unwrap();
+            let frame = paint.frame().unwrap();
+            let row = paint.search.get().unwrap();
+            let field = paint.search_field.get().unwrap();
+            assert!(field.top() < row.top());
+            let p = point(field.left() + field.size.width / 2., field.top() + px(1.));
+            assert!(p.y < row.top());
+            assert!(!frame.hit(p));
+
+            let mut metrics = paint.metrics.clone();
+            metrics.search_row = Default::default();
+            let degenerate = BlankPaint {
+                pin: paint.pin,
+                style: paint.style,
+                metrics,
+                root: Cell::new(paint.root.get()),
+                search: Cell::new(paint.search.get()),
+                search_field: Cell::new(paint.search_field.get()),
+                indicator: Cell::new(paint.indicator.get()),
+                tiles: paint.tiles.clone(),
+            };
+            assert!(degenerate.frame().is_none());
+            p
+        });
+        visual.simulate_click(protrusion, no_mod);
+        assert!(emitted.borrow().is_empty());
+
+        let classic = Snapshot::from_model(
+            ViewPin { frame: 7, ..pin },
+            Style::Classic,
+            &model,
+            0,
+            None,
+            true,
+        );
+        visual.update(|w, cx| host.update(cx, |v, cx| v.replace_snapshot(classic, w, cx)));
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        visual.simulate_click(blank, no_mod);
+        assert!(emitted.borrow().is_empty());
+        let unknown =
+            Snapshot::from_model(ViewPin { frame: 8, ..pin }, style, &model, 0, None, false);
+        visual.update(|w, cx| host.update(cx, |v, cx| v.replace_snapshot(unknown, w, cx)));
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        visual.simulate_click(blank, no_mod);
+        assert!(emitted.borrow().is_empty());
+    }
+
+    #[gpui::test]
+    fn fullscreen_background_reflow_and_retired_paint_cannot_consume_new_press(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(lawn_toolkit::ui::init);
+        let mut model = Model::new(Layout::default());
+        model.reconcile(vec![InstalledApp {
+            id: "fixture.desktop".into(),
+            name: "Fixture".into(),
+            ..Default::default()
+        }]);
+        let pin = ViewPin {
+            context: ContextPin {
+                authority: 1,
+                session: 2,
+                output: 3,
+            },
+            context_revision: 4,
+            catalog: 5,
+            frame: 6,
+        };
+        let style = Style::Fullscreen(Margins::default());
+        let snapshot = Snapshot::from_model(pin, style, &model, 0, None, true);
+        let emitted = Rc::new(RefCell::new(Vec::new()));
+        let capture = emitted.clone();
+        let (host, visual) = cx.add_window_view(move |w, cx| {
+            LauncherView::new(
+                snapshot,
+                Rc::new(move |event, _| capture.borrow_mut().push(event)),
+                w,
+                cx,
+            )
+        });
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        let (blank, size, old) = visual.update(|_, cx| {
+            let old = host.read(cx).blank_paint.clone().unwrap();
+            let frame = old.frame().unwrap();
+            (
+                point(frame.root.left() + px(2.), frame.root.top() + px(2.)),
+                frame.root.size,
+                old,
+            )
+        });
+        let no_mod = Modifiers::default();
+        visual.simulate_mouse_down(blank, MouseButton::Left, no_mod);
+        assert!(visual.update(|_, cx| host.read(cx).blank_press.is_some()));
+        visual.simulate_resize(gpui::size(px(500.), px(400.)));
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        visual.simulate_resize(size);
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        visual.simulate_mouse_up(blank, MouseButton::Left, no_mod);
+        assert!(emitted.borrow().is_empty());
+
+        let next = ViewPin { frame: 7, ..pin };
+        let snapshot = Snapshot::from_model(next, style, &model, 0, None, true);
+        visual.update(|w, cx| host.update(cx, |v, cx| v.replace_snapshot(snapshot, w, cx)));
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        visual.simulate_mouse_down(blank, MouseButton::Left, no_mod);
+        visual.update(|w, cx| {
+            host.update(cx, |v, cx| {
+                assert!(v.blank_press.is_some());
+                assert!(!v.blank_down(
+                    &old,
+                    &gpui::MouseDownEvent {
+                        position: blank,
+                        button: MouseButton::Left,
+                        modifiers: no_mod,
+                        click_count: 1,
+                        first_mouse: false,
+                    },
+                    w,
+                    cx,
+                ));
+                assert!(
+                    v.blank_up(
+                        &old,
+                        &gpui::MouseUpEvent {
+                            position: blank,
+                            button: MouseButton::Left,
+                            modifiers: no_mod,
+                            click_count: 1,
+                        },
+                        w,
+                        cx,
+                    )
+                    .is_none()
+                );
+                v.cancel_blank(&old);
+                assert!(v.blank_press.is_some());
+            });
+        });
+        visual.simulate_mouse_up(blank, MouseButton::Left, no_mod);
+        assert_eq!(
+            &*emitted.borrow(),
+            &[Intent {
+                pin: next,
+                operation: Op::DismissLauncher,
+            }]
+        );
+    }
+
     #[gpui::test]
     fn folder_modal_uses_exact_parent_leaf_and_disappears_on_catalog_loss(cx: &mut TestAppContext) {
         cx.update(lawn_toolkit::ui::init);
@@ -4253,6 +4874,106 @@ mod tests {
         assert_eq!(owner.borrow().model.query(), "");
         assert!(intents.borrow().is_empty());
     }
+    #[gpui::test]
+    fn fullscreen_background_is_inert_during_search_ime_drag_and_modal(cx: &mut TestAppContext) {
+        use gpui::EntityInputHandler;
+        cx.update(lawn_toolkit::ui::init);
+        let owner = Rc::new(RefCell::new(SearchFixture::new()));
+        let bridge: SearchBridge = owner.clone();
+        let pin = ViewPin {
+            context: ContextPin {
+                authority: 1,
+                session: 1,
+                output: 1,
+            },
+            context_revision: 1,
+            catalog: 2,
+            frame: 3,
+        };
+        let snapshot = owner.borrow().snapshot(pin, false);
+        let drag = DragBridge {
+            begin: Rc::new(|_, _| None),
+            hover: Rc::new(|_, _| {}),
+            drop_at: Rc::new(|_, _| {}),
+            cancel: Rc::new(|_, _| {}),
+        };
+        let intents = Rc::new(RefCell::new(Vec::new()));
+        let capture = intents.clone();
+        let (host, visual) = cx.add_window_view(move |w, cx| {
+            LauncherView::new(
+                snapshot,
+                Rc::new(move |i, _| capture.borrow_mut().push(i)),
+                w,
+                cx,
+            )
+            .with_search_bridge(bridge)
+            .with_drag_bridge(drag)
+        });
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        let blank = visual.update(|_, cx| {
+            let frame = host.read(cx).blank_paint.as_ref().unwrap().frame().unwrap();
+            let p = point(frame.root.left() + px(2.), frame.root.top() + px(2.));
+            assert!(frame.hit(p));
+            p
+        });
+        let no_mod = Modifiers::default();
+        let a = visual.debug_bounds("launcher-drag-icon-a").unwrap();
+        let tile = point(a.left() + a.size.width / 2., a.top() + a.size.height / 2.);
+        visual.simulate_mouse_move(tile, None, no_mod);
+        visual.simulate_mouse_down(tile, MouseButton::Left, no_mod);
+        visual.simulate_mouse_move(point(tile.x + px(30.), tile.y), MouseButton::Left, no_mod);
+        assert!(visual.update(|_, cx| cx.has_active_drag()));
+        visual.simulate_mouse_move(blank, MouseButton::Left, no_mod);
+        visual.simulate_mouse_up(blank, MouseButton::Left, no_mod);
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(intents.borrow().is_empty());
+
+        // Entering composition after a real press invalidates that gesture
+        // even before a different host projection is available.
+        visual.simulate_mouse_down(blank, MouseButton::Left, no_mod);
+        visual.update(|w, cx| {
+            assert!(host.read(cx).blank_press.is_some());
+            let input = host.read(cx).search.clone();
+            let focus = input.read(cx).focus_handle(cx);
+            w.focus(&focus, cx);
+            input.update(cx, |state, cx| {
+                state.replace_and_mark_text_in_range(None, "仮", None, w, cx);
+                assert!(state.is_composing());
+            });
+        });
+        visual.simulate_mouse_up(blank, MouseButton::Left, no_mod);
+        assert!(intents.borrow().is_empty());
+        visual.update(|w, cx| {
+            let input = host.read(cx).search.clone();
+            input.update(cx, |state, cx| {
+                state.unmark_text(w, cx);
+                state.replace_all("Needle", w, cx);
+            });
+        });
+        visual.run_until_parked();
+        visual.update(|w, cx| {
+            assert!(host.read(cx).search_pending.is_some());
+            w.draw(cx).clear(cx);
+        });
+        visual.simulate_click(blank, no_mod);
+        assert!(intents.borrow().is_empty());
+
+        let covered = owner
+            .borrow()
+            .snapshot(ViewPin { frame: 4, ..pin }, false)
+            .with_folder("missing-folder".into(), 0, None);
+        visual.update(|w, cx| host.update(cx, |v, cx| v.replace_snapshot(covered, w, cx)));
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(visual.update(|_, cx| host.read(cx).blank_paint.is_none()));
+        visual.simulate_click(blank, no_mod);
+        assert!(
+            !intents
+                .borrow()
+                .iter()
+                .any(|i| i.operation == Op::DismissLauncher)
+        );
+    }
+
     #[gpui::test]
     fn active_local_gpui_drag_before_host_reprojection_blocks_search_enter(
         cx: &mut TestAppContext,
