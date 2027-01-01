@@ -21,6 +21,9 @@ pub mod storage_lease;
 #[cfg(feature = "dbus")]
 pub mod service;
 
+#[cfg(all(feature = "gui", feature = "dbus"))]
+pub mod host;
+
 pub mod admission;
 
 #[cfg(feature = "gui")]

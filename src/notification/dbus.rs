@@ -527,6 +527,14 @@ impl NotificationBus {
     pub(super) async fn test_fixture(
         capabilities: Capabilities,
     ) -> (Self, Connection, Receiver<Command>) {
+        Self::test_fixture_executor(capabilities, true).await
+    }
+
+    #[cfg(all(test, feature = "dbus-tests"))]
+    pub(super) async fn test_fixture_executor(
+        capabilities: Capabilities,
+        threaded: bool,
+    ) -> (Self, Connection, Receiver<Command>) {
         use zbus::{Guid, connection::socket::Channel};
         let (wire, inbox) = bridge(capabilities);
         let probe = inbox.receiver.clone();
@@ -534,6 +542,7 @@ impl NotificationBus {
         let guid = Guid::generate();
         let connection = Builder::authenticated_socket(a, guid.clone())
             .unwrap()
+            .internal_executor(threaded)
             .p2p()
             .unique_name(":1.60")
             .unwrap()
@@ -546,6 +555,7 @@ impl NotificationBus {
             .unwrap();
         let peer = Builder::authenticated_socket(b, guid)
             .unwrap()
+            .internal_executor(threaded)
             .p2p()
             .unique_name(":1.61")
             .unwrap()

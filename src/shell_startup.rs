@@ -316,6 +316,12 @@ impl ProductionStartup {
             return Err(StartupError::NativeContractUnavailable);
         }
         self.run(move |cx, catalog, failure| {
+            if !cx
+                .global_mut::<crate::shell_modules::ShellModules>()
+                .install_panel_tray(connection.clone())
+            {
+                return Err(HostError::AlreadyInstalled.into());
+            }
             let (observer, reader) =
                 crate::display_geometry::ordinary_lifecycle::Observer::start(cx, connection)
                     .ok_or(StartupError::NativeContractUnavailable)?;

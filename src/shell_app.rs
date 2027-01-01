@@ -151,11 +151,14 @@ pub(crate) fn fail_host<E>(cx: &mut App, result: &RefCell<Option<E>>, error: E) 
         *first = Some(error);
     }
     stop_application_catalog(cx);
+    #[cfg(feature = "dbus")]
+    crate::notification::host::stop_app(cx);
     #[cfg(feature = "native-output-inventory")]
     if cx.has_global::<ShellModules>() {
-        cx.global_mut::<ShellModules>()
-            .native_geometry_mut()
-            .retire();
+        let modules = cx.global_mut::<ShellModules>();
+        modules.native_geometry_mut().retire();
+        #[cfg(feature = "dbus")]
+        modules.retire_panel_tray();
     }
     cx.quit();
     true

@@ -24,3 +24,6 @@ mod hosted_clock_probe;
 #[cfg(feature = "isolated-content-smoke")]
 #[doc(hidden)]
 pub use hosted_clock_probe::run as run_isolated_clock_smoke;
+
+#[cfg(feature = "dbus")]
+pub mod tray_source;

@@ -4,7 +4,7 @@
 //! Verified host observations must enter each module's existing admission
 //! interface. No shared reset can discard a pending launch/capture receipt.
 #[cfg(feature = "dbus")]
-use crate::gpui_worker::{GpuiSerialWorker, NotificationLoop, ShellClock};
+use crate::gpui_worker::{GpuiSerialWorker, ShellClock};
 use crate::{
     application_catalog::{Catalog, CatalogFence, Record, Stamp},
     catalog_runtime::CatalogRuntime,
@@ -62,7 +62,11 @@ pub struct ShellModules {
     // The eventual verified host binds the single actual service. Never
     // create a second NotificationState/Coordinator while this is live.
     #[cfg(feature = "dbus")]
-    live_notifications: Option<NotificationLoop>,
+    pub(crate) live_notifications: Option<crate::notification::host::Attached>,
+    #[cfg(feature = "dbus")]
+    pub(crate) notifications_stopped: bool,
+    #[cfg(feature = "dbus")]
+    _notification_quit: gpui::Subscription,
     #[cfg(feature = "dbus")]
     clock: ShellClock,
     #[cfg(feature = "dbus")]
@@ -74,6 +78,8 @@ pub struct ShellModules {
     screenshot: CaptureUi,
     dock: DockModel,
     panel: PanelModel,
+    #[cfg(feature = "dbus")]
+    panel_tray: Option<crate::panel::tray_source::TraySource>,
 }
 impl Global for ShellModules {}
 impl ShellModules {
@@ -90,7 +96,10 @@ impl ShellModules {
             #[cfg(feature = "native-output-inventory")]
             _native_geometry_quit: cx.on_app_quit(|app| {
                 if app.has_global::<ShellModules>() {
-                    app.global_mut::<ShellModules>().native_geometry.retire();
+                    let modules = app.global_mut::<ShellModules>();
+                    modules.native_geometry.retire();
+                    #[cfg(feature = "dbus")]
+                    modules.retire_panel_tray();
                 }
                 async {}
             }),
@@ -112,6 +121,13 @@ impl ShellModules {
             #[cfg(feature = "dbus")]
             live_notifications: None,
             #[cfg(feature = "dbus")]
+            notifications_stopped: false,
+            #[cfg(feature = "dbus")]
+            _notification_quit: cx.on_app_quit(|app| {
+                crate::notification::host::stop_app(app);
+                async {}
+            }),
+            #[cfg(feature = "dbus")]
             clock: ShellClock::new(executor),
             #[cfg(feature = "dbus")]
             worker: GpuiSerialWorker::new(executor),
@@ -122,6 +138,8 @@ impl ShellModules {
             screenshot: CaptureUi::default(),
             dock: DockModel::default(),
             panel: PanelModel::default(),
+            #[cfg(feature = "dbus")]
+            panel_tray: None,
         }
     }
     /// The existing foreground host's single native output observer. It starts
@@ -400,8 +418,8 @@ impl ShellModules {
         Some(reservation)
     }
     #[cfg(feature = "dbus")]
-    pub fn live_notifications(&self) -> Option<&NotificationLoop> {
-        self.live_notifications.as_ref()
+    pub fn live_notifications(&self) -> Option<crate::notification::host::NotificationView<'_>> {
+        self.live_notifications.as_ref()?.current()
     }
     /// One monotonic origin for future verified foreground jobs. UTC time
     /// remains display-only. No actual timer is armed by installation.
@@ -433,6 +451,25 @@ impl ShellModules {
     }
     pub fn dock(&self) -> &DockModel {
         &self.dock
+    }
+    /// Borrow the passive SNI reader only after this host supplied its session
+    /// bus. The Panel host is responsible for invalidating pending reads on loss
+    /// and binding display-only rows to its own current admitted frame.
+    #[cfg(feature = "dbus")]
+    pub fn panel_tray(&mut self) -> Option<&mut crate::panel::tray_source::TraySource> {
+        self.panel_tray.as_mut()
+    }
+    #[cfg(all(feature = "dbus", feature = "native-output-inventory"))]
+    pub(crate) fn install_panel_tray(&mut self, bus: zbus::Connection) -> bool {
+        if self.panel_tray.is_some() {
+            return false;
+        }
+        self.panel_tray = Some(crate::panel::tray_source::TraySource::new(bus));
+        true
+    }
+    #[cfg(all(feature = "dbus", feature = "native-output-inventory"))]
+    pub(crate) fn retire_panel_tray(&mut self) {
+        self.panel_tray.take();
     }
     pub fn panel(&self) -> &PanelModel {
         &self.panel

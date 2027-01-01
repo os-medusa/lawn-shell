@@ -137,6 +137,19 @@ impl NotificationLoop {
         let service = NotificationService::open(worker, capabilities).await?;
         Ok(Self::from_service(owner, worker, clock, service))
     }
+    // No service is created here: ownership of the exact existing service
+    // moves to the foreground loop. Exhaustion returns it unchanged.
+    pub(crate) fn handed(
+        worker: &GpuiSerialWorker,
+        clock: &ShellClock,
+        service: NotificationService,
+    ) -> Result<Self, NotificationService> {
+        match WakeOwner::allocate(&NEXT_WAKE_OWNER) {
+            Some(owner) => Ok(Self::from_service(owner, worker, clock, service)),
+            None => Err(service),
+        }
+    }
+
     fn from_service(
         owner: WakeOwner,
         worker: &GpuiSerialWorker,

@@ -158,6 +158,14 @@ impl NotificationService {
     pub(crate) async fn test_open_channel(
         paths: StoragePaths,
     ) -> Result<(Self, zbus::Connection), ServiceError> {
+        let (service, client, _) = Self::test_open_channel_executor(paths, true).await?;
+        Ok((service, client))
+    }
+    #[cfg(all(test, feature = "ui-tests", feature = "dbus-tests"))]
+    pub(super) async fn test_open_channel_executor(
+        paths: StoragePaths,
+        threaded: bool,
+    ) -> Result<(Self, zbus::Connection, zbus::Executor<'static>), ServiceError> {
         struct Inline;
         impl SerialWorker for Inline {
             fn run<T: Send + 'static>(
@@ -167,10 +175,26 @@ impl NotificationService {
                 std::future::ready(job())
             }
         }
-        let (bus, peer, _probe) = NotificationBus::test_fixture(Capabilities::default()).await;
+        let (bus, peer, _probe) =
+            NotificationBus::test_fixture_executor(Capabilities::default(), threaded).await;
+        let server = bus.test_connection().executor().clone();
         let service = Self::open_reserved(&Inline, bus, move || paths).await?;
-        Ok((service, peer))
+        Ok((service, peer, server))
     }
+    // Independent revocation handle for the GPUI owner. It holds no connection,
+    // coordinator, storage lease or command consumer.
+    #[cfg(feature = "gui")]
+    pub(super) fn handoff_guard(&self) -> Option<super::dbus::AdmissionGuard> {
+        let coordinator = self.coordinator()?;
+        if coordinator.is_faulted()
+            || coordinator.session_state() != SessionState::Unknown
+            || !coordinator.state().banners_suppressed()
+        {
+            return None;
+        }
+        Some(self.live.as_ref()?.bus.admission_guard())
+    }
+
     /// Foreground immutable access only. The host must never present this
     /// state without independent trusted current unlock/epoch evidence.
     pub fn coordinator(&self) -> Option<&NotificationCoordinator> {

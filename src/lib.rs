@@ -36,3 +36,6 @@ pub mod display_geometry;
 
 #[cfg(feature = "gui")]
 pub mod preview;
+
+#[cfg(all(test, feature = "dbus-tests"))]
+mod test_bus;
