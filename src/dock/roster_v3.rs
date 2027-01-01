@@ -229,6 +229,33 @@ impl RosterV3 {
             .is_some_and(|p| p.pin == pin && model.owns_pending(p.ticket))
     }
 
+    /// Drop the exact retired scope's captured inventory after the model
+    /// withdraws/replaces it. Context, cookie, serial and revision high-water
+    /// are retained: no stale route can reopen through a local reset.
+    pub(super) fn forget_scope(&mut self, scope: Scope) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.pin.context.scope == scope)
+        {
+            self.pending = None;
+        }
+    }
+
+    /// The verified host has observed a relevant change on the exact current
+    /// route but cannot form another request. Invalidate the current model
+    /// and discard the pending inventory; never let mismatching old contexts
+    /// revoke a successor.
+    pub(super) fn invalidate_current(&mut self, model: &mut DockModel, context: Context) -> bool {
+        if self.context != Some(context) {
+            return false;
+        }
+        self.forget_scope(context.scope);
+        model
+            .refresh(context.scope)
+            .is_some_and(|ticket| model.fail_refresh(ticket))
+    }
+
     /// Invalidate old local task results before attempting to form a new
     /// coherent observation. The host may coalesce repeated notifications
     /// and send only the latest accepted request. Invalid base inventory

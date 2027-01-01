@@ -570,3 +570,49 @@ fn route_owner_and_local_request_incarnation_aba_is_inert() {
     assert!(replacement.retire_pending(&mut next_model, replacement_pin));
     assert_no_launch(&next_model, RosterStatus::Unavailable);
 }
+
+#[test]
+fn retirement_drops_exact_pending_inventory_but_preserves_route_high_water() {
+    let mut model = fixture();
+    let mut validator = RosterV3::default();
+    let route = context(1);
+    let zero = empty();
+    let first = start(&mut validator, &mut model, route, 1, &zero);
+    assert_eq!(
+        validator.begin(&mut model, first, 1, 0, 1, 0),
+        Step::Accepted
+    );
+    assert_eq!(
+        validator.done(&mut model, first, 1, 0, 1, 0, &zero),
+        Done::ConfirmedEmpty { revision: 1 }
+    );
+    let live = inventory(&[extension(route.scope, 1)]);
+    let pending = start(&mut validator, &mut model, route, 2, &live);
+    assert_eq!(
+        validator.begin(&mut model, pending, 2, 0, 2, 1),
+        Step::Accepted
+    );
+    validator.forget_scope(scope(2));
+    assert!(validator.pending.is_some());
+    assert!(model.withdraw(scope(1)));
+    validator.forget_scope(route.scope);
+    assert!(validator.pending.is_none());
+    assert_eq!(validator.context, Some(route));
+    assert_eq!(validator.cookie_high, 2);
+    assert_eq!(validator.revision_high, 1);
+    assert_eq!(
+        validator.done(&mut model, pending, 2, 0, 2, 0, &live),
+        Done::Ignored
+    );
+    assert!(model.begin(scope(2)));
+    let next = context(2);
+    // Same manager/compositor owner retains the monotonically increasing
+    // cookie and successful revision across the scope replacement.
+    assert_eq!(validator.start(&mut model, next, 2, &zero), Start::Ignored);
+    let current = start(&mut validator, &mut model, next, 3, &zero);
+    assert_eq!(
+        validator.begin(&mut model, current, 3, 0, 1, 0),
+        Step::Malformed
+    );
+    assert_no_launch(&model, RosterStatus::Unavailable);
+}

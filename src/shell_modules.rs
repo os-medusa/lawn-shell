@@ -10,7 +10,12 @@ use crate::{
     catalog_runtime::CatalogRuntime,
     clipboard_history::picker::PickerState,
     control_center::interaction::ControlCenter,
-    dock::model::{DockModel, Scope as DockScope},
+    dock::{
+        coordinator::DockCoordinator,
+        model::{DockModel, Scope as DockScope},
+        roster_v3::{self, RequestPin},
+        settings::DockSettings,
+    },
     launcher::{config::StartupLayout, launch::Launcher, locale::LauncherLocale},
     notification::{
         admission::Controller,
@@ -77,6 +82,7 @@ pub struct ShellModules {
     clipboard: PickerState,
     screenshot: CaptureUi,
     dock: DockModel,
+    dock_coordinator: DockCoordinator,
     panel: PanelModel,
     #[cfg(feature = "dbus")]
     panel_tray: Option<crate::panel::tray_source::TraySource>,
@@ -137,6 +143,7 @@ impl ShellModules {
             clipboard: PickerState::default(),
             screenshot: CaptureUi::default(),
             dock: DockModel::default(),
+            dock_coordinator: DockCoordinator::default(),
             panel: PanelModel::default(),
             #[cfg(feature = "dbus")]
             panel_tray: None,
@@ -343,7 +350,12 @@ impl ShellModules {
             };
             // Use only the already-admitted exact Dock scope and its retained
             // pin metadata, not a guessed owner or new filesystem lookup.
-            if let Some(p) = self.dock.project() {
+            if self.dock_coordinator.settings().is_some() {
+                dock_updated = Some(
+                    self.dock_coordinator
+                        .refresh_catalog(&mut self.dock, &self.catalog),
+                );
+            } else if let Some(p) = self.dock.project() {
                 let pins = p
                     .rows
                     .into_iter()
@@ -366,7 +378,85 @@ impl ShellModules {
     /// scope with the exact persisted pin metadata supplied by its host.
     /// Does not begin/admit a scope, create pins externally or launch anything.
     pub fn project_catalog_to_dock(&mut self, scope: DockScope, pins: Vec<String>) -> bool {
+        if self.dock_coordinator.settings().is_some() {
+            return false;
+        }
         self.catalog.apply_dock(&mut self.dock, scope, pins)
+    }
+    /// The verified host supplies its existing scope and an explicit parsed
+    /// Lawn settings snapshot. No new role or host-side effect is created.
+    pub fn admit_dock_scope(&mut self, scope: DockScope, settings: DockSettings) -> bool {
+        self.dock_coordinator
+            .admit(&mut self.dock, &self.catalog, scope, settings)
+    }
+    pub fn dock_settings(&self) -> Option<(DockScope, &DockSettings)> {
+        self.dock_coordinator.settings()
+    }
+    /// One current model/settings pair for a stock or retained strip. A
+    /// withdrawn/other scope has no presentation, and pending remains pending.
+    pub fn dock_render_input(
+        &self,
+    ) -> Option<(
+        crate::dock::model::Projection,
+        crate::dock::presentation::DockOptions,
+    )> {
+        let (scope, settings) = self.dock_settings()?;
+        let projection = self.dock.project()?;
+        (projection.stamp.scope == scope).then_some((projection, settings.options()))
+    }
+    pub fn withdraw_dock_scope(&mut self, scope: DockScope) -> bool {
+        self.dock_coordinator.withdraw(&mut self.dock, scope)
+    }
+    pub fn dock_roster_start(
+        &mut self,
+        context: roster_v3::Context,
+        cookie: u32,
+        inventory: &roster_v3::Inventory,
+    ) -> roster_v3::Start {
+        self.dock_coordinator
+            .start(&mut self.dock, context, cookie, inventory)
+    }
+    /// Actual relevant change on the exact last route when a replacement
+    /// request/context cannot be formed; stale contexts remain inert.
+    pub fn dock_roster_invalidate(&mut self, context: roster_v3::Context) -> bool {
+        self.dock_coordinator
+            .invalidate_current(&mut self.dock, context)
+    }
+    pub fn dock_roster_begin(
+        &mut self,
+        pin: RequestPin,
+        cookie: u32,
+        hi: u32,
+        lo: u32,
+        count: u32,
+    ) -> roster_v3::Step {
+        self.dock_coordinator
+            .begin(&mut self.dock, pin, cookie, hi, lo, count)
+    }
+    pub fn dock_roster_row(
+        &mut self,
+        pin: RequestPin,
+        cookie: u32,
+        row: roster_v3::Row,
+        live: Option<roster_v3::Extension>,
+    ) -> roster_v3::Step {
+        self.dock_coordinator
+            .row(&mut self.dock, pin, cookie, row, live)
+    }
+    pub fn dock_roster_done(
+        &mut self,
+        pin: RequestPin,
+        cookie: u32,
+        hi: u32,
+        lo: u32,
+        status: u32,
+        inventory: &roster_v3::Inventory,
+    ) -> roster_v3::Done {
+        self.dock_coordinator
+            .done(&mut self.dock, pin, cookie, hi, lo, status, inventory)
+    }
+    pub fn dock_roster_retire(&mut self, pin: RequestPin) -> bool {
+        self.dock_coordinator.retire_pending(&mut self.dock, pin)
     }
     /// Display projection only, bound to this single current generation.
     /// No changes to stored settings; lost/incomplete catalog yields no rows.
@@ -518,6 +608,163 @@ mod tests {
                 "local draft"
             );
         });
+    }
+    #[gpui::test]
+    fn dock_catalog_roster_uses_persisted_options_in_actual_stock_strip(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::{
+            dock::{
+                model::{Intent, Operation},
+                strip::{DockStrip, StripSample},
+                view::{self, Dispatch},
+            },
+            launcher::{launch::EntryKind, model::App as LauncherApp},
+        };
+        use gpui::{Context, IntoElement, Modifiers, Render, Window, point};
+        use std::{cell::RefCell, rc::Rc};
+        struct Fixture {
+            dispatch: Dispatch,
+        }
+        impl Render for Fixture {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let modules = cx.global::<ShellModules>();
+                let (projection, options) = modules.dock_render_input().unwrap();
+                view::strip(&projection, options, 800, self.dispatch.clone(), window, cx).unwrap()
+            }
+        }
+        let scope = DockScope {
+            connection: 1,
+            session: 1,
+            epoch: 1,
+        };
+        let context = roster_v3::Context {
+            scope,
+            generation: 1,
+            compositor_owner: 1,
+            manager: 1,
+            list: 1,
+        };
+        let empty = roster_v3::Inventory {
+            complete: true,
+            ..Default::default()
+        };
+        let settings = DockSettings::parse(
+            "pinned=['mail.desktop','editor.desktop']\n[dock]\nicon_size=44\nmaterial='solid'",
+        )
+        .unwrap();
+        cx.update(|app| {
+            assert!(install(app).is_ok());
+            let modules = app.global_mut::<ShellModules>();
+            assert!(modules.admit_dock_scope(scope, settings.clone()));
+            assert!(modules.begin_catalog(1).accepted);
+            assert_eq!(
+                modules
+                    .observe_catalog(
+                        Stamp {
+                            owner: 1,
+                            revision: 1
+                        },
+                        vec![Record {
+                            app: LauncherApp {
+                                id: "mail".into(),
+                                name: "Mail".into(),
+                                ..Default::default()
+                            },
+                            kind: EntryKind::Desktop,
+                            launcher_visible: true,
+                            dock_id: Some("mail.desktop".into()),
+                            notification: None,
+                        }]
+                    )
+                    .dock_updated,
+                Some(true)
+            );
+            assert!(!modules.project_catalog_to_dock(scope, vec!["changed.desktop".into()]));
+            assert_eq!(modules.dock_settings(), Some((scope, &settings)));
+        });
+        let emitted = Rc::new(RefCell::new(Vec::<Intent>::new()));
+        let sink = emitted.clone();
+        let (entity, visual) = cx.add_window_view(move |_, _| Fixture {
+            dispatch: Rc::new(move |i, _| sink.borrow_mut().push(i)),
+        });
+        visual.simulate_accessibility_activation();
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        let mail = visual.debug_bounds("dock-app-0").unwrap();
+        let editor = visual.debug_bounds("dock-app-1").unwrap();
+        assert!(mail.right() < editor.left());
+        let click = point(
+            mail.left() + mail.size.width / 2.,
+            mail.top() + mail.size.height / 2.,
+        );
+        visual.simulate_click(click, Modifiers::default());
+        assert!(emitted.borrow().is_empty());
+        let mut retained = DockStrip::default();
+        let sample = |options, now_ms| StripSample {
+            width: 800,
+            height: 100,
+            scale: 1.,
+            now_ms,
+            motion_allowed: false,
+            trash_full: false,
+            options,
+        };
+        let frame = visual.update(|_, app| {
+            let modules = app.global_mut::<ShellModules>();
+            let roster_v3::Start::Request(pin) = modules.dock_roster_start(context, 1, &empty)
+            else {
+                panic!("expected local request")
+            };
+            assert_eq!(
+                modules.dock_roster_begin(pin, 1, 0, 1, 0),
+                roster_v3::Step::Accepted
+            );
+            assert_eq!(
+                modules.dock_roster_done(pin, 1, 0, 1, 0, &empty),
+                roster_v3::Done::ConfirmedEmpty { revision: 1 }
+            );
+            let (projection, options) = modules.dock_render_input().unwrap();
+            assert_eq!(options.icon_size, 44);
+            retained
+                .prepare(Some(&projection), sample(options, 1.))
+                .unwrap()
+        });
+        assert!(
+            frame
+                .targets()
+                .iter()
+                .any(|t| t.intent.operation == Operation::Launch("mail.desktop".into()))
+        );
+        visual.update(|_, cx| entity.update(cx, |_, cx| cx.notify()));
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        visual.simulate_click(click, Modifiers::default());
+        assert_eq!(emitted.borrow().len(), 1);
+        assert_eq!(
+            emitted.borrow()[0].operation,
+            Operation::Launch("mail.desktop".into())
+        );
+        visual.update(|_, app| {
+            let modules = app.global_mut::<ShellModules>();
+            assert!(modules.dock().current_proposal(&emitted.borrow()[0]));
+            let roster_v3::Start::Request(pin) = modules.dock_roster_start(context, 2, &empty)
+            else {
+                panic!("expected pending refresh")
+            };
+            let (projection, options) = modules.dock_render_input().unwrap();
+            assert!(
+                retained
+                    .prepare(Some(&projection), sample(options, 2.))
+                    .is_none()
+            );
+            assert!(!retained.is_current(&frame));
+            assert!(!modules.dock().current_proposal(&emitted.borrow()[0]));
+            assert!(modules.dock_roster_retire(pin));
+            assert_eq!(modules.dock_settings(), Some((scope, &settings)));
+        });
+        visual.update(|_, cx| entity.update(cx, |_, cx| cx.notify()));
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        visual.simulate_click(click, Modifiers::default());
+        assert_eq!(emitted.borrow().len(), 1);
     }
     #[gpui::test]
     fn shared_app_installs_preloaded_launcher_layout_once(cx: &mut gpui::TestAppContext) {

@@ -8,7 +8,7 @@ use std::{
 };
 
 pub(super) const MAX_TASKS: usize = 512;
-const MAX_PINS: usize = 128;
+pub(super) const MAX_PINS: usize = 128;
 const MAX_APPS: usize = 4096;
 const MAX_TEXT: usize = 512;
 static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
@@ -165,7 +165,7 @@ pub struct Intent {
 fn textual(value: &str) -> bool {
     !value.is_empty() && value.len() <= MAX_TEXT && !value.chars().any(char::is_control)
 }
-fn app_id(value: &str) -> bool {
+pub(super) fn app_id(value: &str) -> bool {
     textual(value) && value.ends_with(".desktop") && !value.contains(['/', '\\'])
 }
 #[derive(Default)]
@@ -202,7 +202,18 @@ impl DockModel {
     /// invalidates every old task, projection and intent; equal or older
     /// scopes cannot reopen a revoked session. No source of authority here.
     pub fn begin(&mut self, scope: Scope) -> bool {
-        if self.owner.0 == 0
+        self.begin_with_settings(scope, Vec::new(), self.separate_minimized)
+    }
+    pub(super) fn begin_with_settings(
+        &mut self,
+        scope: Scope,
+        pins: Vec<String>,
+        separate_minimized: bool,
+    ) -> bool {
+        let mut unique = BTreeSet::new();
+        if pins.len() > MAX_PINS
+            || !pins.iter().all(|pin| app_id(pin) && unique.insert(pin))
+            || self.owner.0 == 0
             || !scope.valid()
             || self.scope.is_some_and(|old| scope <= old)
             || !self.bump()
@@ -216,7 +227,8 @@ impl DockModel {
         self.catalogue_revision = 0;
         self.catalogue.clear();
         self.catalogue_complete = false;
-        self.pins.clear();
+        self.pins = pins;
+        self.separate_minimized = separate_minimized;
         self.unlocked = true;
         self.tasks = None;
         true
