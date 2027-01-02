@@ -111,9 +111,13 @@ pub struct Row {
     pub label: String,
     pub pinned: bool,
     pub installed: bool,
-    /// A verified task for this canonical application exists in the full
-    /// roster even if current visibility/workspace policy hides it.
+    /// A matching canonical association or advisory display group exists in
+    /// the full roster, even if visibility/workspace policy hides its task.
     occupied: bool,
+    /// Only a complete authoritative association roster or genuine empty
+    /// roster can establish absence. Installation and a non-matching hint do
+    /// not prove that an application is not already running.
+    roster_can_confirm_absence: bool,
     pub windows: Vec<Task>,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -131,7 +135,8 @@ pub struct Projection {
 }
 impl Projection {
     /// Local visible row proposal only, not action authority. Never offer
-    /// Launch or task actions on a pending/unavailable roster.
+    /// Launch or task actions on a pending/unavailable roster; ordinary
+    /// Launch also requires established absence, not advisory grouping.
     pub fn row_operation(&self, id: &str) -> Option<Operation> {
         if self.roster != RosterStatus::Confirmed || !self.available {
             return None;
@@ -327,9 +332,8 @@ impl DockModel {
 
     /// Consume only the real complete native roster, whose task identities
     /// are exact but installed associations are not verified. Preserve all
-    /// live tasks as display/action candidates. An explicit current installed
-    /// catalog pin may still propose a Launch under the existing checked
-    /// path; unknown tasks cannot rule out a possible duplicate launch.
+    /// live tasks as display/action candidates. Nonempty advisory inventory
+    /// cannot prove any pinned application's absence for ordinary Launch.
     pub(super) fn complete_advisory_refresh(
         &mut self,
         ticket: RefreshTicket,
@@ -471,6 +475,13 @@ impl DockModel {
                 .catalog_fence
                 .as_ref()
                 .is_none_or(|fence| fence.allows(self.catalogue_revision));
+        // A wire-complete roster is not an association-complete roster.
+        // Unknown tasks (including those with non-matching visual hints or
+        // those filtered from the strip) may already be this installed app.
+        // Keep installation/artwork separate from ordinary-click policy.
+        let roster_can_confirm_absence = self.tasks.as_ref().is_some_and(|roster| {
+            roster.association == Association::Verified || roster.tasks.is_empty()
+        });
         let row = |id: &String, pinned| Row {
             id: id.clone(),
             label: self
@@ -481,6 +492,7 @@ impl DockModel {
             pinned,
             installed: catalog_fresh && self.catalogue.contains_key(id),
             occupied: false,
+            roster_can_confirm_absence,
             windows: Vec::new(),
         };
         let mut rows: Vec<_> = self.pins.iter().map(|id| row(id, true)).collect();
@@ -489,9 +501,8 @@ impl DockModel {
             // Do not mistake a filtered-out task for a closed application.
             // A declared app_id may group a task alongside a known catalog
             // row or pin, but cannot establish that installed association or
-            // make a pinned row launchable. Unmatched tasks cannot prove an
-            // installed application is already running; an explicit click on
-            // a separately catalog-verified pin may start another instance.
+            // make a pinned row launchable. Neither a matching nor unmatched
+            // advisory task proves the absence required for ordinary Launch.
             let occupied: BTreeSet<_> = roster.tasks.iter().map(|t| t.app.as_str()).collect();
             for row in &mut rows {
                 row.occupied = occupied.contains(row.id.as_str());
@@ -586,7 +597,9 @@ impl DockModel {
 impl Row {
     fn click(&self) -> Option<Operation> {
         match self.windows.as_slice() {
-            [] if self.installed && !self.occupied => Some(Operation::Launch(self.id.clone())),
+            [] if self.installed && !self.occupied && self.roster_can_confirm_absence => {
+                Some(Operation::Launch(self.id.clone()))
+            }
             [] => None,
             [task] if task.minimized => Some(Operation::Restore(task.id)),
             [task] if task.active => Some(Operation::Minimize(task.id)),

@@ -8,7 +8,8 @@
   Unavailable and Confirmed (including genuinely empty). Pending or unavailable
   projections expose no stale tasks or task/launch proposals. A known task on
   another workspace or hidden from the strip still prevents a duplicate launch.
-  Minimized rows have exact per-task restore targets.
+  Nonempty unassociated inventory cannot establish absence for any pin's
+  ordinary launch. Minimized rows have exact per-task restore targets.
 - Stock Toolkit controls, source strip ordering, running marker, separators
   and exact typed local click proposals. Shared catalogue icons use current
   verified entry/generation and explicit Dock alias, bounded theme lookup and
@@ -35,9 +36,14 @@ as task identities. Its bounded declared app-ID suffix follows standalone
 Dock's visual grouping convention against the existing shared catalog and
 pins, not a claim of installed association. Unmatched tasks retain distinct
 non-desktop presentation keys. No window title or app ID authorizes a task
-operation or executable; an explicit current verified pinned-app click may
-propose launch under the existing effect gate. Because an unknown task
-cannot prove an installed app is running, this can launch another instance.
+operation or executable. Matching display groups remain visible with exact
+per-task proposals, but no nonempty unassociated roster proves an installed
+application absent, even if its declared hints do not match the pin. An
+ordinary pinned-app click may propose Launch only from a genuine complete
+empty inventory or a complete verified-association roster with no matching
+task, and the current installed catalog and existing effect gate still apply.
+A separate explicit New Instance action would require a distinct reviewed
+intent; this route does not implement it.
 The existing retained DockCoordinator selects that policy only on successful
 new scope admission; its request, cookie and revision high-water marks do not
 reset. Ordinary strict admission remains unchanged. Pending/incomplete/stale
