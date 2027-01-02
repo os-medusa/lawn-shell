@@ -569,6 +569,20 @@ impl ShellModules {
     pub fn panel_snapshot(&mut self) -> &mut PanelSnapshot {
         &mut self.panel
     }
+    /// The shared App's one existing Panel content adapter. Read the same
+    /// aggregate snapshot and frame-bound tray visuals that the actual
+    /// host observed; no second model, catalogue, service, window or
+    /// native role is created. Its callbacks are local proposals only.
+    pub fn render_panel(
+        pin: crate::panel::tray_view::FramePin,
+        dispatch: crate::panel::view::Dispatch,
+        window: &mut gpui::Window,
+        cx: &App,
+    ) -> Option<gpui::Div> {
+        cx.try_global::<Self>()?
+            .panel
+            .render_bound(pin, dispatch, window, cx)
+    }
     #[cfg(all(feature = "dbus", feature = "native-output-inventory"))]
     pub(crate) fn install_panel_tray(&mut self, bus: zbus::Connection) -> bool {
         self.panel.install_source(bus)

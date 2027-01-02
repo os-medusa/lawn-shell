@@ -31,6 +31,28 @@ pub struct FramePin {
     pub stamp: Stamp,
     pub serial: u64,
 }
+/// Revocable local frame witness, shared by all of the current strip's
+/// proposal callbacks. Retaining it cannot keep a frame or tray source
+/// alive, and it is not a native input or presentation receipt.
+#[derive(Clone)]
+pub(super) struct FrameGuard {
+    pin: FramePin,
+    current: Rc<Cell<Option<FramePin>>>,
+    #[cfg(feature = "dbus")]
+    liveness: Option<super::tray_source::TrayLiveness>,
+}
+impl FrameGuard {
+    pub(super) fn is_current(&self) -> bool {
+        if self.current.get() != Some(self.pin) {
+            return false;
+        }
+        #[cfg(feature = "dbus")]
+        if self.liveness.as_ref().is_some_and(|live| !live.is_live()) {
+            return false;
+        }
+        true
+    }
+}
 /// Borrowed from an exact active frame's asset during synchronous render.
 /// No public/raw theme-name entrypoint or fabricated catalog entry.
 pub(crate) struct TrayThemeRef<'a>(&'a str);
@@ -202,6 +224,19 @@ impl TrayVisuals {
         self.guard.set(Some(pin));
         true
     }
+    pub(super) fn frame_guard(&self, p: &Projection, pin: FramePin) -> Option<FrameGuard> {
+        if p.stamp != pin.stamp || p.observation.tray != self.rows {
+            return None;
+        }
+        let guard = FrameGuard {
+            pin,
+            current: self.guard.clone(),
+            #[cfg(feature = "dbus")]
+            liveness: self.liveness.clone(),
+        };
+        guard.is_current().then_some(guard)
+    }
+
     pub fn controls(
         &self,
         p: &Projection,
@@ -210,14 +245,9 @@ impl TrayVisuals {
         window: &mut Window,
         cx: &App,
     ) -> Vec<AnyElement> {
-        if self.guard.get() != Some(pin) || p.stamp != pin.stamp || p.observation.tray != self.rows
-        {
+        let Some(frame) = self.frame_guard(p, pin) else {
             return Vec::new();
-        }
-        #[cfg(feature = "dbus")]
-        if self.liveness.as_ref().is_some_and(|live| !live.is_live()) {
-            return Vec::new();
-        }
+        };
         // Source panel shows first 32 visible items in reverse trailing order.
         self.assets
             .iter()
@@ -227,9 +257,7 @@ impl TrayVisuals {
                 let key: TrayKey = asset.row.key;
                 let id = format!("panel-tray-{}-{}", key.service_epoch, key.binding);
                 let emit = dispatch.clone();
-                let guard = self.guard.clone();
-                #[cfg(feature = "dbus")]
-                let liveness = self.liveness.clone();
+                let guard = frame.clone();
                 let button = controls::Button::new(id.clone())
                     .accessibility_label(asset.row.name.clone())
                     .w(px(TRAY_WIDTH))
@@ -241,11 +269,7 @@ impl TrayVisuals {
                     .on_click(move |_, _, cx| {
                         // The same existing local proposal only, not a new native or
                         // D-Bus action. Stale retained callbacks cannot emit.
-                        #[cfg(feature = "dbus")]
-                        if liveness.as_ref().is_some_and(|live| !live.is_live()) {
-                            return;
-                        }
-                        if guard.get() == Some(pin) {
+                        if guard.is_current() {
                             emit(
                                 Intent {
                                     stamp: pin.stamp,

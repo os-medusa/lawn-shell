@@ -7,7 +7,10 @@ use super::{
     model::{Menu, Observation, PanelModel, Session, Status},
     tray::Presented,
     tray_view::{FramePin, TrayVisuals},
+    view::{self, Dispatch},
 };
+use gpui::{App, Div, Window};
+use std::rc::Rc;
 
 /// Non-tray observations supplied by the existing host. A clock, status or
 /// menu is unavailable unless the supplying host actually observed it.
@@ -227,6 +230,35 @@ impl PanelSnapshot {
             return false;
         }
         self.visuals.bind_snapshot(&self.model, pin, &self.tray)
+    }
+    /// Render the existing shared strip from this one current observation
+    /// and its actual caller-bound frame. Do not fall back to detached text
+    /// tray controls when the frame was retired, mismatched or unavailable.
+    /// A bound frame with an empty tray is valid; it creates no tray actions.
+    ///
+    /// All local strip proposals (not just tray buttons) retain the same
+    /// revocable frame witness. The host still independently validates
+    /// its native role, current configured/presented frame and real input
+    /// before dispatching an effect.
+    pub(crate) fn render_bound(
+        &self,
+        pin: FramePin,
+        dispatch: Dispatch,
+        window: &mut Window,
+        cx: &App,
+    ) -> Option<Div> {
+        let projection = self.model.project()?;
+        let frame = self.visuals.frame_guard(&projection, pin)?;
+        let check = frame.clone();
+        let dispatch: Dispatch = Rc::new(move |intent, cx| {
+            if intent.stamp == pin.stamp && frame.is_current() {
+                dispatch(intent, cx);
+            }
+        });
+        let strip = view::strip_with_tray(&projection, pin, &self.visuals, dispatch, window, cx);
+        // A weak source can retire during synchronous construction. The
+        // same witness also makes callbacks inert after returning.
+        check.is_current().then_some(strip)
     }
     pub fn retire_tray_frame(&mut self, pin: FramePin) -> bool {
         self.visuals.retire(pin)
