@@ -66,26 +66,24 @@ enum Reader {
     GlobalMenu,
 }
 impl Reader {
-    // The existing v1 scoped appearance/menu constructors can disconnect
-    // the sole renderer if their optional service is unavailable. Unlike
-    // status.revoked/list.finished, those legacy child protocols have no
-    // nonfatal unavailable response. Never probe them from passive startup.
-    fn supports_unavailable(self) -> bool {
-        matches!(self, Self::DockList | Self::UnplacedStatus)
-    }
-
+    // The native typed optional wrappers must first negotiate the safe v2
+    // factory on this exact role/renderer. They return None without a wire
+    // request when absent, ambiguous or v1. The explicit _v2 API also
+    // prevents compilation against the old fatal optional reader backend.
     fn open(self, window: &Window, role: &Role) -> Option<Watch> {
         match self {
-            Self::Appearance => window.watch_lawn_panel_appearance(role).map(Watch::Panel),
+            Self::Appearance => window
+                .watch_lawn_panel_appearance_v2(role)
+                .map(Watch::Panel),
             Self::DockList => window.watch_lawn_dock_list(role).map(Watch::Dock),
             Self::UnplacedStatus => window.watch_lawn_panel_status(role).map(Watch::Status),
-            Self::GlobalMenu => window.watch_lawn_panel_menu(role).map(Watch::Menu),
+            Self::GlobalMenu => window.watch_lawn_panel_menu_v2(role).map(Watch::Menu),
         }
     }
 }
 
-// Keep the existing scoped adapters and slot ownership. Only constructors
-// with a defined nonfatal unavailable result run in the minimal host.
+// Keep the existing scoped adapters and slot ownership. Candidates are not
+// capabilities: the native watch gate alone decides safe optional support.
 fn bootstrap_readers(component: Component) -> impl Iterator<Item = (usize, Reader)> {
     match component {
         Component::Panel => [
@@ -97,11 +95,7 @@ fn bootstrap_readers(component: Component) -> impl Iterator<Item = (usize, Reade
     }
     .into_iter()
     .enumerate()
-    .filter_map(|(slot, reader)| {
-        reader
-            .filter(|reader| reader.supports_unavailable())
-            .map(|reader| (slot, reader))
-    })
+    .filter_map(|(slot, reader)| reader.map(|reader| (slot, reader)))
 }
 
 enum Watch {
@@ -128,6 +122,14 @@ impl Watch {
     }
 }
 impl Facts {
+    fn role(&self) -> &Role {
+        match self {
+            Self::Panel(row) => row.role(),
+            Self::Dock(list) => list.role(),
+            Self::Status(rows) => rows.role(),
+            Self::Menu(rows) => rows.role(),
+        }
+    }
     async fn changed(&self) {
         match self {
             Self::Panel(row) => row.invalidated().await,
@@ -143,6 +145,8 @@ fn scoped_paint(row: Option<&gpui::LawnPanelPaint>, output: &str) -> Option<Cloc
         fill: row.fill_argb,
         gradient: (row.flags & 32 != 0).then_some(row.gradient_argb),
         light_contents: row.flags & 1 != 0,
+        maximized: row.flags & 2 != 0,
+        blur_allowed: row.flags & 8 != 0,
     })
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -199,14 +203,15 @@ impl Root {
         }));
     }
     fn start_reader(&mut self, role: &Role, window: &Window, cx: &mut Context<Self>) {
-        if self.read_started || !self.target.promoted(role) {
+        if self.read_started
+            || !self.target.promoted(role)
+            || !self.target.facts_current()
+            || role.status() != Some(Status::Accepted)
+        {
             return;
         }
         self.read_started = true;
         match self.component {
-            Component::Panel => eprintln!(
-                "Lawn Shell: passive Panel uses the Toolkit theme; scoped appearance and menu are deferred until unavailable services can be reported without disconnecting."
-            ),
             Component::Dock { settings, .. } if settings.visibility != Visibility::AlwaysShow => {
                 eprintln!(
                     "Lawn Shell: Dock stays hidden for the configured visibility policy until the scoped visibility source is available."
@@ -215,21 +220,28 @@ impl Root {
             _ => {}
         }
         for (slot, reader) in bootstrap_readers(self.component) {
+            // A missing factory or terminal optional source is not an empty
+            // snapshot and never retries on a replacement role.
             let Some(watch) = reader.open(window, role) else {
+                self.facts[slot] = None;
                 continue;
             };
+            let expected = role.clone();
             self.readers.push(cx.spawn(async move |weak, cx| {
                 loop {
-                    let next = watch.read();
-                    if weak
-                        .update(cx, |root, cx| {
-                            root.facts[slot] = next.clone();
-                            cx.notify();
-                        })
-                        .is_err()
-                    {
+                    let next = watch.read().filter(|facts| facts.role() == &expected);
+                    let updated = weak.update(cx, |root, cx| {
+                        let live = root.target.promoted(&expected)
+                            && expected.status() == Some(Status::Accepted);
+                        root.facts[slot] = if live { next.clone() } else { None };
+                        cx.notify();
+                        live
+                    });
+                    if !matches!(updated, Ok(true)) {
                         break;
                     }
+                    // An unavailable/revoked child has already cleared its
+                    // slot. A valid empty replacement remains a live fact.
                     let Some(next) = next else { break };
                     next.changed().await;
                 }
@@ -296,7 +308,10 @@ impl Render for Root {
         };
         self.start_reader(&role, window, cx);
         let current = self.target.facts_current();
-        let facts = self.facts[0].as_ref().filter(|_| current);
+        let scoped = current && self.target.promoted(&role);
+        let facts = self.facts[0]
+            .as_ref()
+            .filter(|fact| scoped && fact.role() == &role);
         let view = match &mut self.body {
             Contents::Panel(live) => {
                 let live = live.get_or_insert_with(|| clock(cx));
@@ -309,11 +324,17 @@ impl Render for Root {
                     },
                     _ => None,
                 };
-                let status = match self.facts[1].as_ref().filter(|_| current) {
+                let status = match self.facts[1]
+                    .as_ref()
+                    .filter(|fact| scoped && fact.role() == &role)
+                {
                     Some(Facts::Status(o)) => o.value(),
                     _ => None,
                 };
-                let menu = match self.facts[2].as_ref().filter(|_| current) {
+                let menu = match self.facts[2]
+                    .as_ref()
+                    .filter(|fact| scoped && fact.role() == &role)
+                {
                     Some(Facts::Menu(o)) => o.value(),
                     _ => None,
                 };
@@ -473,13 +494,17 @@ mod tests {
     use super::*;
     use crate::dock::presentation::{Direction, DockMetrics};
     #[test]
-    fn minimum_passive_host_does_not_probe_optional_children_that_can_disconnect_it() {
+    fn bootstrap_uses_one_distinct_slot_per_typed_candidate() {
+        // No wire authorization comes from this candidate list. The
+        // qualified Toolkit wrappers independently gate the v2 factory.
         assert_eq!(
             bootstrap_readers(Component::Panel).collect::<Vec<_>>(),
-            vec![(1, Reader::UnplacedStatus)]
+            vec![
+                (0, Reader::Appearance),
+                (1, Reader::UnplacedStatus),
+                (2, Reader::GlobalMenu),
+            ]
         );
-        assert!(!Reader::Appearance.supports_unavailable());
-        assert!(!Reader::GlobalMenu.supports_unavailable());
         // A configured hidden Dock observes the same nonfatal list; changing
         // its display policy is not a reason to open another service.
         for visibility in [
@@ -551,6 +576,27 @@ mod tests {
             top_labels: vec!["View".into()],
         };
         assert_eq!(panel_labels(None, Some(&current)).tops, &["View"]);
+        let valid_empty = Menu::Snapshot {
+            revision: 10,
+            title: String::new(),
+            has_menu: false,
+            limited: false,
+            top_labels: Vec::new(),
+        };
+        let labels = panel_labels(Some(&empty), Some(&valid_empty));
+        assert_eq!(
+            (labels.title, labels.tops.len(), labels.unplaced_status),
+            ("", 0, Some(0))
+        );
+        let withdrawn = panel_labels(None, None);
+        assert_eq!(
+            (
+                withdrawn.title,
+                withdrawn.tops.len(),
+                withdrawn.unplaced_status
+            ),
+            ("", 0, None)
+        );
     }
     #[test]
     fn paint_uses_only_the_exact_correlated_output_and_premultiplies_nothing() {
@@ -566,6 +612,21 @@ mod tests {
         assert_eq!(p.fill, 0x70aabbcc);
         assert_eq!(p.gradient, Some(0x10ffffff));
         assert!(p.light_contents);
+        assert!(!p.maximized && !p.blur_allowed);
+        let observed = scoped_paint(
+            Some(&gpui::LawnPanelPaint {
+                flags: 2 | 8 | 32,
+                ..row.clone()
+            }),
+            "DP-2",
+        )
+        .unwrap();
+        assert!(observed.maximized && observed.blur_allowed);
+        // Exact source policy: maximized paint takes precedence, no blur
+        // inference or native request from this display observation.
+        let style = observed.appearance();
+        assert_eq!(style.fill, crate::panel::bar::Fill::Flat(0x000000ff));
+        assert!(style.maximized && style.light_contents && !style.blur_allowed);
         assert!(
             scoped_paint(Some(&gpui::LawnPanelPaint { flags: 0, ..row }), "DP-2")
                 .unwrap()

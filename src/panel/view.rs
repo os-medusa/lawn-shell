@@ -77,11 +77,7 @@ pub(crate) fn passive_panel_sources(
     } else {
         Palette::Light
     });
-    let appearance = paint.map_or(fallback, |p| {
-        // Existing scoped projection carries the fill, gradient and text
-        // contrast only. Neither maximized state nor native blur is invented.
-        Appearance::from_compositor(p.fill, p.gradient, p.light_contents, false, false)
-    });
+    let appearance = paint.map_or(fallback, ClockPaint::appearance);
     let style = StripStyle {
         appearance,
         font_family: Some(theme.font_family.clone()),
@@ -132,6 +128,21 @@ pub(crate) struct ClockPaint {
     pub fill: u32,
     pub gradient: Option<u32>,
     pub light_contents: bool,
+    pub maximized: bool,
+    pub blur_allowed: bool,
+}
+impl ClockPaint {
+    /// Actual flags from the correlated output, as used in the original
+    /// standalone Panel's paint-only style. The strip requests no blur.
+    pub(crate) fn appearance(self) -> Appearance {
+        Appearance::from_compositor(
+            self.fill,
+            self.gradient,
+            self.light_contents,
+            self.maximized,
+            self.blur_allowed,
+        )
+    }
 }
 /// True LayerShell, opposing left/right anchors with requested width zero
 /// delegate output width to compositor. No simulated global position.

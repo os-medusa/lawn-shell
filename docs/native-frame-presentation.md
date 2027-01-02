@@ -15,8 +15,8 @@ Toolkit follows `main` for development; a native build must use the exact
 Toolkit commit recorded in the canonical generated or retained Shell lock,
 **not** the latest branch tip after resolution. Resolve once for a new build;
 for reproducing a previous build, restore its exact source-bound lock.
-The reviewed Toolkit reference `c2bbd4e4a7da8d2155a5079f91cf69039bb40852` (tree
-`29638fbf90691b17adef3d99931f4f8bdcf9f5ed`) includes the helper, the three
+The reviewed Toolkit reference `1abd27291bf6d2fb57171cfcba38929f61df4fe0` (tree
+`fc2318cd8c93e89d806256310125a5eaed59a201`) includes the helper, the three
 unchanged presentation patches for GPUI Fast presentation, exact output,
 LayerShell configure, host lifecycle and advisory display instance labels
 through GPUI `f837203be3caff8a9a70466ecb0fb8f4c0e8a80c`, and two separate local
@@ -55,9 +55,15 @@ scoped-frame delta observes the first visible-content submission of each role:
 only a current, accepted role's matching native surface, output binding and
 latest successfully submitted content qualify. The optional diagnostic is not
 proof of an interactive desktop and never activates input or changes a zone.
-On the same accepted Panel root, independent read-only status and global-menu
-children expose completed snapshots. Menu labels are passive text. Unplaced
-status items have no visible icons or geometry; neither source enables actions.
+On the same accepted current Panel root, status metadata and the optional
+appearance and global-menu children expose completed read-only snapshots.
+The latter two use the negotiated version-2 observation factory and explicitly
+named `watch_lawn_panel_appearance_v2` and `watch_lawn_panel_menu_v2` methods.
+The old overlay cannot compile these methods. An unsupported factory issues
+no request; terminal unavailable withdraws the child without turning it into
+an empty successful snapshot or retrying. Original source paint and menu
+labels remain passive; unplaced status items have no visible icons or geometry.
+None of these readers enables input, activation, blur or menu actions.
 The Dock may join its original window list to its scoped native v3 task
 manager. The count is exact only after a complete roster transaction pinned
 to that list. Missing factory, stale generation or a partial list cannot
@@ -151,9 +157,10 @@ overlay_files=$(git -C "$trial/toolkit" ls-tree -r HEAD -- scripts/prepare-gpui-
   patches/gpui-fast-0.1.24-accepted-readers.patch patches/gpui-fast-linux-0.1.24-accepted-readers.patch \
   patches/gpui-fast-0.1.24-scoped-frame.patch patches/gpui-fast-linux-0.1.24-scoped-frame.patch \
   patches/gpui-fast-0.1.24-panel-metadata.patch patches/gpui-fast-linux-0.1.24-panel-metadata.patch \
-  patches/gpui-fast-0.1.24-dock-task-metadata.patch patches/gpui-fast-linux-0.1.24-dock-task-metadata.patch)
+  patches/gpui-fast-0.1.24-dock-task-metadata.patch patches/gpui-fast-linux-0.1.24-dock-task-metadata.patch \
+  patches/gpui-fast-0.1.24-panel-optional-readers.patch patches/gpui-fast-linux-0.1.24-panel-optional-readers.patch)
 test "$(printf '%s\n' "$overlay_files" | sha256sum | cut -d' ' -f1)" = \
-  1dc15101ab78ddabd5fc9574aa49295e3654aa51df20492b3a060e0789ae88bb
+  ced3b1baa61904d3138cd8c6ccfe6c4bcb193d0eb3739dd7258499bc655cd888
 # The pinned helper verifies archive bytes. Independently require that the
 # canonical Shell lock selects the same upstream registry archives.
 python3 - "$trial/canonical/Cargo.lock" <<'PY'
