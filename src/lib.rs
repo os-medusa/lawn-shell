@@ -13,6 +13,18 @@ pub mod shell_app;
 #[cfg(feature = "gui")]
 pub mod shell_startup;
 
+#[cfg(all(
+    feature = "native-frame-presentation",
+    feature = "native-output-inventory"
+))]
+pub mod scoped_host;
+
+#[cfg(all(
+    feature = "native-frame-presentation",
+    feature = "native-output-inventory"
+))]
+pub mod supervised_startup;
+
 pub mod control_center;
 
 pub mod launcher;

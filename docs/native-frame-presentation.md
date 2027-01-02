@@ -15,8 +15,8 @@ Toolkit follows `main` for development; a native build must use the exact
 Toolkit commit recorded in the canonical generated or retained Shell lock,
 **not** the latest branch tip after resolution. Resolve once for a new build;
 for reproducing a previous build, restore its exact source-bound lock.
-The reviewed Toolkit reference `bf33eff07cdb82eb21795d3be291418e5d65b65c` (tree
-`320c7d27ce352d8784bd396bb35a1a9968c4e64a`) includes the helper, the three
+The reviewed Toolkit reference `41ed220be995fd63cb1de55a336fc7225eeef865` (tree
+`fc93f8a70fda274e6f2b03eec29bae7363fd7277`) includes the helper, the three
 unchanged presentation patches for GPUI Fast presentation, exact output,
 LayerShell configure, host lifecycle and advisory display instance labels
 through GPUI `f837203be3caff8a9a70466ecb0fb8f4c0e8a80c`, and two separate local
@@ -32,9 +32,13 @@ selection, fallback or credential handling changes in these local patches.
 The constructor delta holds the native root, role and extensions in a temporary
 owner until renderer construction succeeds, releases unfinished objects on
 failure, and retains the fractional-scale object until normal teardown. It does
-not change successful request/render order or enable a new startup or role path.
+not change successful request/render order. Finally, the two scoped-host patches
+observe the canonical manager only on the existing inherited renderer. They do
+not prepare roles, expose child services or grant authority. The separate inherited-startup
+patches prohibit named fallback and subsequent windowing-mode changes for the
+supervised executable without changing ordinary applications.
 The helper verifies the original 0.1.24 registry archive bytes against its own
-immutable SHA-256 constants, independently verifies all three local patch byte
+immutable SHA-256 constants, independently verifies the additional local patch byte
 checksums and applies each patch without fuzz. Both native features are required by a
 production native host; the commands below retain the existing opt-in
 feedback-only validation scope. Historical hosted evidence below applies to
@@ -64,7 +68,7 @@ canonical bundle (`Cargo.lock`, `source.sha`, `source.tree`,
 and exact lock bytes, never relabel another lock with the current source.
 Otherwise create one new lock and preserve its bundle. The
 qualified Toolkit helper/patch set below does not need a Toolkit lock. Review
-changes to all seven files before updating the immutable overlay guard. The
+changes to all eleven files before updating the immutable overlay guard. The
 additional patch checksums are
 `b844f7b5130f84909e299ce76ecb2ede7459ea2400a26873e636e493c059dbfd`
 (`gpui-fast`) and
@@ -114,9 +118,11 @@ overlay_files=$(git -C "$trial/toolkit" ls-tree -r HEAD -- scripts/prepare-gpui-
   patches/gpui-fast-0.1.24-presentation.patch patches/gpui-fast-linux-0.1.24-presentation.patch \
   patches/gpui-fast-wgpu-0.1.24-presentation.patch \
   patches/gpui-fast-0.1.24-route-observation.patch patches/gpui-fast-linux-0.1.24-route-observation.patch \
-  patches/gpui-fast-linux-0.1.24-window-init.patch)
+  patches/gpui-fast-linux-0.1.24-window-init.patch \
+  patches/gpui-fast-0.1.24-shell-host-observation.patch patches/gpui-fast-linux-0.1.24-shell-host-observation.patch \
+  patches/gpui-fast-0.1.24-inherited-startup.patch patches/gpui-fast-linux-0.1.24-inherited-startup.patch)
 test "$(printf '%s\n' "$overlay_files" | sha256sum | cut -d' ' -f1)" = \
-  4bc29de0b1c33a40784b2c9c8296a5d031592662a96bb13554ca93abf22dbc97
+  76d57418e6b776e98174d7a2a27bb45b807cb18e5e24eb099747485fdc7240ae
 # The pinned helper verifies archive bytes. Independently require that the
 # canonical Shell lock selects the same upstream registry archives.
 python3 - "$trial/canonical/Cargo.lock" <<'PY'
@@ -140,10 +146,8 @@ cd "$trial/shell"
 export CARGO_TARGET_DIR="$trial/target"
 cargo fetch --locked --target x86_64-unknown-linux-gnu
 cmp Cargo.lock "$trial/canonical/Cargo.lock"
-# Only the disposable lock changes. The new overlay adds one direct
-# gpui-fast-linux edge to the already resolved wayland-scanner package for
-# generating the read-only display-instance protocol; route observation and
-# constructor cleanup add no dependency edge. No package/version drift.
+# Only the disposable lock changes. The Linux overlay uses already-resolved
+# wayland-scanner and bitflags 2 for the generated native protocol types.
 cargo --config "$trial/overlay/patch.toml" metadata --offline --format-version=1 \
   --filter-platform x86_64-unknown-linux-gnu \
   --features native-frame-presentation,ui-tests,dbus-tests > "$trial/metadata.json"
@@ -175,7 +179,11 @@ for key in changed:
         # Qualified Wayland scanner dependency edge, using the existing node.
         deps = expected['dependencies']
         assert 'wayland-scanner' not in deps
-        expected['dependencies'] = sorted([*deps, 'wayland-scanner'])
+        bitflags = [version for name, version in old if name == 'bitflags' and version.startswith('2.')]
+        assert len(bitflags) == 1 and ('bitflags', bitflags[0]) in new
+        bitflags_edge = 'bitflags ' + bitflags[0] if sum(name == 'bitflags' for name, _ in old) > 1 else 'bitflags'
+        assert bitflags_edge not in deps
+        expected['dependencies'] = sorted([*deps, 'wayland-scanner', bitflags_edge])
     assert new[key] == expected, key
 PY
 cargo --config "$trial/overlay/patch.toml" test --locked --offline \

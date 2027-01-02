@@ -40,7 +40,7 @@ independent authoritative host contracts remain necessary. An observed
 invalidation retires the old publication; a new observation never makes
 an earlier token current again.
 
-The production executable's no-argument path remains dormant until the
-actual shared bus owner, trusted role/session host and required native
-contracts are attached. This source addition does not enable a service,
-replace legacy components or change any diagnostic command.
+The executable's native no-argument path negotiates the scoped manager on
+the supervised GPUI renderer. It does not construct a user D-Bus connection,
+attach this advisory observer, or turn its labels into role or session proof.
+The stock executable lacks this native startup path.

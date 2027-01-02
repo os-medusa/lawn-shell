@@ -44,6 +44,11 @@ pub struct CatalogUpdate {
 
 pub struct ShellModules {
     catalog: Catalog,
+    #[cfg(all(
+        feature = "native-frame-presentation",
+        feature = "native-output-inventory"
+    ))]
+    scoped_host: crate::scoped_host::Host,
     #[cfg(feature = "native-output-inventory")]
     native_geometry: crate::display_geometry::native::NativeGeometry,
     #[cfg(feature = "native-output-inventory")]
@@ -95,6 +100,11 @@ impl ShellModules {
         let _ = cx;
         Self {
             catalog: Catalog::default(),
+            #[cfg(all(
+                feature = "native-frame-presentation",
+                feature = "native-output-inventory"
+            ))]
+            scoped_host: crate::scoped_host::Host::install(cx),
             #[cfg(feature = "native-output-inventory")]
             native_geometry: crate::display_geometry::native::NativeGeometry::default(),
             #[cfg(feature = "native-output-inventory")]
@@ -102,6 +112,8 @@ impl ShellModules {
                 if app.has_global::<ShellModules>() {
                     let modules = app.global_mut::<ShellModules>();
                     modules.native_geometry.retire();
+                    #[cfg(feature = "native-frame-presentation")]
+                    modules.scoped_host.retire();
                     #[cfg(feature = "dbus")]
                     modules.retire_panel_tray();
                 }
@@ -157,6 +169,31 @@ impl ShellModules {
     #[cfg(feature = "native-output-inventory")]
     pub fn native_geometry_mut(&mut self) -> &mut crate::display_geometry::native::NativeGeometry {
         &mut self.native_geometry
+    }
+
+    /// Read the current revision on this App's original renderer. Await its
+    /// invalidation for native changes, then read again. Recheck here before
+    /// use, including after awaits: a retained revision does not keep the
+    /// Shell host alive. No role, input, presentation or readiness follows.
+    #[cfg(all(
+        feature = "native-frame-presentation",
+        feature = "native-output-inventory"
+    ))]
+    pub fn scoped_host_observation(
+        cx: &App,
+    ) -> Result<gpui::LawnShellHostObservation, crate::scoped_host::ObservationError> {
+        cx.try_global::<Self>()
+            .ok_or(crate::scoped_host::ObservationError::Unavailable)?
+            .scoped_host
+            .read(cx)
+    }
+
+    #[cfg(all(
+        feature = "native-frame-presentation",
+        feature = "native-output-inventory"
+    ))]
+    pub(crate) fn retire_scoped_host(&self) {
+        self.scoped_host.retire();
     }
 
     pub fn catalog(&self) -> &Catalog {

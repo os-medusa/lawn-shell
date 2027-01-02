@@ -6,7 +6,7 @@ use std::{ffi::OsString, process::ExitCode};
 enum Command {
     Help,
     Version,
-    Dormant,
+    Start,
     #[cfg(feature = "gui")]
     Preview,
     Invalid,
@@ -18,7 +18,7 @@ enum Command {
 
 fn command(args: &[OsString]) -> Command {
     match args {
-        [] => Command::Dormant,
+        [] => Command::Start,
         #[cfg(feature = "gui")]
         [flag] if flag == "--preview" => Command::Preview,
         [flag] if flag == "--help" || flag == "-h" => Command::Help,
@@ -41,7 +41,7 @@ fn main() -> ExitCode {
                 "--help | --version"
             };
             println!(
-                "Lawn Shell\n\nUsage: lawn-shell [{options}]\n\nInternal modules: notifications, OSD, Control Center, launcher, clipboard history, screenshot UI, Dock, Panel.\nLive runtime is disabled until verified session, native presentation and external service ownership contracts are available."
+                "Lawn Shell\n\nUsage: lawn-shell [{options}]\n\nInternal modules: notifications, OSD, Control Center, launcher, clipboard history, screenshot UI, Dock, Panel.\nNative startup requires a compositor-supervised session. --preview does not start the desktop."
             );
             #[cfg(feature = "gui")]
             println!(
@@ -61,8 +61,20 @@ fn main() -> ExitCode {
             println!("lawn-shell {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
         }
-        Command::Dormant => {
-            eprintln!("Lawn Shell live runtime is not enabled; no service name was acquired.")
+        Command::Start => {
+            #[cfg(all(
+                feature = "native-frame-presentation",
+                feature = "native-output-inventory"
+            ))]
+            match lawn_shell::supervised_startup::run() {
+                Ok(()) => return ExitCode::SUCCESS,
+                Err(error) => eprintln!("Lawn Shell: {error}."),
+            }
+            #[cfg(not(all(
+                feature = "native-frame-presentation",
+                feature = "native-output-inventory"
+            )))]
+            eprintln!("Lawn Shell: this build lacks native Shell host support.");
         }
         #[cfg(feature = "gui")]
         Command::Preview => match lawn_shell::preview::run() {
@@ -91,7 +103,7 @@ mod tests {
     use super::*;
     #[test]
     fn preview_is_only_an_explicit_single_option() {
-        assert_eq!(command(&[]), Command::Dormant);
+        assert_eq!(command(&[]), Command::Start);
         assert_eq!(
             command(&["--preview".into(), "--version".into()]),
             Command::Invalid
@@ -104,7 +116,7 @@ mod tests {
 
     #[test]
     fn smoke_never_overrides_default_or_accepts_incomplete_or_mixed_options() {
-        assert_eq!(command(&[]), Command::Dormant);
+        assert_eq!(command(&[]), Command::Start);
         for args in [
             vec!["--isolated-content-smoke"],
             vec!["--help", "--isolated-content-smoke"],
@@ -124,7 +136,7 @@ mod tests {
 
     #[test]
     fn clock_smoke_is_explicit_and_never_mixed_with_other_commands() {
-        assert_eq!(command(&[]), Command::Dormant);
+        assert_eq!(command(&[]), Command::Start);
         for args in [
             vec!["--isolated-clock-smoke"],
             vec!["--help", "--isolated-clock-smoke"],

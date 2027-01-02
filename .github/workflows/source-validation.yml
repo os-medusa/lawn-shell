@@ -266,7 +266,7 @@ jobs:
           grep -F 'Compiling lawn-shell v0.1.0' "$scratch/cli-build.log"
           test -x "$binary"
 
-          # The executable is still intentionally dormant. Smoke only its
+          # This stock executable has no native host support. Smoke only its
           # synchronous CLI contract, not a running shell or service.
           export XDG_RUNTIME_DIR="$scratch/cli-runtime"
           mkdir -m 700 "$XDG_RUNTIME_DIR"
@@ -275,11 +275,12 @@ jobs:
           export DBUS_SYSTEM_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/no-system-bus"
           printf '%s\n' \
             'Lawn Shell' '' \
-            'Usage: lawn-shell [--help | --version]' '' \
+            'Usage: lawn-shell [--help | --version | --preview]' '' \
             'Internal modules: notifications, OSD, Control Center, launcher, clipboard history, screenshot UI, Dock, Panel.' \
-            'Live runtime is disabled until verified session, native presentation and external service ownership contracts are available.' > "$scratch/help-expected"
+            'Native startup requires a compositor-supervised session. --preview does not start the desktop.' \
+            '--preview  Open a regular application window (Panel clock only, not a desktop session).' > "$scratch/help-expected"
           printf '%s\n' 'lawn-shell 0.1.0' > "$scratch/version-expected"
-          printf '%s\n' 'Lawn Shell live runtime is not enabled; no service name was acquired.' > "$scratch/empty-expected"
+          printf '%s\n' 'Lawn Shell: this build lacks native Shell host support.' > "$scratch/empty-expected"
           printf '%s\n' 'Unknown options; see --help.' > "$scratch/unknown-expected"
           for flag in --help -h; do
             timeout -k 2s 10s "$binary" "$flag" > "$scratch/cli-out" 2> "$scratch/cli-err"
@@ -305,7 +306,7 @@ jobs:
           check_refusal "$scratch/unknown-expected" --unknown
           check_refusal "$scratch/unknown-expected" --help --version
           test -z "$(find "$XDG_RUNTIME_DIR" -mindepth 1 -print -quit)"
-          echo 'Default-feature executable CLI contract: PASS (dormant, no live session)'
+          echo 'Default-feature executable CLI contract: PASS (stock build, no live session)'
           cmp "$lock_artifact/Cargo.lock" Cargo.lock
           (cd "$lock_artifact" && sha256sum -c Cargo.lock.sha256)
           git diff --exit-code -- Cargo.toml

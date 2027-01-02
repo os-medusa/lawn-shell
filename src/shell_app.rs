@@ -15,6 +15,7 @@ pub enum HostError {
     MissingRuntimeDirectory,
     InvalidRelativeDisplay,
     InheritedLaunchState,
+    MissingInheritedTransport,
     AlreadyInstalled,
 }
 impl std::fmt::Display for HostError {
@@ -29,6 +30,9 @@ impl std::fmt::Display for HostError {
             }
             Self::InheritedLaunchState => {
                 "Inherited Wayland socket or activation token requires a verified launch adapter"
+            }
+            Self::MissingInheritedTransport => {
+                "GPUI did not receive a usable inherited Wayland transport"
             }
             Self::AlreadyInstalled => "The shared Lawn Shell UI is already initialized",
         })
@@ -157,6 +161,8 @@ pub(crate) fn fail_host<E>(cx: &mut App, result: &RefCell<Option<E>>, error: E) 
     if cx.has_global::<ShellModules>() {
         let modules = cx.global_mut::<ShellModules>();
         modules.native_geometry_mut().retire();
+        #[cfg(feature = "native-frame-presentation")]
+        modules.retire_scoped_host();
         #[cfg(feature = "dbus")]
         modules.retire_panel_tray();
     }
@@ -173,11 +179,30 @@ pub(crate) fn run_host<E: From<HostError> + 'static>(
     error: Rc<RefCell<Option<E>>>,
     on_started: impl FnOnce(&mut App) -> Result<(), E> + 'static,
 ) -> Result<(), E> {
+    run_host_route(HostRoute::Ordinary, request, layout, error, on_started)
+}
+
+pub(crate) enum HostRoute {
+    Ordinary,
+    #[cfg(all(
+        feature = "native-frame-presentation",
+        feature = "native-output-inventory"
+    ))]
+    InheritedOnly,
+}
+
+pub(crate) fn run_host_route<E: From<HostError> + 'static>(
+    route: HostRoute,
+    request: WindowingRequest,
+    layout: StartupLayout,
+    error: Rc<RefCell<Option<E>>>,
+    on_started: impl FnOnce(&mut App) -> Result<(), E> + 'static,
+) -> Result<(), E> {
     let host = gpui_platform::linux(WindowingModes::WAYLAND)
         .with_windowing(request)
         .with_quit_mode(QuitMode::Explicit);
     let result = error.clone();
-    host.run(move |cx| {
+    let started = move |cx: &mut App| {
         if let Err(failure) = install_with_launcher_layout(cx, layout) {
             *result.borrow_mut() = Some(failure.into());
             cx.quit();
@@ -186,7 +211,17 @@ pub(crate) fn run_host<E: From<HostError> + 'static>(
         if let Err(failure) = on_started(cx) {
             fail_host(cx, &result, failure);
         }
-    });
+    };
+    match route {
+        HostRoute::Ordinary => host.run(started),
+        #[cfg(all(
+            feature = "native-frame-presentation",
+            feature = "native-output-inventory"
+        ))]
+        HostRoute::InheritedOnly => host
+            .run_on_inherited_wayland(started)
+            .map_err(|_| HostError::MissingInheritedTransport)?,
+    }
     let failure = error.borrow_mut().take();
     failure.map_or(Ok(()), Err)
 }

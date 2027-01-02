@@ -29,6 +29,11 @@ pub enum StartupError {
     InvalidCatalog(io::Error),
     LauncherLayout(io::Error),
     CatalogAttachment(io::Error),
+    SupervisedLaunchRequired,
+    NativeHostInactive,
+    NativeHostRetired,
+    NativeHostTimedOut,
+    NativeRolesUnavailable,
     NativeConnectionUnavailable,
     NativeContractUnavailable,
 }
@@ -47,8 +52,13 @@ impl std::fmt::Display for StartupError {
             Self::InvalidCatalog(_) => f.write_str("invalid application catalog inputs"),
             Self::LauncherLayout(_) => f.write_str("could not read the existing launcher layout"),
             Self::CatalogAttachment(_) => f.write_str("could not attach the application catalog"),
+            Self::SupervisedLaunchRequired => f.write_str("start Lawn Shell through the compositor; no supervised render connection was supplied"),
+            Self::NativeHostInactive => f.write_str("the compositor reports the Shell host is inactive"),
+            Self::NativeHostRetired => f.write_str("the original Shell host or render connection was retired"),
+            Self::NativeHostTimedOut => f.write_str("the compositor did not report a Shell host state before the startup deadline"),
+            Self::NativeRolesUnavailable => f.write_str("Shell host observed, but scoped Dock and Panel surface setup is not available"),
             Self::NativeConnectionUnavailable => {
-                f.write_str("named Wayland connection unavailable")
+                f.write_str("required Wayland render connection unavailable")
             }
             Self::NativeContractUnavailable => {
                 f.write_str("required live Shell host contract unavailable")

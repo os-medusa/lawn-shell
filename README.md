@@ -97,14 +97,15 @@ both features with the exact pinned overlays.
 The ordinary GUI build also supports `./target/debug/lawn-shell --preview`
 on an existing Wayland desktop. This regular application window presents
 the live Panel clock without owning a Panel role or desktop service.
-Normal startup remains disabled until the presentation authority contract
-and native UI lifecycle are verified. One explicit
-[application catalog owner](docs/application-catalog-integration.md) can be
-attached by that host; dormant installation still starts no scanner. The
-production preflight and shared App/layout/error transaction are available
-through `shell_startup::ProductionStartup`. The real same-connection lifecycle
-and role host must still be connected to the normal executable entrypoint;
-preflight or callback registration alone are not ready-state evidence.
+The stock executable cannot start a desktop session. With both native features,
+no arguments start a supervised host handshake on GPUI's existing Wayland
+connection. If GPUI did not capture an inherited transport, startup fails before
+opening any named display; later windowing-mode changes are disabled for this host. The manager
+must report state on that same renderer; absent, inactive or retired hosts
+fail closed. Even a current host does not yet supply the scoped Dock and Panel
+surfaces needed to run the desktop. No service is acquired and existing
+components remain in use. The named-Wayland `ProductionStartup` API and the
+explicit preview are separate from this handshake.
 
 The isolated tests cover model lifecycle, D-Bus wire behavior, serial service
 cancellation and failure, legacy history/settings, installed application
