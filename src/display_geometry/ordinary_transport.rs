@@ -80,6 +80,25 @@ impl ReadError {
     }
 }
 
+/// Highest actual geometry revision seen on this transport, across reads,
+/// hints and cancelled qualification attempts. A floor is never a mapping.
+#[derive(Default)]
+struct RevisionFloor(u64);
+impl RevisionFloor {
+    fn hint(&mut self, change: Change) {
+        if let Change::Geometry(Invalidation::GeometryRevision(rev)) = change {
+            self.0 = self.0.max(rev);
+        }
+    }
+    fn admit(&mut self, rev: u64) -> bool {
+        if rev == 0 || rev < self.0 {
+            return false;
+        }
+        self.0 = rev;
+        true
+    }
+}
+
 /// One transport per independently verified association. Its caller owns
 /// the existing NativeGeometry gate and the task that observes this
 /// transport throughout the lifetime of any mapping. A dropped task or
@@ -93,6 +112,7 @@ pub struct GeometryTransport {
     // Actual changes consumed while settling the first owner check. They
     // still reach the same caller gate before its first accepted read.
     setup_pending: VecDeque<Change>,
+    floor: RevisionFloor,
     retired: bool,
 }
 
@@ -182,6 +202,21 @@ async fn race<T>(
 }
 
 impl GeometryTransport {
+    #[cfg(all(
+        feature = "native-frame-presentation",
+        feature = "native-output-inventory"
+    ))]
+    pub(super) fn admit_scoped_revision(&mut self, revision: u64) -> bool {
+        !self.retired && self.floor.admit(revision)
+    }
+    #[cfg(all(
+        feature = "native-frame-presentation",
+        feature = "native-output-inventory"
+    ))]
+    pub(super) fn floor(&self) -> u64 {
+        self.floor.0
+    }
+
     fn drain_owner_setup(&mut self, cx: &mut Context<'_>) -> zbus::Result<bool> {
         if self.connection.is_closed() {
             return Err(zbus::Error::Failure("geometry transport retired".into()));
@@ -196,6 +231,7 @@ impl GeometryTransport {
                     None => true,
                     Some(Change::Retired) => false,
                     Some(change) if self.setup_pending.len() < 32 => {
+                        self.floor.hint(change);
                         self.setup_pending.push_back(change);
                         true
                     }
@@ -261,6 +297,7 @@ impl GeometryTransport {
             owners,
             hints,
             setup_pending: VecDeque::new(),
+            floor: Default::default(),
             retired: false,
         };
         // Keep both bounded streams polled during the actual owner check.
@@ -317,7 +354,9 @@ impl GeometryTransport {
         if let Some(change) = self.setup_pending.pop_front() {
             return change;
         }
-        self.next_change().await
+        let change = self.next_change().await;
+        self.floor.hint(change);
+        change
     }
 
     async fn next_change(&mut self) -> Change {
@@ -414,7 +453,14 @@ impl GeometryTransport {
         let connection = self.connection.clone();
         let owner = self.owner.clone();
         match self.observe(read_wire(&connection, &owner)).await {
-            Observation::Complete(WireRead::Received(value)) => Observation::Complete(value),
+            Observation::Complete(WireRead::Received(value)) => {
+                if let Ok(read) = &value
+                    && read.validate()
+                {
+                    self.floor.admit(read.revision);
+                }
+                Observation::Complete(value)
+            }
             Observation::Complete(WireRead::OwnerLost) => {
                 self.retired = true;
                 Observation::Invalidated(Change::Retired)

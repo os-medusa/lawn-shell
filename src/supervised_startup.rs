@@ -145,6 +145,15 @@ async fn refresh(
 > {
     // Repeated, explicitly observed changes may coalesce, but cannot loop
     // indefinitely or create concurrent children. The outer deadline covers all attempts.
+    enum Wake {
+        Bus(Change),
+        Child(Result<gpui::LawnGeometryObservation, StartupError>),
+    }
+    use crate::display_geometry::{
+        ordinary_transport::Observation,
+        supervised::{Demand, admit_observed_revision, renewed_demand, source_floor},
+    };
+    let mut last_seen = original.geometry_revision;
     for attempt in 0..4 {
         if attempt > 0 {
             async_io::Timer::after(Duration::from_millis(32)).await;
@@ -152,26 +161,54 @@ async fn refresh(
         let watch = cx
             .update(|app| app.watch_lawn_geometry(host))
             .ok_or(StartupError::SupervisedPublisherUnavailable)?;
-        let receipt = or(
-            async {
-                match transport.changed().await {
-                    Change::Geometry(_) => Err(StartupError::SupervisedGeometryChanged),
-                    _ => Err(StartupError::SupervisedPublisherUnavailable),
+        let receipt = match or(async { Wake::Bus(transport.changed().await) }, async {
+            Wake::Child(publisher(&watch).await)
+        })
+        .await
+        {
+            Wake::Bus(Change::Geometry(_)) => continue,
+            Wake::Bus(_) => return Err(StartupError::SupervisedPublisherUnavailable),
+            Wake::Child(Ok(receipt)) => receipt,
+            Wake::Child(Err(_)) => {
+                // A one-shot child can withdraw while the display owner is
+                // applying a new layout. Never follow a replacement host/bus.
+                drop(watch);
+                if host.status() != Some(LawnShellHostStatus::Current) {
+                    return Err(StartupError::NativeHostRetired);
                 }
-            },
-            publisher(&watch),
-        )
-        .await;
-        let receipt = match receipt {
-            Err(StartupError::SupervisedGeometryChanged) => continue,
-            other => other?,
+                match transport.read().await {
+                    Observation::Complete(Ok(read)) if read.revision >= source_floor(transport) => {
+                        match renewed_demand(&read, last_seen, &prior.labels, original) {
+                            Demand::Observe(revision) => {
+                                last_seen = revision;
+                                continue;
+                            }
+                            Demand::Wait => {
+                                last_seen = last_seen.max(read.revision);
+                                if matches!(transport.changed().await, Change::Geometry(_)) {
+                                    continue;
+                                }
+                            }
+                            Demand::Terminal => {}
+                        }
+                    }
+                    Observation::Invalidated(Change::Geometry(_)) => continue,
+                    _ => {}
+                }
+                return Err(StartupError::SupervisedPublisherUnavailable);
+            }
         };
         let Some(gpui::LawnGeometryState::Published(next)) = receipt.state() else {
             return Err(StartupError::SupervisedPublisherUnavailable);
         };
-        if receipt.host() != host || !same_session_targets(original, next) {
+        if receipt.host() != host
+            || next.geometry_revision < last_seen
+            || !same_session_targets(original, next)
+            || !admit_observed_revision(transport, next.geometry_revision)
+        {
             return Err(StartupError::SupervisedPublisherUnavailable);
         }
+        last_seen = last_seen.max(next.geometry_revision);
         let scope =
             fresh_scope(Some(prior.scope)).ok_or(StartupError::SupervisedMappingUnavailable)?;
         let result = or(
@@ -183,7 +220,11 @@ async fn refresh(
         )
         .await;
         match result {
-            Ok(q) if prior.panel.same_binding(&q.panel) && prior.dock.same_binding(&q.dock) => {
+            Ok(q)
+                if prior.labels == q.labels
+                    && prior.panel.same_binding(&q.panel)
+                    && prior.dock.same_binding(&q.dock) =>
+            {
                 return Ok((watch, receipt, q));
             }
             Err(StartupError::SupervisedGeometryChanged) => revoke(scope, cx),

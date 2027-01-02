@@ -71,6 +71,8 @@ struct Root {
     read_started: bool,
     facts: Option<Facts>,
     reader: Option<Task<()>>,
+    first_frame_observed: bool,
+    frame: Option<Task<()>>,
 }
 impl Root {
     fn role(&self, window: &Window, cx: &App) -> Option<Role> {
@@ -115,6 +117,37 @@ fn observed_count(rows: &[gpui::LawnObservedToplevel]) -> Option<String> {
     (!rows.is_empty()).then(|| format!("{}+", rows.len()))
 }
 impl Root {
+    /// One diagnostic per root, only after *this* content reached its
+    /// compositor-selected native output. No ready signal, input or strut.
+    fn observe_frame(&mut self, role: &Role, window: &mut Window, cx: &mut Context<Self>) {
+        if self.first_frame_observed || !self.target.facts_current() || !self.target.promoted(role)
+        {
+            return;
+        }
+        let Ok(receipt) = window.lawn_role_frame_presentation(role) else {
+            return;
+        };
+        let expected = role.clone();
+        self.frame = Some(cx.spawn(async move |weak, cx| {
+            let Some(content) = receipt.await else { return };
+            let _ = weak.update(cx, |root, _| {
+                if !root.first_frame_observed
+                    && root.target.facts_current()
+                    && root.target.promoted(&expected)
+                    && content.role() == Some(&expected)
+                {
+                    root.first_frame_observed = true;
+                    let component = match root.component {
+                        Component::Panel => "Panel",
+                        Component::Dock { .. } => "Dock",
+                    };
+                    eprintln!(
+                        "Lawn Shell: first {component} frame presented on its assigned output."
+                    );
+                }
+            });
+        }));
+    }
     fn start_reader(&mut self, role: &Role, window: &Window, cx: &mut Context<Self>) {
         if self.read_started || !self.target.promoted(role) {
             return;
@@ -258,7 +291,7 @@ impl Render for Root {
         };
         self.start_reader(&role, window, cx);
         let facts = self.facts.as_ref().filter(|_| self.target.facts_current());
-        match &mut self.body {
+        let view = match &mut self.body {
             Contents::Panel(live) => {
                 let live = live.get_or_insert_with(|| clock(cx));
                 let paint = match facts {
@@ -274,7 +307,6 @@ impl Render for Root {
                     .read(cx)
                     .presentation()
                     .and_then(|value| passive_clock_paint(value, paint, window, cx))
-                    .unwrap_or_else(div)
             }
             Contents::Dock(settings, _subscription) => {
                 let Component::Dock { metrics, .. } = self.component else {
@@ -294,8 +326,14 @@ impl Render for Root {
                         .and_then(|gpui::LawnDockListState::Observed(rows)| observed_count(rows)),
                     _ => None,
                 };
-                strip(settings, metrics, snapshot, observed, window, cx)
+                Some(strip(settings, metrics, snapshot, observed, window, cx))
             }
+        };
+        if let Some(view) = view {
+            self.observe_frame(&role, window, cx);
+            view
+        } else {
+            div()
         }
     }
 }
@@ -369,6 +407,8 @@ pub(crate) fn open(panel: Target, dock: Target, cx: &mut App) -> Task<gpui::Resu
                         read_started: false,
                         facts: None,
                         reader: None,
+                        first_frame_observed: false,
+                        frame: None,
                     })
                 })
             })
@@ -387,6 +427,8 @@ pub(crate) fn open(panel: Target, dock: Target, cx: &mut App) -> Task<gpui::Resu
                             read_started: false,
                             facts: None,
                             reader: None,
+                            first_frame_observed: false,
+                            frame: None,
                         }
                     })
                 })

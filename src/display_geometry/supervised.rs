@@ -15,6 +15,7 @@ use zbus::{Connection, names::OwnedUniqueName};
 
 pub(crate) struct Qualified {
     pub(crate) scope: Scope,
+    pub(crate) labels: (String, String),
     pub(crate) panel: Target,
     pub(crate) dock: Target,
 }
@@ -48,6 +49,53 @@ fn settled(r: &GeometryRead, p: &LawnGeometryPublication) -> bool {
         && r.outputs
             .iter()
             .any(|o| o.incarnation == p.panel_incarnation)
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(crate) enum Demand {
+    Wait,
+    Observe(u64),
+    Terminal,
+}
+
+/// Read-only demand to re-open the companion that just withdrew. It never
+/// authorizes a target or replaces either G1 or G2 of the next transaction.
+pub(crate) fn renewed_demand(
+    read: &GeometryRead,
+    last_seen: u64,
+    labels: &(String, String),
+    p: &LawnGeometryPublication,
+) -> Demand {
+    if !read.validate() || read.revision < last_seen {
+        return Demand::Terminal;
+    }
+    if !read.available {
+        return Demand::Wait;
+    }
+    if (&read.instance, &read.seat) != (&labels.0, &labels.1)
+        || !read
+            .outputs
+            .iter()
+            .any(|o| o.primary && o.incarnation == p.dock_incarnation)
+        || !read
+            .outputs
+            .iter()
+            .any(|o| o.incarnation == p.panel_incarnation)
+    {
+        return Demand::Terminal;
+    }
+    if read.revision > last_seen {
+        Demand::Observe(read.revision)
+    } else {
+        Demand::Wait
+    }
+}
+
+pub(crate) fn admit_observed_revision(transport: &mut GeometryTransport, revision: u64) -> bool {
+    transport.admit_scoped_revision(revision)
+}
+pub(crate) fn source_floor(transport: &GeometryTransport) -> u64 {
+    transport.floor()
 }
 
 fn lifecycle_matches(r: &lifecycle::Read, observation: &LawnGeometryObservation, cx: &App) -> bool {
@@ -117,6 +165,9 @@ pub(crate) async fn qualify(
     let Some(LawnGeometryState::Published(p)) = receipt.state() else {
         return Err(unavailable());
     };
+    if !transport.admit_scoped_revision(p.geometry_revision) {
+        return Err(unavailable());
+    }
     let first_lifecycle = received(transport.lifecycle().await)?.ok_or_else(unavailable)?;
     let first = cx
         .update(|app| {
@@ -143,7 +194,10 @@ pub(crate) async fn qualify(
         .ok_or_else(unavailable)?;
     let result = async {
         let g1 = received(transport.read().await)?.map_err(|_| unavailable())?;
-        if !settled(&g1, p) {
+        if g1.revision > p.geometry_revision && g1.validate() {
+            return Err(StartupError::SupervisedGeometryChanged);
+        }
+        if g1.revision < transport.floor() || !settled(&g1, p) {
             return Err(unavailable());
         }
         let barrier = complete(cx.update_global::<ShellModules, _>(|m, app| {
@@ -155,7 +209,10 @@ pub(crate) async fn qualify(
             m.native_geometry_mut().finish_roundtrip(stamp, 2, app)
         }))?;
         let g2 = received(transport.read().await)?.map_err(|_| unavailable())?;
-        if !settled(&g2, p) {
+        if g2.revision > p.geometry_revision && g2.validate() {
+            return Err(StartupError::SupervisedGeometryChanged);
+        }
+        if g2.revision < transport.floor() || !settled(&g2, p) {
             return Err(unavailable());
         }
         let mapping = complete(cx.update_global::<ShellModules, _>(|m, app| {
@@ -177,7 +234,12 @@ pub(crate) async fn qualify(
     }
     .await;
     match result {
-        Ok((panel, dock)) => Ok(Qualified { scope, panel, dock }),
+        Ok((panel, dock)) => Ok(Qualified {
+            scope,
+            panel,
+            dock,
+            labels: (first_lifecycle.instance, first_lifecycle.seat),
+        }),
         Err(e) => {
             cx.update_global::<ShellModules, _>(|m, _| m.native_geometry_mut().revoke(scope));
             Err(e)
@@ -256,6 +318,30 @@ mod tests {
                 ..p
             }
         ));
+    }
+    #[test]
+    fn withdrawn_child_cannot_retry_without_a_new_current_geometry_fact() {
+        let mut g = geometry();
+        let p = published();
+        let labels = (g.instance.clone(), g.seat.clone());
+        assert_eq!(renewed_demand(&g, 8, &labels, &p), Demand::Wait);
+        g.revision = 9;
+        assert_eq!(renewed_demand(&g, 8, &labels, &p), Demand::Observe(9));
+        assert_eq!(renewed_demand(&g, 9, &labels, &p), Demand::Wait);
+        assert_eq!(renewed_demand(&g, 10, &labels, &p), Demand::Terminal);
+        assert_eq!(
+            renewed_demand(&g, 8, &("other".into(), labels.1.clone()), &p),
+            Demand::Terminal
+        );
+        g.outputs[0].incarnation = 32;
+        assert_eq!(renewed_demand(&g, 8, &labels, &p), Demand::Terminal);
+        g.available = false;
+        g.outputs.clear();
+        g.instance.clear();
+        g.seat.clear();
+        g.topology = 0;
+        g.applied = 0;
+        assert_eq!(renewed_demand(&g, 8, &labels, &p), Demand::Wait);
     }
     #[test]
     fn newer_revision_even_with_identical_rows_is_not_the_offered_snapshot() {

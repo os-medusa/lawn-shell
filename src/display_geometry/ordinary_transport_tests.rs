@@ -244,3 +244,23 @@ fn canceled_barrier_with_old_hint_cannot_leave_pending_ticket_live() {
     assert!(gate.begin_read(scope, 3).is_none());
     assert!(!gate.bind(scope));
 }
+
+#[test]
+fn newer_hints_and_interrupted_candidates_remain_a_floor_not_a_geometry_receipt() {
+    use super::{Change, RevisionFloor};
+    use crate::display_geometry::wire::Invalidation;
+    let mut floor = RevisionFloor::default();
+    assert!(floor.admit(8));
+    floor.hint(Change::Geometry(Invalidation::GeometryRevision(11)));
+    floor.hint(Change::Geometry(Invalidation::GeometryRevision(9)));
+    assert!(!floor.admit(10));
+    assert_eq!(floor.0, 11);
+    floor.hint(Change::Geometry(Invalidation::StateChanged {
+        topology: 90,
+        applied: 80,
+    }));
+    assert_eq!(floor.0, 11);
+    assert!(floor.admit(12)); // publication accepted, following barrier interrupted
+    assert!(!floor.admit(11));
+    assert!(floor.admit(12));
+}
