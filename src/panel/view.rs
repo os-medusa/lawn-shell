@@ -5,7 +5,8 @@ use super::clock::ClockPresentation;
 use super::model::{HEIGHT, Intent, Menu, Operation, Projection, Stamp};
 use gpui::{
     AnyElement, App, Bounds, DisplayId, Div, InteractiveElement, IntoElement, ParentElement,
-    Styled, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div,
+    StatefulInteractiveElement, Styled, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowKind, WindowOptions, div,
     layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions},
     point, px, size,
 };
@@ -29,30 +30,55 @@ fn strip_surface(cx: &App) -> Div {
 /// Read-only clock contents on the shared panel chrome. No action, host
 /// role, exclusive reservation, or input is installed by this view builder.
 pub fn passive_clock_strip(clock: &ClockPresentation, window: &Window, cx: &App) -> Option<Div> {
-    passive_clock_paint(clock, None, window, cx)
+    passive_panel_sources(clock.text(), None, PanelLabels::default(), window, cx)
 }
 
-/// Colors come from a complete scoped replacement; unset uses the ordinary
-/// Toolkit theme. The compositor still owns wallpaper, blur and composition.
-pub(crate) fn passive_clock_paint(
-    clock: &ClockPresentation,
+#[derive(Default, Clone, Copy)]
+pub(crate) struct PanelLabels<'a> {
+    pub title: &'a str,
+    pub tops: &'a [String],
+    pub unplaced_status: Option<usize>,
+}
+impl PanelLabels<'_> {
+    fn visible_tops(&self) -> impl Iterator<Item = String> {
+        self.tops
+            .iter()
+            .map(|label| plain_label(label))
+            .filter(|label| !label.trim().is_empty())
+            .take(4)
+    }
+    pub(crate) fn has_visible_content(&self, clock: Option<&str>) -> bool {
+        clock.is_some_and(|text| !text.trim().is_empty())
+            || !self.title.trim().is_empty()
+            || self.visible_tops().next().is_some()
+    }
+}
+pub(crate) fn passive_panel_sources(
+    clock: Option<&str>,
     paint: Option<ClockPaint>,
+    labels: PanelLabels<'_>,
     window: &Window,
     cx: &App,
 ) -> Option<Div> {
     use lawn_toolkit::ui::geometry::Color;
-    let mut label = Label::new(clock.text()?);
+    let foreground = paint
+        .as_ref()
+        .map(|p| Color::rgb(if p.light_contents { 0xffffff } else { 0x000000 }));
+    let make_label = |value: &str| {
+        let mut label = Label::new(value);
+        if let Some(color) = foreground {
+            label.set_color(Some(color.into()));
+        }
+        label.element(window, cx)
+    };
+    if !labels.has_visible_content(clock) {
+        // Unplaced status metadata and a blank clock are not visible root content.
+        return None;
+    }
+    let clock = clock.filter(|s| !s.trim().is_empty()).map(make_label);
     let mut strip = strip_surface(cx).relative();
     if let Some(paint) = paint {
         strip = strip.bg(gpui::Rgba::from(Color::from_argb(paint.fill)));
-        label.set_color(Some(
-            Color::rgb(if paint.light_contents {
-                0xffffff
-            } else {
-                0x000000
-            })
-            .into(),
-        ));
         if let Some(top) = paint.gradient {
             let top = Color::from_argb(top);
             strip = strip.child(div().absolute().size_full().bg(gpui::linear_gradient(
@@ -62,21 +88,67 @@ pub(crate) fn passive_clock_paint(
             )));
         }
     }
-    Some(
-        strip
-            .justify_end()
-            .debug_selector(|| "passive-panel-strip".into())
-            .child(
-                div()
-                    .h_full()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .px(px(ITEM_PAD))
-                    .debug_selector(|| "passive-panel-clock".into())
-                    .child(label.element(window, cx)),
-            ),
-    )
+    let mut left = div()
+        .min_w_0()
+        .flex_1()
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .gap(px(ITEM_PAD));
+    if !labels.title.trim().is_empty() {
+        left = left.child(
+            div()
+                .max_w(px(240.))
+                .overflow_hidden()
+                .pl(px(ITEM_PAD))
+                .child(make_label(labels.title)),
+        );
+    }
+    // Plain display, not buttons: no open, activate, proxy invocation or popup.
+    for text in labels.visible_tops() {
+        left = left.child(
+            div()
+                .flex_none()
+                .max_w(px(160.))
+                .overflow_hidden()
+                .child(make_label(&text)),
+        );
+    }
+    let clock = clock.map(|clock| {
+        div()
+            .id("panel-clock")
+            .role(gpui::Role::Group)
+            .aria_label("Clock")
+            .h_full()
+            .flex_none()
+            .flex()
+            .items_center()
+            .px(px(ITEM_PAD))
+            .debug_selector(|| "passive-panel-clock".into())
+            .child(clock)
+    });
+    // Unplaced native surfaces are not tray icons. Report complete metadata
+    // only to accessibility clients; never invent a visible item or rectangle.
+    let strip = strip.debug_selector(|| "passive-panel-strip".into());
+    if labels.title.is_empty() && labels.tops.is_empty() && labels.unplaced_status.is_none() {
+        return Some(strip.justify_end().child(clock?));
+    }
+    let group = div()
+        .id("panel-contents")
+        .role(gpui::Role::Group)
+        .aria_label("Panel")
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_between()
+        .child(left)
+        .children(clock);
+    let group = if let Some(count) = labels.unplaced_status {
+        group.aria_description(format!("Unplaced native status items: {count}"))
+    } else {
+        group
+    };
+    Some(strip.child(group))
 }
 pub(crate) struct ClockPaint {
     pub fill: u32,

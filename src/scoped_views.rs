@@ -12,7 +12,7 @@ use crate::{
     panel::{
         clock::ClockPreferences,
         live_clock::{ClockZone, LiveClockConfig, LivePanelClock},
-        view::{ClockPaint, passive_clock_paint},
+        view::{ClockPaint, PanelLabels, passive_panel_sources},
     },
     scoped_roots::{Component, Target},
     shell_modules::ShellModules,
@@ -69,8 +69,8 @@ struct Root {
     component: Component,
     body: Contents,
     read_started: bool,
-    facts: Option<Facts>,
-    reader: Option<Task<()>>,
+    facts: [Option<Facts>; 3],
+    readers: Vec<Task<()>>,
     first_frame_observed: bool,
     frame: Option<Task<()>>,
 }
@@ -83,17 +83,23 @@ impl Root {
 enum Watch {
     Panel(gpui::LawnPanelAppearanceWatch),
     Dock(gpui::LawnDockListWatch),
+    Status(gpui::LawnPanelStatusWatch),
+    Menu(gpui::LawnPanelMenuWatch),
 }
 #[derive(Clone)]
 enum Facts {
     Panel(gpui::LawnPanelAppearanceObservation),
     Dock(gpui::LawnDockListObservation),
+    Status(gpui::LawnPanelStatusObservation),
+    Menu(gpui::LawnPanelMenuObservation),
 }
 impl Watch {
     fn read(&self) -> Option<Facts> {
         match self {
             Self::Panel(w) => w.observation().map(Facts::Panel),
             Self::Dock(w) => w.observation().map(Facts::Dock),
+            Self::Status(w) => w.observation().map(Facts::Status),
+            Self::Menu(w) => w.observation().map(Facts::Menu),
         }
     }
 }
@@ -102,6 +108,8 @@ impl Facts {
         match self {
             Self::Panel(row) => row.invalidated().await,
             Self::Dock(list) => list.invalidated().await,
+            Self::Status(rows) => rows.invalidated().await,
+            Self::Menu(rows) => rows.invalidated().await,
         }
     }
 }
@@ -153,27 +161,37 @@ impl Root {
             return;
         }
         self.read_started = true;
-        let watch = match self.component {
-            Component::Panel => window.watch_lawn_panel_appearance(role).map(Watch::Panel),
-            Component::Dock { .. } => window.watch_lawn_dock_list(role).map(Watch::Dock),
+        let streams = match self.component {
+            Component::Panel => [
+                window.watch_lawn_panel_appearance(role).map(Watch::Panel),
+                window.watch_lawn_panel_status(role).map(Watch::Status),
+                window.watch_lawn_panel_menu(role).map(Watch::Menu),
+            ],
+            Component::Dock { .. } => [
+                window.watch_lawn_dock_list(role).map(Watch::Dock),
+                None,
+                None,
+            ],
         };
-        let Some(watch) = watch else { return };
-        self.reader = Some(cx.spawn(async move |weak, cx| {
-            loop {
-                let next = watch.read();
-                if weak
-                    .update(cx, |root, cx| {
-                        root.facts = next.clone();
-                        cx.notify();
-                    })
-                    .is_err()
-                {
-                    break;
+        for (slot, watch) in streams.into_iter().enumerate() {
+            let Some(watch) = watch else { continue };
+            self.readers.push(cx.spawn(async move |weak, cx| {
+                loop {
+                    let next = watch.read();
+                    if weak
+                        .update(cx, |root, cx| {
+                            root.facts[slot] = next.clone();
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    let Some(next) = next else { break };
+                    next.changed().await;
                 }
-                let Some(next) = next else { break };
-                next.changed().await;
-            }
-        }));
+            }));
+        }
     }
 }
 fn clock(cx: &mut Context<Root>) -> Clock {
@@ -281,6 +299,30 @@ fn strip(
     row.child(tile().child(Label::new("Trash").element(window, cx)))
 }
 
+fn panel_labels<'a>(
+    status: Option<&gpui::LawnPanelStatusState>,
+    menu: Option<&'a gpui::LawnPanelMenuState>,
+) -> PanelLabels<'a> {
+    let mut labels = PanelLabels::default();
+    if let Some(gpui::LawnPanelStatusState::Snapshot { items, .. }) = status {
+        labels.unplaced_status = Some(items.len());
+    }
+    if let Some(gpui::LawnPanelMenuState::Snapshot {
+        title,
+        has_menu,
+        limited,
+        top_labels,
+        ..
+    }) = menu
+    {
+        labels.title = title;
+        if *has_menu && !*limited {
+            labels.tops = top_labels;
+        }
+    }
+    labels
+}
+
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(role) = self
@@ -290,7 +332,8 @@ impl Render for Root {
             return div();
         };
         self.start_reader(&role, window, cx);
-        let facts = self.facts.as_ref().filter(|_| self.target.facts_current());
+        let current = self.target.facts_current();
+        let facts = self.facts[0].as_ref().filter(|_| current);
         let view = match &mut self.body {
             Contents::Panel(live) => {
                 let live = live.get_or_insert_with(|| clock(cx));
@@ -303,10 +346,16 @@ impl Render for Root {
                     },
                     _ => None,
                 };
-                live.model
-                    .read(cx)
-                    .presentation()
-                    .and_then(|value| passive_clock_paint(value, paint, window, cx))
+                let status = match self.facts[1].as_ref().filter(|_| current) {
+                    Some(Facts::Status(o)) => o.value(),
+                    _ => None,
+                };
+                let menu = match self.facts[2].as_ref().filter(|_| current) {
+                    Some(Facts::Menu(o)) => o.value(),
+                    _ => None,
+                };
+                let labels = panel_labels(status, menu);
+                passive_panel_sources(live.model.read(cx).text(), paint, labels, window, cx)
             }
             Contents::Dock(settings, _subscription) => {
                 let Component::Dock { metrics, .. } = self.component else {
@@ -405,8 +454,8 @@ pub(crate) fn open(panel: Target, dock: Target, cx: &mut App) -> Task<gpui::Resu
                         component: Component::Panel,
                         body: Contents::Panel(None),
                         read_started: false,
-                        facts: None,
-                        reader: None,
+                        facts: Default::default(),
+                        readers: Vec::new(),
                         first_frame_observed: false,
                         frame: None,
                     })
@@ -425,8 +474,8 @@ pub(crate) fn open(panel: Target, dock: Target, cx: &mut App) -> Task<gpui::Resu
                             component,
                             body: Contents::Dock(settings, changes),
                             read_started: false,
-                            facts: None,
-                            reader: None,
+                            facts: Default::default(),
+                            readers: Vec::new(),
                             first_frame_observed: false,
                             frame: None,
                         }
@@ -445,6 +494,55 @@ pub(crate) fn open(panel: Target, dock: Target, cx: &mut App) -> Task<gpui::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn real_menu_outlives_clock_unavailability_but_status_counts_are_not_visible_frames() {
+        let rows = ["_".to_string(), "_View".into()];
+        let labels = PanelLabels {
+            tops: &rows,
+            ..Default::default()
+        };
+        assert!(labels.has_visible_content(None));
+        let blank = PanelLabels {
+            tops: &rows[..1],
+            unplaced_status: Some(3),
+            ..Default::default()
+        };
+        assert!(!blank.has_visible_content(None));
+        assert!(!blank.has_visible_content(Some(" ")));
+        assert!(blank.has_visible_content(Some("14:30")));
+    }
+
+    #[test]
+    fn panel_projects_complete_metadata_without_placing_items_or_offering_actions() {
+        use gpui::{LawnPanelMenuState as Menu, LawnPanelStatusState as Status};
+        let empty = Status::Snapshot {
+            revision: 4,
+            items: Vec::new(),
+        };
+        let partial = Menu::Snapshot {
+            revision: 8,
+            title: "Document".into(),
+            has_menu: true,
+            limited: true,
+            top_labels: vec!["Not complete".into()],
+        };
+        let pending = panel_labels(Some(&Status::Pending), Some(&Menu::Pending));
+        assert_eq!((pending.title, pending.unplaced_status), ("", None));
+        let labels = panel_labels(Some(&empty), Some(&partial));
+        assert_eq!(
+            (labels.title, labels.unplaced_status),
+            ("Document", Some(0))
+        );
+        assert!(labels.tops.is_empty());
+        let current = Menu::Snapshot {
+            revision: 9,
+            title: "Document".into(),
+            has_menu: true,
+            limited: false,
+            top_labels: vec!["View".into()],
+        };
+        assert_eq!(panel_labels(None, Some(&current)).tops, &["View"]);
+    }
     #[test]
     fn paint_uses_only_the_exact_correlated_output_and_premultiplies_nothing() {
         let row = gpui::LawnPanelPaint {
