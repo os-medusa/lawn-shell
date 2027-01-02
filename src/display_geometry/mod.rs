@@ -23,3 +23,6 @@ mod wire_mapping_tests;
 
 #[cfg(feature = "dbus")]
 pub mod ordinary_transport;
+
+#[cfg(all(feature = "dbus", feature = "native-output-inventory", feature = "native-frame-presentation"))]
+pub(crate) mod supervised;

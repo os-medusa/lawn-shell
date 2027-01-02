@@ -23,6 +23,11 @@ pub mod scoped_host;
     feature = "native-output-inventory"
 ))]
 pub mod scoped_roots;
+#[cfg(all(
+    feature = "native-frame-presentation",
+    feature = "native-output-inventory"
+))]
+pub(crate) mod scoped_views;
 
 #[cfg(all(
     feature = "native-frame-presentation",

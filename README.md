@@ -100,11 +100,14 @@ the live Panel clock without owning a Panel role or desktop service.
 The stock executable cannot start a desktop session. With both native features,
 no arguments start a supervised host handshake on GPUI's existing Wayland
 connection. If GPUI did not capture an inherited transport, startup fails before
-opening any named display; later windowing-mode changes are disabled for this host. The manager
-must report state on that same renderer; absent, inactive or retired hosts
-fail closed. Even a current host does not yet supply the scoped Dock and Panel
-surfaces needed to run the desktop. No service is acquired and existing
-components remain in use. The named-Wayland `ProductionStartup` API and the
+opening any named display; later windowing-mode changes are disabled for this
+host. A current host must publish the scoped display-service identity and its
+selected outputs on that same renderer. The Shell checks the real bus owner
+and lifecycle before and after two display-geometry reads around a native
+output barrier. Only matching snapshots can open the passive Dock and Panel.
+Their separate server acceptances do not transfer input, reserve screen space
+or authorize replacing the desktop. Existing components remain in use until
+the compositor/session and package rollout are qualified. The named-Wayland `ProductionStartup` API and the
 explicit preview are separate from this handshake.
 
 The isolated tests cover model lifecycle, D-Bus wire behavior, serial service
@@ -293,5 +296,4 @@ The [isolated startup smoke](docs/native-frame-presentation.md#run-the-real-shel
 passed [hosted validation](https://github.com/os-medusa/lawn-shell/actions/runs/53121747550/job/164498358823)
 at `07d9dfb`: two independent launches of the actual opt-in diagnostic
 executable on a disposable inputless Sway, with native presentation and
-clean exit. This is not a desktop activation path; ordinary no-argument
-startup remains disabled.
+clean exit. That historical diagnostic is not the supervised no-argument startup path.

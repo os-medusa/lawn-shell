@@ -32,9 +32,8 @@ const MAX_LABEL: usize = 4096;
 const MAX_DOCK: usize = 512;
 
 /// Explicit, already selected source inputs from the normal production host.
-/// Do not use XDG/HOME fallback here. Toolkit at the pinned revision still
-/// chooses its scanner language from its own legacy settings/system-locale
-/// policy; `language` is the explicit Shell projection/collation language.
+/// Do not use XDG/HOME fallback here. `language` is the projection and
+/// collation language; supervised desktop-entry names use LC_MESSAGES.
 #[derive(Clone, Debug)]
 pub struct CatalogInputs {
     pub desktop_roots: Vec<PathBuf>,
@@ -368,6 +367,27 @@ async fn drive(source: DriveSource, cx: &mut AsyncApp) {
 }
 
 pub(crate) fn start(cx: &mut App, inputs: CatalogInputs) -> io::Result<()> {
+    start_with_language(cx, inputs, None)
+}
+
+#[cfg(all(
+    feature = "dbus",
+    feature = "native-frame-presentation",
+    feature = "native-output-inventory"
+))]
+pub(crate) fn start_supervised(cx: &mut App, inputs: CatalogInputs) -> io::Result<()> {
+    let language = cx
+        .try_global::<lawn_toolkit::ui::application_language::ApplicationLanguage>()
+        .and_then(|locale| locale.process_message_language())
+        .ok_or_else(|| io::Error::other("supervised process locale unavailable"))?;
+    start_with_language(cx, inputs, Some(language))
+}
+
+fn start_with_language(
+    cx: &mut App,
+    inputs: CatalogInputs,
+    language: Option<String>,
+) -> io::Result<()> {
     inputs.validate()?;
     if !cx.has_global::<ShellModules>() {
         return Err(io::Error::new(
@@ -398,11 +418,12 @@ pub(crate) fn start(cx: &mut App, inputs: CatalogInputs) -> io::Result<()> {
             return Err(error);
         }
     };
-    let registry = ApplicationRegistry::create(
-        &event_loop,
-        inputs.desktop_roots.clone(),
-        inputs.bundle_roots.clone(),
-    );
+    let dirs = inputs.desktop_roots.clone();
+    let bundles = inputs.bundle_roots.clone();
+    let registry = match language {
+        Some(language) => ApplicationRegistry::for_language(&event_loop, dirs, bundles, language),
+        None => ApplicationRegistry::create(&event_loop, dirs, bundles),
+    };
     let (wake_tx, wake_rx) = async_channel::bounded(1);
     let inbox = Rc::new(Inbox {
         marks: RefCell::default(),

@@ -34,6 +34,8 @@ pub enum StartupError {
     NativeHostRetired,
     NativeHostTimedOut,
     SupervisedMappingUnavailable,
+    SupervisedPublisherUnavailable,
+    PassiveRootsUnavailable,
     NativeConnectionUnavailable,
     NativeContractUnavailable,
 }
@@ -56,6 +58,8 @@ impl std::fmt::Display for StartupError {
             Self::NativeHostInactive => f.write_str("the compositor reports the Shell host is inactive"),
             Self::NativeHostRetired => f.write_str("the original Shell host or render connection was retired"),
             Self::NativeHostTimedOut => f.write_str("the compositor did not report a Shell host state before the startup deadline"),
+            Self::SupervisedPublisherUnavailable => f.write_str("the compositor's scoped display publisher is unavailable"),
+            Self::PassiveRootsUnavailable => f.write_str("scoped Dock or Panel could not open, was not accepted, or was withdrawn"),
             Self::SupervisedMappingUnavailable => f.write_str("Shell host observed, but no verified display mapping is available for Dock and Panel"),
             Self::NativeConnectionUnavailable => {
                 f.write_str("required Wayland render connection unavailable")
@@ -187,6 +191,58 @@ impl StartupFailure {
     }
 }
 
+fn desktop_names(environment: &GraphicalEnvironment) -> Result<Vec<String>, StartupError> {
+    let desktops = environment
+        .current_desktop
+        .as_ref()
+        .and_then(|value| value.to_str())
+        .ok_or(StartupError::MissingDesktopNames)?
+        .split(':')
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    if desktops.is_empty() {
+        return Err(StartupError::MissingDesktopNames);
+    }
+    Ok(desktops)
+}
+
+fn catalog_inputs(
+    desktops: Vec<String>,
+    home: Option<&Path>,
+) -> Result<CatalogInputs, StartupError> {
+    // Toolkit's existing Bundle search follows passwd home rather than
+    // ambient HOME. Do not accept its '/' fallback on lookup failure.
+    let bundle_home = paths::home();
+    if !bundle_home.is_absolute() || bundle_home == Path::new("/") {
+        return Err(StartupError::MissingUserDirectory);
+    }
+    let catalog = CatalogInputs {
+        desktop_roots: desktop_roots(home)?,
+        bundle_roots: application_bundle::applications_directories(),
+        desktops,
+        language: collation_locale()?,
+        self_entries: [CLASSIC_ID, FULLSCREEN_ID].map(str::to_owned).into(),
+    };
+    catalog.validate().map_err(StartupError::InvalidCatalog)?;
+    Ok(catalog)
+}
+
+#[cfg(all(
+    feature = "native-frame-presentation",
+    feature = "native-output-inventory",
+    feature = "dbus"
+))]
+pub(crate) fn install_supervised_catalog(cx: &mut App) -> Result<(), StartupError> {
+    // Called only after observing two actual accepted roots on the same
+    // qualified session. Reuse the single ShellModules registry owner.
+    let inputs = catalog_inputs(
+        desktop_names(&GraphicalEnvironment::detect())?,
+        selected_home().as_deref(),
+    )?;
+    crate::catalog_runtime::start_supervised(cx, inputs).map_err(StartupError::CatalogAttachment)
+}
+
 impl ProductionStartup {
     /// Prepare the ordinary named-socket user-session route. Inherited private
     /// socket/token launches require the separate real negotiated adapter.
@@ -203,35 +259,11 @@ impl ProductionStartup {
             .clone()
             .filter(|value| Path::new(value).is_absolute())
             .ok_or(StartupError::MissingRuntimeDirectory)?;
-        let desktops = environment
-            .current_desktop
-            .as_ref()
-            .and_then(|value| value.to_str())
-            .ok_or(StartupError::MissingDesktopNames)?
-            .split(':')
-            .filter(|name| !name.is_empty())
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        if desktops.is_empty() {
-            return Err(StartupError::MissingDesktopNames);
-        }
+        let desktops = desktop_names(&environment)?;
         let request = shell_app::wayland_request(environment)?;
         let home = selected_home();
         let config_home = user_directory("XDG_CONFIG_HOME", ".config", home.as_deref())?;
-        // Toolkit's existing Bundle search follows passwd home rather than
-        // ambient HOME. Do not accept its '/' fallback on lookup failure.
-        let bundle_home = paths::home();
-        if !bundle_home.is_absolute() || bundle_home == Path::new("/") {
-            return Err(StartupError::MissingUserDirectory);
-        }
-        let catalog = CatalogInputs {
-            desktop_roots: desktop_roots(home.as_deref())?,
-            bundle_roots: application_bundle::applications_directories(),
-            desktops,
-            language: collation_locale()?,
-            self_entries: [CLASSIC_ID, FULLSCREEN_ID].map(str::to_owned).into(),
-        };
-        catalog.validate().map_err(StartupError::InvalidCatalog)?;
+        let catalog = catalog_inputs(desktops, home.as_deref())?;
         let layout = Paths::new(config_home)
             .and_then(|paths| paths.load_startup_layout())
             .map_err(StartupError::LauncherLayout)?;

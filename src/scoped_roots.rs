@@ -100,7 +100,7 @@ impl Target {
         })
     }
 
-    fn geometry(&self, cx: &App) -> Option<(i32, i32)> {
+    pub(crate) fn geometry(&self, cx: &App) -> Option<(i32, i32)> {
         if self.withdrawn.is_closed()
             || self.host.status() != Some(LawnShellHostStatus::Current)
             || ShellModules::scoped_host_observation(cx).ok().as_ref() != Some(&self.host)

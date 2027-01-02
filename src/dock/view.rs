@@ -83,6 +83,22 @@ pub(crate) fn options_on(
         ..Default::default()
     })
 }
+pub(crate) fn strip_chrome(horizontal: bool, metrics: DockMetrics, cx: &App) -> Div {
+    let theme = Theme::current(cx);
+    let root = div()
+        .flex()
+        .items_center()
+        .gap(px(metrics.icon_gap as f32))
+        .p(px(metrics.length_padding as f32))
+        .bg(gpui::Rgba::from(theme.second_background))
+        .rounded(px(theme.medium_radius as f32));
+    if horizontal {
+        root.flex_row()
+    } else {
+        root.flex_col()
+    }
+}
+
 /// Bounded resting layout using source metrics and transparent root; stock
 /// semantic palette and actual Toolkit button semantics. Unknown catalog
 /// artwork uses embedded stock glyphs; no filesystem/path fallback.
@@ -137,18 +153,7 @@ pub fn strip_with_icons(
     let theme = Theme::current(cx);
     let horizontal = settings.direction == Direction::Bottom;
     let icon_size = px(m.icon_size as f32);
-    let root = div()
-        .flex()
-        .items_center()
-        .gap(px(m.icon_gap as f32))
-        .p(px(m.length_padding as f32))
-        .bg(gpui::Rgba::from(theme.second_background))
-        .rounded(px(theme.medium_radius as f32));
-    let mut root = if horizontal {
-        root.flex_row()
-    } else {
-        root.flex_col()
-    };
+    let mut root = strip_chrome(horizontal, m, cx);
     let mut control = |id: String,
                        label: String,
                        op: Option<Operation>,

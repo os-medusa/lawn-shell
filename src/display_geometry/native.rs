@@ -100,10 +100,7 @@ impl NativeGeometry {
     ) -> bool {
         if self.association.is_some()
             || host.status() != Some(gpui::LawnShellHostStatus::Current)
-            || crate::shell_modules::ShellModules::scoped_host_observation(cx)
-                .ok()
-                .as_ref()
-                != Some(host)
+            || cx.lawn_shell_host_observation().as_ref() != Some(host)
             || !self.bind_labels(scope, instance, seat)
         {
             return false;

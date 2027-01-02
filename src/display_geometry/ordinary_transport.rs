@@ -377,6 +377,36 @@ impl GeometryTransport {
         result
     }
 
+    /// Re-check the exact scoped publisher. Never redirect a call to the
+    /// current owner of a different well-known registration.
+    #[cfg(all(
+        feature = "native-output-inventory",
+        feature = "native-frame-presentation"
+    ))]
+    pub(super) async fn lifecycle(&mut self) -> Observation<Option<lifecycle::Read>> {
+        let connection = self.connection.clone();
+        let owner = self.owner.clone();
+        self.observe(async move {
+            if !current_owner(&connection, &owner).await {
+                return None;
+            }
+            let message = connection
+                .call_method(
+                    Some(owner.as_str()),
+                    PATH,
+                    Some(INTERFACE),
+                    lifecycle::GET,
+                    &(),
+                )
+                .await
+                .ok()?;
+            let read =
+                lifecycle::reply(&message, owner.as_str(), connection.unique_name()?.as_str())?;
+            current_owner(&connection, &owner).await.then_some(read)
+        })
+        .await
+    }
+
     /// Use only for an existing gate's current G1 or G2 ticket. On
     /// invalidation discard this read; on failure feed the gate's bounded
     /// retry policy. A successful wire result alone gives no mapping.

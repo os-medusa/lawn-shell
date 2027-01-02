@@ -93,10 +93,30 @@ pub fn install_with_launcher_layout(
     cx: &mut App,
     launcher_layout: StartupLayout,
 ) -> Result<(), HostError> {
+    install_for_route(cx, launcher_layout, HostRoute::Ordinary)
+}
+
+fn install_for_route(
+    cx: &mut App,
+    launcher_layout: StartupLayout,
+    route: HostRoute,
+) -> Result<(), HostError> {
     if cx.try_global::<Application>().is_some() || cx.try_global::<ShellModules>().is_some() {
         return Err(HostError::AlreadyInstalled);
     }
-    Application::default().with_id("lawn-shell").install(cx);
+    let application = Application::default().with_id("lawn-shell");
+    match route {
+        HostRoute::Ordinary => application.install(cx),
+        #[cfg(all(
+            feature = "native-frame-presentation",
+            feature = "native-output-inventory"
+        ))]
+        HostRoute::InheritedOnly => {
+            if !application.install_with_process_locale(cx) {
+                return Err(HostError::AlreadyInstalled);
+            }
+        }
+    }
     crate::notification::view::init_notification_icons(cx);
     crate::application_icons::init(cx);
     let modules = ShellModules::new(cx, launcher_layout);
@@ -182,6 +202,7 @@ pub(crate) fn run_host<E: From<HostError> + 'static>(
     run_host_route(HostRoute::Ordinary, request, layout, error, on_started)
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum HostRoute {
     Ordinary,
     #[cfg(all(
@@ -203,7 +224,7 @@ pub(crate) fn run_host_route<E: From<HostError> + 'static>(
         .with_quit_mode(QuitMode::Explicit);
     let result = error.clone();
     let started = move |cx: &mut App| {
-        if let Err(failure) = install_with_launcher_layout(cx, layout) {
+        if let Err(failure) = install_for_route(cx, layout, route) {
             *result.borrow_mut() = Some(failure.into());
             cx.quit();
             return;
