@@ -15,14 +15,21 @@ Toolkit follows `main` for development; a native build must use the exact
 Toolkit commit recorded in the canonical generated or retained Shell lock,
 **not** the latest branch tip after resolution. Resolve once for a new build;
 for reproducing a previous build, restore its exact source-bound lock.
-The reviewed Toolkit reference `7fa3b009833f8ea2993e060731d11748d31824b2` (tree
-`3ff9fe36d5ed1e68d780dca834d62fb0dc1915d2`) includes the helper and three patches
-for GPUI Fast presentation, exact output, LayerShell configure, host lifecycle
-and advisory display instance labels through
-`f837203be3caff8a9a70466ecb0fb8f4c0e8a80c`. Those observations do not authenticate
-a session or grant native roles.
+The reviewed Toolkit reference `dad1b86a272acdc44d919b4146a18a9580397428` (tree
+`8b2fcccc350709d54853daa3398bf335f606a5a2`) includes the helper, the three
+unchanged presentation patches for GPUI Fast presentation, exact output,
+LayerShell configure, host lifecycle and advisory display instance labels
+through GPUI `f837203be3caff8a9a70466ecb0fb8f4c0e8a80c`, and two separate local
+route-observation patches derived from reviewed GPUI candidate tree
+`b2736899a208ff7612441d8afc3f56eb5f6c48c2` on that parent. The latter is a
+local release-overlay delta, not a published GPUI commit or registry release.
+The exact current rendering connection can report its actual named or
+inherited socket route; this observation alone neither authenticates the
+session or supervisor nor grants roles, input or permissions. No connection
+selection, fallback or credential handling changes in these local patches.
 The helper verifies the original 0.1.24 registry archive bytes against its own
-immutable SHA-256 constants and applies each patch without fuzz. Both native features are required by a
+immutable SHA-256 constants, independently verifies both local patch byte
+checksums and applies each patch without fuzz. Both native features are required by a
 production native host; the commands below retain the existing opt-in
 feedback-only validation scope. Historical hosted evidence below applies to
 its original exact tree and older dependency pin, not this newer pin.
@@ -42,7 +49,12 @@ canonical bundle (`Cargo.lock`, `source.sha`, `source.tree`,
 and exact lock bytes, never relabel another lock with the current source.
 Otherwise create one new lock and preserve its bundle. The
 qualified Toolkit helper/patch set below does not need a Toolkit lock. Review
-changes to these four files before updating the immutable overlay guard.
+changes to all six files before updating the immutable overlay guard. The
+additional patch checksums are
+`b844f7b5130f84909e299ce76ecb2ede7459ea2400a26873e636e493c059dbfd`
+(`gpui-fast`) and
+`dca3b10dcc6a24c41c2a19a71e7408b99d5ce41cb2847a7df0b6f4935cf8f00d`
+(`gpui-fast-linux`); the original archive hashes above remain unchanged.
 
 ```sh
 set -eu
@@ -82,9 +94,10 @@ test "$(git -C "$trial/toolkit" rev-parse HEAD)" = "$toolkit_rev"
 # must be reviewed before it can replace the qualified GPUI overlay.
 overlay_files=$(git -C "$trial/toolkit" ls-tree -r HEAD -- scripts/prepare-gpui-presentation.py \
   patches/gpui-fast-0.1.24-presentation.patch patches/gpui-fast-linux-0.1.24-presentation.patch \
-  patches/gpui-fast-wgpu-0.1.24-presentation.patch)
+  patches/gpui-fast-wgpu-0.1.24-presentation.patch \
+  patches/gpui-fast-0.1.24-route-observation.patch patches/gpui-fast-linux-0.1.24-route-observation.patch)
 test "$(printf '%s\n' "$overlay_files" | sha256sum | cut -d' ' -f1)" = \
-  21d26b8ba03e05d54e6dcb32b7b64ace0dccc99345b84bee2ab204f4db70ebce
+  128096d65fa2e0aacd74f66453dcee10460e17dc5e2b77375477912ee2cf33c9
 # The pinned helper verifies archive bytes. Independently require that the
 # canonical Shell lock selects the same upstream registry archives.
 python3 - "$trial/canonical/Cargo.lock" <<'PY'

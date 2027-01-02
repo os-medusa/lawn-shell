@@ -276,6 +276,22 @@ impl ProductionStartup {
             {
                 return Err(StartupError::NativeConnectionUnavailable);
             }
+            // Native builds can also observe the route actually selected by
+            // this current rendering connection, independently of the
+            // environment. This is the existing named-only startup: reject
+            // absent, retired or inherited-route evidence. This observation
+            // neither identifies the peer nor admits any Shell role.
+            #[cfg(any(
+                feature = "native-output-inventory",
+                feature = "native-frame-presentation"
+            ))]
+            if cx
+                .wayland_connection_observation()
+                .and_then(|connection| connection.route())
+                != Some(gpui::WaylandConnectionRoute::NamedSocket)
+            {
+                return Err(StartupError::NativeConnectionUnavailable);
+            }
             if cx.has_global::<StartupLifetime>() {
                 return Err(HostError::AlreadyInstalled.into());
             }
