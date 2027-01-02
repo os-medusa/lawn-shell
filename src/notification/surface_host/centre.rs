@@ -9,8 +9,8 @@ use crate::{
     notification::{
         admission::{Content, Frame, Output, Role},
         content_gate::ConfigureContent,
-        coordinator::NotificationCoordinator,
         presentation::{CentreEntry, centre_entries},
+        runtime::ViewSnapshot,
         view::{CentreSnapshot, Dispatch, HistoryTimeLabels, tracked_centre_panel},
     },
 };
@@ -64,35 +64,35 @@ struct Painted {
 }
 
 impl CentreState {
-    pub(super) fn bind(&mut self, service: &NotificationCoordinator, frame: &Frame) -> bool {
-        self.dnd = service.settings().do_not_disturb;
+    pub(super) fn bind(&mut self, service: &ViewSnapshot, frame: &Frame) -> bool {
+        self.dnd = service.dnd;
         self.matches(service, frame)
     }
-    fn matches(&self, service: &NotificationCoordinator, frame: &Frame) -> bool {
+    fn matches(&self, service: &ViewSnapshot, frame: &Frame) -> bool {
         let Content::Centre {
             history_generation, ..
         } = &frame.content
         else {
             return false;
         };
-        let state = service.state();
+        let state = service;
         service.can_present()
-            && service.center_open()
-            && self.dnd == service.settings().do_not_disturb
+            && service.center_open
+            && self.dnd == service.dnd
             // History generations saturate; at MAX a later mutation no
             // longer changes the pin. Match the service's fail-closed rule.
             && *history_generation != u64::MAX
-            && *history_generation == state.history_generation()
+            && *history_generation == state.history_generation
             && self
                 .appearance
                 .times
-                .matches_history(*history_generation, state.history())
-            && self.appearance.expanded.len() <= state.history().len()
+                .matches_history(*history_generation, state.history.as_slice())
+            && self.appearance.expanded.len() <= state.history.as_slice().len()
             && self
                 .appearance
                 .detailed
                 .iter()
-                .all(|&index| index < state.history().len())
+                .all(|&index| index < state.history.as_slice().len())
     }
 }
 
@@ -159,21 +159,21 @@ impl RowLayout {
 impl Bound {
     fn centre_native(&mut self, w: &Window, cx: &App) -> Option<(u64, Output)> {
         let actual = self.native_state(w, cx)?;
-        let service = self.coordinator(cx)?;
+        let service = self.view(cx)?;
         let state = self.centre.as_ref()?;
-        if !state.matches(service, &self.requested) {
+        if !state.matches(&service, &self.requested) {
             return None;
         }
         let control = self.control.borrow();
         let assets = self.assets.borrow();
         let snapshot = assets.prepared_snapshot(&control, self.lease)?;
-        (snapshot.history_generation() == service.state().history_generation()).then_some(actual)
+        (snapshot.history_generation() == service.history_generation).then_some(actual)
     }
 
-    fn logical_rows(&self, service: &NotificationCoordinator) -> Option<Vec<usize>> {
+    fn logical_rows(&self, service: &ViewSnapshot) -> Option<Vec<usize>> {
         let mode = self.centre.as_ref()?;
         Some(
-            centre_entries(service.state().history(), &mode.appearance.expanded)
+            centre_entries(service.history.as_slice(), &mode.appearance.expanded)
                 .into_iter()
                 .filter_map(|entry| {
                     if let CentreEntry::Row { index, .. } = entry {
@@ -192,9 +192,9 @@ impl Bound {
         cx: &mut Context<NativeRoot>,
     ) -> Option<AnyElement> {
         self.centre_native(w, cx)?;
-        let service = self.coordinator(cx)?;
+        let service = self.view(cx)?;
         let mode = self.centre.as_ref()?;
-        let generation = service.state().history_generation();
+        let generation = service.history_generation;
         let control = self.control.borrow();
         let assets = self.assets.borrow();
         let images = assets.prepared_snapshot(&control, self.lease)?;
@@ -205,7 +205,7 @@ impl Bound {
                 frame: self.requested.pin,
                 generation,
                 dnd: mode.dnd,
-                history: service.state().history(),
+                history: service.history.as_slice(),
                 expanded: &mode.appearance.expanded,
                 detailed: &mode.appearance.detailed,
                 times: &mode.appearance.times,
@@ -235,10 +235,10 @@ impl Bound {
     ) -> bool {
         let sampled = (|| {
             let (epoch, output) = self.centre_native(w, cx)?;
-            let service = self.coordinator(cx)?;
-            let visible = observed.visible(&self.logical_rows(service)?)?;
+            let service = self.view(cx)?;
+            let visible = observed.visible(&self.logical_rows(&service)?)?;
             let content = Content::Centre {
-                history_generation: service.state().history_generation(),
+                history_generation: service.history_generation,
                 rows: visible,
             };
             let frame = &self.requested;

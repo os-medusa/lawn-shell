@@ -31,6 +31,28 @@ pub struct Output {
     pub transform: u32,
 }
 impl Output {
+    #[cfg(all(
+        feature = "dbus",
+        feature = "native-frame-presentation",
+        feature = "native-output-inventory"
+    ))]
+    pub(crate) fn matches_row(self, row: &crate::display_geometry::OutputRow) -> bool {
+        let Some(scale_milli) = row
+            .scale120
+            .checked_mul(1000)
+            .and_then(|n| n.checked_add(60))
+            .map(|n| n / 120)
+        else {
+            return false;
+        };
+        row.incarnation == self.identity
+            && row.bounds.x == self.x
+            && row.bounds.y == self.y
+            && u32::try_from(row.bounds.width).ok() == Some(self.width)
+            && u32::try_from(row.bounds.height).ok() == Some(self.height)
+            && row.rotation == self.transform
+            && scale_milli == self.scale_milli
+    }
     fn valid(self) -> bool {
         self.width > 0 && self.height > 0 && self.scale_milli > 0 && self.transform <= 7
     }
@@ -99,6 +121,12 @@ pub struct Controller {
     serial: u64,
     owner: Option<Owner>,
     session: Option<(SessionStamp, SessionStatus, u64)>,
+    #[cfg(all(
+        feature = "dbus",
+        feature = "native-frame-presentation",
+        feature = "native-output-inventory"
+    ))]
+    latest_suppression: Option<SessionStamp>,
     output_revision: Option<u64>,
     output: Option<(Output, u64)>,
     pending: [Option<Frame>; 2],
@@ -137,6 +165,14 @@ impl Controller {
         self.clear_session();
         let owner = Owner(self.next()?);
         self.highest_surface = 0;
+        #[cfg(all(
+            feature = "dbus",
+            feature = "native-frame-presentation",
+            feature = "native-output-inventory"
+        ))]
+        {
+            self.latest_suppression = None;
+        }
         self.owner = Some(owner);
         Some(owner)
     }
@@ -157,11 +193,31 @@ impl Controller {
         if self.owner != Some(owner) || self.session.is_some_and(|(old, _, _)| stamp <= old) {
             return false;
         }
+        // Do not lose an ordered suppressing transition if the foreground
+        // service is temporarily owned by its serial worker. A change of
+        // session generation also never inherits the old visible content.
+        #[cfg(all(
+            feature = "dbus",
+            feature = "native-frame-presentation",
+            feature = "native-output-inventory"
+        ))]
+        let suppress = status != SessionStatus::ActiveUnlocked
+            || self
+                .session
+                .is_some_and(|(old, _, _)| old.generation != stamp.generation);
         self.clear_session();
         let Some(epoch) = self.next() else {
             return false;
         };
         self.session = Some((stamp, status, epoch));
+        #[cfg(all(
+            feature = "dbus",
+            feature = "native-frame-presentation",
+            feature = "native-output-inventory"
+        ))]
+        if suppress {
+            self.latest_suppression = Some(stamp);
+        }
         true
     }
     /// Output revisions are ordered within the exact current session stamp.
@@ -198,6 +254,38 @@ impl Controller {
             session_epoch,
             output_epoch,
         })
+    }
+    #[cfg(all(
+        feature = "dbus",
+        feature = "native-frame-presentation",
+        feature = "native-output-inventory"
+    ))]
+    pub(crate) fn observed_session(&self, owner: Owner) -> Option<(SessionStamp, SessionStatus)> {
+        if self.owner != Some(owner) {
+            return None;
+        }
+        self.session.map(|(stamp, status, _)| (stamp, status))
+    }
+    #[cfg(all(
+        feature = "dbus",
+        feature = "native-frame-presentation",
+        feature = "native-output-inventory"
+    ))]
+    pub(crate) fn suppression_stamp(&self, owner: Owner) -> Option<SessionStamp> {
+        (self.owner == Some(owner))
+            .then_some(self.latest_suppression)
+            .flatten()
+    }
+    #[cfg(all(
+        feature = "dbus",
+        feature = "native-frame-presentation",
+        feature = "native-output-inventory"
+    ))]
+    pub(crate) fn next_surface(&self, owner: Owner, admission: Admission) -> Option<u64> {
+        if !self.is_admitted_owner(owner, admission) {
+            return None;
+        }
+        self.highest_surface.checked_add(1)
     }
     /// True only for the exact currently pending frame of the verified owner.
     pub fn is_prepared(&self, owner: Owner, frame: &Frame) -> bool {

@@ -9,10 +9,17 @@ use super::{
     view::measured_banner_height_with_images,
 };
 use gpui::{App, ImageId, RenderImage, Window, WindowId};
+#[cfg(all(
+    feature = "dbus",
+    feature = "native-frame-presentation",
+    feature = "native-output-inventory"
+))]
+use std::{cell::RefCell, rc::Rc};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Weak},
 };
+
 const MAX_OWNERS: usize = 6;
 fn index(role: Role) -> usize {
     match role {
@@ -123,6 +130,9 @@ impl<S: SnapshotAssets, W: Copy + Eq> Registry<S, W> {
     fn count(&self) -> usize {
         self.snapshots().count()
     }
+    fn at_capacity(&self, role: Role) -> bool {
+        self.count() - usize::from(self.measuring[index(role)].is_some()) >= MAX_OWNERS
+    }
     /// Deduplicate every removed image and exclude all live AND retained owners.
     fn drops(&self, removed: Vec<Arc<S>>) -> Vec<S::Asset> {
         let live: BTreeSet<_> = self
@@ -147,10 +157,7 @@ impl<S: SnapshotAssets, W: Copy + Eq> Registry<S, W> {
         let admission = snapshot.admission();
         let projection = snapshot.projection_epoch();
         let i = index(role);
-        if !c.is_admitted_owner(owner, admission)
-            || projection == 0
-            || self.count() - usize::from(self.measuring[i].is_some()) >= MAX_OWNERS
-        {
+        if !c.is_admitted_owner(owner, admission) || projection == 0 || self.at_capacity(role) {
             return None;
         }
         if let Some(previous) = self.last_projection[i].as_ref()
@@ -451,6 +458,17 @@ pub(super) fn measured_stack(
 }
 
 impl FrameAssets {
+    /// Resource capacity is independent of admission. An exhausted caller
+    /// waits only for an exact resource release, not for a timed retry.
+    #[cfg(all(
+        feature = "dbus",
+        feature = "native-frame-presentation",
+        feature = "native-output-inventory"
+    ))]
+    pub(crate) fn has_capacity(&mut self, c: &Controller, role: Role, cx: &mut App) -> bool {
+        self.reconcile(c, cx);
+        !self.inner.at_capacity(role)
+    }
     /// Transfer the shared snapshot into registry ownership. The runtime may
     /// retain another Arc solely for another tracked measurement, never for an
     /// unregistered view. Borrow the exact leased snapshot for rendering;
@@ -611,6 +629,75 @@ impl FrameAssets {
     pub fn is_drained(&self) -> bool {
         self.inner.count() == 0
     }
+}
+
+/// An exact native release can unblock the foreground projection only if
+/// the real current Shell still owns both this controller and this registry.
+/// Notify after dropping the resource borrow; never poll or re-enter it.
+#[cfg(all(
+    feature = "dbus",
+    feature = "native-frame-presentation",
+    feature = "native-output-inventory"
+))]
+fn wake_after_release(
+    control: &Rc<RefCell<Controller>>,
+    assets: &Rc<RefCell<FrameAssets>>,
+    cx: &App,
+) {
+    if let Some(runtime) = cx
+        .try_global::<crate::shell_modules::ShellModules>()
+        .filter(|m| {
+            Rc::ptr_eq(control, m.notification_controller())
+                && Rc::ptr_eq(assets, m.notification_assets())
+        })
+        .and_then(crate::shell_modules::ShellModules::notification_runtime)
+    {
+        runtime.wake_from_release(cx);
+    }
+}
+
+/// Shared native unbound cleanup: a false release (including an exact view
+/// still bound to its root) provides no capacity notification.
+#[cfg(all(
+    feature = "dbus",
+    feature = "native-frame-presentation",
+    feature = "native-output-inventory"
+))]
+pub(crate) fn release_unbound_owned(
+    control: &Rc<RefCell<Controller>>,
+    assets: &Rc<RefCell<FrameAssets>>,
+    owner: Owner,
+    frame: &Frame,
+    cx: &mut App,
+) -> bool {
+    let released = assets
+        .borrow_mut()
+        .release_unbound(&control.borrow(), owner, frame, cx);
+    if released {
+        wake_after_release(control, assets, cx);
+    }
+    released
+}
+
+/// Same capacity notification for an actual terminal native view release.
+#[cfg(all(
+    feature = "dbus",
+    feature = "native-frame-presentation",
+    feature = "native-output-inventory"
+))]
+pub(crate) fn release_view_owned(
+    control: &Rc<RefCell<Controller>>,
+    assets: &Rc<RefCell<FrameAssets>>,
+    lease: ViewLease,
+    cx: &mut App,
+) -> bool {
+    let released = assets
+        .borrow_mut()
+        .release_view(&control.borrow(), lease, cx);
+    if released {
+        wake_after_release(control, assets, cx);
+    }
+    released
 }
 
 #[cfg(test)]

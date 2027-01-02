@@ -175,6 +175,15 @@ impl NotificationLoop {
     pub fn coordinator(&self) -> Option<&NotificationCoordinator> {
         self.service.coordinator()
     }
+    #[cfg(all(
+        feature = "dbus",
+        feature = "native-frame-presentation",
+        feature = "native-output-inventory"
+    ))]
+    pub(crate) fn stop_handle(&self) -> Option<crate::notification::dbus::NotificationStop> {
+        self.service.stop_handle()
+    }
+
     /// Cancellation of a pending receive leaves the bounded queue intact.
     /// The only timer is for the earliest currently armed banner. If no such
     /// banner exists, the bus's own closed future wakes on disconnection.
@@ -204,6 +213,34 @@ impl NotificationLoop {
             }
         };
         self.owner.wrap(kind)
+    }
+    #[cfg(all(
+        feature = "dbus",
+        feature = "native-frame-presentation",
+        feature = "native-output-inventory"
+    ))]
+    pub(crate) async fn set_session(
+        &mut self,
+        session: crate::notification::coordinator::SessionState,
+    ) -> Result<Batch, ServiceError> {
+        self.service
+            .mutate(&self.worker, move |c| c.set_session(session))
+            .await
+    }
+    #[cfg(all(
+        feature = "dbus",
+        feature = "native-frame-presentation",
+        feature = "native-output-inventory"
+    ))]
+    pub(crate) async fn set_verified_applications(
+        &mut self,
+        rows: Vec<crate::notification::storage::Application>,
+    ) -> Result<Batch, ServiceError> {
+        self.service
+            .mutate(&self.worker, move |c| {
+                c.set_verified_installed_applications(rows)
+            })
+            .await
     }
     /// Some(batch) is a current applied wake; None is a stale wake dropped
     /// inertly, not a successful current command, failure, or shutdown.

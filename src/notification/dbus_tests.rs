@@ -267,10 +267,7 @@ fn isolated_channel_wire_methods_and_sender() {
         let mut messages = zbus::MessageStream::for_match_rule(signal_rule, &client, Some(8))
             .await
             .unwrap();
-        let bus = NotificationBus {
-            connection: server,
-            inbox,
-        };
+        let bus = NotificationBus::from_connection(server, inbox);
         bus.emit_event(&Event::Closed {
             id: 42,
             reason: super::super::model::CloseReason::Revoked,
@@ -331,14 +328,7 @@ async fn isolated_bridge() -> (NotificationBus, WireServer, Connection) {
         .build()
         .await
         .unwrap();
-    (
-        NotificationBus {
-            connection: server,
-            inbox,
-        },
-        wire,
-        peer,
-    )
+    (NotificationBus::from_connection(server, inbox), wire, peer)
 }
 
 #[cfg(feature = "dbus-tests")]
@@ -423,7 +413,7 @@ fn async_recv_rejects_deactivation_and_connection_close() {
                 .await
                 .is_none()
         );
-        bus.connection.clone().close().await.unwrap();
+        bus.test_connection().close().await.unwrap();
         assert!(pending.await.is_none());
         assert!(!bus.is_connected());
         assert!(bus.recv_command().await.is_none());

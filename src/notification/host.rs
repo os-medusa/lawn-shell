@@ -47,6 +47,12 @@ pub(crate) struct Attached {
     _guard: AdmissionGuard,
     idle: Option<Rc<NotificationLoop>>,
     _driver: Task<()>,
+    wake: async_channel::Sender<()>,
+    #[cfg(all(
+        feature = "native-frame-presentation",
+        feature = "native-output-inventory"
+    ))]
+    pub(crate) presentation: Option<Rc<super::runtime::State>>,
 }
 impl Attached {
     pub(crate) fn current(&self) -> Option<NotificationView<'_>> {
@@ -55,8 +61,27 @@ impl Attached {
             .filter(|runtime| runtime.coordinator().is_some())
             .map(NotificationView)
     }
-    fn matches(&self, owner: &Attachment) -> bool {
+    pub(super) fn matches(&self, owner: &Attachment) -> bool {
         Rc::ptr_eq(&self.owner.0, &owner.0)
+    }
+    #[cfg(all(
+        feature = "native-frame-presentation",
+        feature = "native-output-inventory"
+    ))]
+    pub(super) fn presentation_parts(
+        &self,
+    ) -> Option<(&NotificationLoop, async_channel::Sender<()>)> {
+        Some((self.idle.as_deref()?, self.wake.clone()))
+    }
+    fn retire_presentation(&mut self, _cx: &mut App) {
+        #[cfg(all(
+            feature = "native-frame-presentation",
+            feature = "native-output-inventory"
+        ))]
+        if let Some(state) = self.presentation.take() {
+            state.retire(_cx);
+        }
+        self.wake.close();
     }
 }
 
@@ -84,15 +109,22 @@ pub fn attach(
         }
     };
     let owner = Attachment(Rc::new(()));
+    let (wake, changes) = async_channel::bounded(1);
     let driver = cx.spawn({
         let owner = owner.clone();
-        async move |cx| drive(cx, &owner).await
+        async move |cx| drive(cx, &owner, changes).await
     });
     cx.global_mut::<ShellModules>().live_notifications = Some(Attached {
         owner: owner.clone(),
         _guard: guard,
         idle: Some(Rc::new(runtime)),
         _driver: driver,
+        wake,
+        #[cfg(all(
+            feature = "native-frame-presentation",
+            feature = "native-output-inventory"
+        ))]
+        presentation: None,
     });
     Ok(owner)
 }
@@ -103,7 +135,10 @@ pub(crate) fn stop_app(cx: &mut App) {
     if cx.has_global::<ShellModules>() {
         let modules = cx.global_mut::<ShellModules>();
         modules.notifications_stopped = true;
-        modules.live_notifications.take();
+        let slot = modules.live_notifications.take();
+        if let Some(mut slot) = slot {
+            slot.retire_presentation(cx);
+        }
     }
 }
 
@@ -118,14 +153,92 @@ fn take_owner(cx: &mut App, owner: &Attachment) -> Option<Attached> {
         .live_notifications
         .as_ref()
         .filter(|current| current.matches(owner))?;
-    cx.global_mut::<ShellModules>().live_notifications.take()
+    let mut slot = cx.global_mut::<ShellModules>().live_notifications.take()?;
+    slot.retire_presentation(cx);
+    Some(slot)
 }
 
-async fn drive(cx: &mut AsyncApp, owner: &Attachment) {
+/// Sole service worker transfer for both ordinary wire commands and the
+/// optional current native presentation. No second consumer or clone.
+pub(super) fn take_loop(cx: &mut App, owner: &Attachment) -> Option<NotificationLoop> {
+    cx.try_global::<ShellModules>()?;
+    let runtime = cx
+        .global_mut::<ShellModules>()
+        .live_notifications
+        .as_mut()
+        .filter(|slot| slot.matches(owner))?
+        .idle
+        .take()?;
+    Rc::try_unwrap(runtime).ok()
+}
+pub(super) fn restore_loop(cx: &mut App, owner: &Attachment, runtime: NotificationLoop) -> bool {
+    let Some(_slot) = cx
+        .try_global::<ShellModules>()
+        .and_then(|m| m.live_notifications.as_ref())
+        .filter(|s| s.matches(owner) && s.idle.is_none())
+    else {
+        return false;
+    };
+    #[cfg(all(
+        feature = "native-frame-presentation",
+        feature = "native-output-inventory"
+    ))]
+    if let Some(presentation) = _slot.presentation.clone() {
+        if !presentation.publish_after_worker(&runtime, cx) {
+            return false;
+        }
+    }
+    let Some(slot) = cx
+        .global_mut::<ShellModules>()
+        .live_notifications
+        .as_mut()
+        .filter(|s| s.matches(owner) && s.idle.is_none())
+    else {
+        return false;
+    };
+    slot.idle = Some(Rc::new(runtime));
+    true
+}
+
+async fn drive(cx: &mut AsyncApp, owner: &Attachment, changes: async_channel::Receiver<()>) {
+    let mut delivered = None;
     loop {
-        // An idle model remains readable while the one consumer waits. Take
-        // exclusive ownership only for a worker job; never clone its state
-        // or retain an App/RefCell borrow across an await.
+        #[cfg(all(
+            feature = "native-frame-presentation",
+            feature = "native-output-inventory"
+        ))]
+        {
+            let presentation = cx.update(|app| {
+                app.try_global::<ShellModules>()?
+                    .live_notifications
+                    .as_ref()
+                    .filter(|s| s.matches(owner))?
+                    .presentation
+                    .clone()
+            });
+            if let Some(presentation) = presentation {
+                match presentation.before_wire(delivered.is_some(), cx).await {
+                    super::runtime::Step::Worked => continue,
+                    super::runtime::Step::Idle => {}
+                    super::runtime::Step::Stopped => break,
+                }
+            }
+        }
+        if let Some(wake) = delivered.take() {
+            let Some(mut runtime) = cx.update(|app| take_loop(app, owner)) else {
+                break;
+            };
+            if runtime.apply(wake).await.is_err() {
+                break;
+            }
+            if !cx.update(|app| restore_loop(app, owner, runtime)) {
+                break;
+            }
+            futures_lite::future::yield_now().await;
+            continue;
+        }
+        // Idle read access stays in the existing owner. The borrowed wait
+        // holds only this loop; a host observation never dequeues a command.
         let Some(runtime) = cx.update(|app| {
             app.try_global::<ShellModules>()?
                 .live_notifications
@@ -134,46 +247,30 @@ async fn drive(cx: &mut AsyncApp, owner: &Attachment) {
                 .idle
                 .clone()
         }) else {
-            return;
+            break;
         };
-        let wake = runtime.wait().await;
+        enum Event {
+            Host,
+            Wire(crate::gpui_worker::Wake),
+            End,
+        }
+        let event = futures_lite::future::or(
+            async {
+                if changes.recv().await.is_ok() {
+                    Event::Host
+                } else {
+                    Event::End
+                }
+            },
+            async { Event::Wire(runtime.wait().await) },
+        )
+        .await;
         drop(runtime);
-        let Some(runtime) = cx.update(|app| {
-            app.try_global::<ShellModules>()?;
-            app.global_mut::<ShellModules>()
-                .live_notifications
-                .as_mut()
-                .filter(|slot| slot.matches(owner))?
-                .idle
-                .take()
-        }) else {
-            return;
-        };
-        let Ok(mut runtime) = Rc::try_unwrap(runtime) else {
-            break;
-        };
-        if runtime.apply(wake).await.is_err() {
-            break;
+        match event {
+            Event::Host => continue,
+            Event::Wire(wake) => delivered = Some(wake),
+            Event::End => break,
         }
-        let restored = cx.update(|app| {
-            if !app.has_global::<ShellModules>() {
-                return false;
-            }
-            let Some(slot) = app
-                .global_mut::<ShellModules>()
-                .live_notifications
-                .as_mut()
-                .filter(|slot| slot.matches(owner) && slot.idle.is_none())
-            else {
-                return false;
-            };
-            slot.idle = Some(Rc::new(runtime));
-            true
-        });
-        if !restored {
-            return;
-        }
-        futures_lite::future::yield_now().await;
     }
     cx.update(|app| {
         if let Some(slot) = take_owner(app, owner) {

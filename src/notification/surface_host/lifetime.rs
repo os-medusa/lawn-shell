@@ -2,6 +2,7 @@
 //! Read-only GPUI lifetimes, not role/session/identity authorization. Existing
 //! app and window owners withdraw exact stale attempts on the existing loop.
 use super::{Controller, Frame, Owner, Registry, Slot, close_root};
+use crate::notification::frame_assets::release_unbound_owned;
 use gpui::{
     AnyWindowHandle, App, AsyncApp, Subscription, Task, WaylandConnectionObservation,
     WaylandSurfaceObservation, Window,
@@ -79,9 +80,7 @@ pub(super) fn retire_slot(
         .filter(|modules| Rc::ptr_eq(control, modules.notification_controller()))
         .map(|modules| modules.notification_assets().clone());
     if let Some(assets) = assets {
-        assets
-            .borrow_mut()
-            .release_unbound(&control.borrow(), owner, &slot.frame, cx);
+        release_unbound_owned(control, &assets, owner, &slot.frame, cx);
     }
     if let Some(handle) = slot.handle {
         let _ = handle.update(cx, |_, w, app| close_root(w, app));

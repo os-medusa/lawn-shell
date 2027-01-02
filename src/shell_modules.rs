@@ -361,6 +361,14 @@ impl ShellModules {
                 dock_updated = Some(self.catalog.apply_dock(&mut self.dock, p.stamp.scope, pins));
             }
         }
+        #[cfg(all(
+            feature = "dbus",
+            feature = "native-frame-presentation",
+            feature = "native-output-inventory"
+        ))]
+        if advanced && let Some(runtime) = self.notification_runtime() {
+            runtime.wake();
+        }
         CatalogUpdate {
             accepted,
             generation,
@@ -514,6 +522,16 @@ impl ShellModules {
     #[cfg(feature = "dbus")]
     pub fn live_notifications(&self) -> Option<crate::notification::host::NotificationView<'_>> {
         self.live_notifications.as_ref()?.current()
+    }
+    #[cfg(all(
+        feature = "dbus",
+        feature = "native-frame-presentation",
+        feature = "native-output-inventory"
+    ))]
+    pub(crate) fn notification_runtime(
+        &self,
+    ) -> Option<&std::rc::Rc<crate::notification::runtime::State>> {
+        self.live_notifications.as_ref()?.presentation.as_ref()
     }
     /// One monotonic origin for future verified foreground jobs. UTC time
     /// remains display-only. No actual timer is armed by installation.

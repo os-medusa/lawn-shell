@@ -9,7 +9,9 @@ use crate::{
     notification::{
         admission::{Content, Controller, Frame, Output, Owner, Role},
         content_gate::{ConfigureContent, Outcome},
-        frame_assets::{FrameAssets, ViewLease, measured_stack},
+        frame_assets::{
+            FrameAssets, ViewLease, measured_stack, release_unbound_owned, release_view_owned,
+        },
         model::Notification,
         native_frame_presentation::{NativeContentGate, observe_root, track_root},
         presentation::BannerKey,
@@ -50,19 +52,7 @@ fn target(
     let target = modules
         .native_geometry()
         .target(mapping, frame.output.identity, cx)?;
-    let row = target.row();
-    let out = frame.output;
-    // Output stores thousandths (nearest); the source retains the exact
-    // numerator in 120ths. Distinct source scales never round to one value.
-    let scale_milli = (row.scale120.checked_mul(1000)?.checked_add(60)?) / 120;
-    if row.incarnation != out.identity
-        || row.bounds.x != out.x
-        || row.bounds.y != out.y
-        || u32::try_from(row.bounds.width).ok()? != out.width
-        || u32::try_from(row.bounds.height).ok()? != out.height
-        || row.rotation != out.transform
-        || scale_milli != out.scale_milli
-    {
+    if !frame.output.matches_row(target.row()) {
         return None;
     }
     let (resource, revision) = target.native_identity();
@@ -135,17 +125,20 @@ impl SurfaceHost {
         };
         let loop_owner = runtime.owner();
         let assets = modules.notification_assets().clone();
-        let Some(service) = runtime.coordinator() else {
+        let Some(view) = modules
+            .notification_runtime()
+            .and_then(|r| r.view(loop_owner, cx))
+        else {
             return false;
         };
-        if !service.can_present() {
+        if !view.can_present() {
             return false;
         }
         if let Some(state) = centre.as_mut() {
-            if !state.bind(service, &frame) {
+            if !state.bind(&view, &frame) {
                 return false;
             }
-        } else if service.center_open() || service.state().banners_suppressed() {
+        } else if view.center_open || view.banners_suppressed {
             return false;
         }
         let requested = frame.clone();
@@ -220,11 +213,7 @@ impl SurfaceHost {
                             // the lease. Drop GPUI images after this update.
                             cx.defer(move |cx| {
                                 release_control.borrow_mut().withdraw(pin);
-                                release_assets.borrow_mut().release_view(
-                                    &release_control.borrow(),
-                                    lease,
-                                    cx,
-                                );
+                                release_view_owned(&release_control, &release_assets, lease, cx);
                             });
                         });
                         Bound {
@@ -253,9 +242,7 @@ impl SurfaceHost {
             },
             move |f, cx| {
                 // No-op if a real bound view still owns these resources.
-                failed_assets
-                    .borrow_mut()
-                    .release_unbound(&failed_control.borrow(), owner, f, cx);
+                release_unbound_owned(&failed_control, &failed_assets, owner, f, cx);
             },
         )
     }
@@ -332,15 +319,10 @@ impl Bound {
         Some((configure.revision, self.control.borrow().selected_output()?))
     }
 
-    fn coordinator<'a>(
-        &self,
-        cx: &'a App,
-    ) -> Option<&'a crate::notification::coordinator::NotificationCoordinator> {
-        let runtime = cx.try_global::<ShellModules>()?.live_notifications()?;
-        if runtime.owner() != self.loop_owner {
-            return None;
-        }
-        runtime.coordinator()
+    fn view(&self, cx: &App) -> Option<Rc<crate::notification::runtime::ViewSnapshot>> {
+        cx.try_global::<ShellModules>()?
+            .notification_runtime()?
+            .view(self.loop_owner, cx)
     }
 
     /// Reconstruct banner rows from the sole current notification service
@@ -352,24 +334,11 @@ impl Bound {
     ) -> Option<(ConfigureContent, Vec<(BannerKey, Notification)>)> {
         let (epoch, out) = self.native_state(w, cx)?;
         let f = &self.requested;
-        let service = self.coordinator(cx)?;
-        let state = service.state();
-        if !service.can_present() || service.center_open() || state.banners_suppressed() {
+        let view = self.view(cx)?;
+        if !view.can_present() || view.center_open || view.banners_suppressed {
             return None;
         }
-        let mut notes = state
-            .banners()
-            .map(|n| {
-                Some((
-                    BannerKey {
-                        id: n.id,
-                        generation: state.banner_generation(n.id)?,
-                    },
-                    n.clone(),
-                ))
-            })
-            .collect::<Option<Vec<_>>>()?;
-        notes.reverse(); // NotificationState appends new banners; Stack is newest-first.
+        let notes = view.banners.clone();
         let control = self.control.borrow();
         let reference = self.assets.borrow();
         let snapshot = reference.prepared_snapshot(&control, self.lease)?;

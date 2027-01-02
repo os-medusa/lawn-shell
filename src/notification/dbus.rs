@@ -10,6 +10,12 @@ use super::{
     storage::ImageHint,
 };
 use async_channel::{Receiver, Sender, TrySendError};
+#[cfg(all(
+    feature = "gui",
+    feature = "native-frame-presentation",
+    feature = "native-output-inventory"
+))]
+use std::sync::Weak;
 use std::{
     collections::HashMap,
     sync::{
@@ -397,6 +403,12 @@ impl WireSettings {
     ) -> zbus::Result<()>;
 }
 struct Inbox {
+    #[cfg(all(
+        feature = "gui",
+        feature = "native-frame-presentation",
+        feature = "native-output-inventory"
+    ))]
+    sender: Sender<Command>,
     receiver: Receiver<Command>,
     ready: Arc<AtomicBool>,
 }
@@ -445,22 +457,127 @@ fn bridge(capabilities: Capabilities) -> (WireServer, Inbox) {
     let ready = Arc::new(AtomicBool::new(false));
     (
         WireServer {
+            #[cfg(all(
+                feature = "gui",
+                feature = "native-frame-presentation",
+                feature = "native-output-inventory"
+            ))]
+            sender: sender.clone(),
+            #[cfg(not(all(
+                feature = "gui",
+                feature = "native-frame-presentation",
+                feature = "native-output-inventory"
+            )))]
             sender,
             ready: ready.clone(),
             capabilities,
         },
-        Inbox { receiver, ready },
+        Inbox {
+            #[cfg(all(
+                feature = "gui",
+                feature = "native-frame-presentation",
+                feature = "native-output-inventory"
+            ))]
+            sender,
+            receiver,
+            ready,
+        },
     )
+}
+
+/// Synchronous stop and actual transport liveness of the one service.
+/// This weak observation cannot retain a service name or a writer lease.
+#[cfg(all(
+    feature = "gui",
+    feature = "native-frame-presentation",
+    feature = "native-output-inventory"
+))]
+#[derive(Clone)]
+pub(crate) struct NotificationStop {
+    connection: Weak<Connection>,
+    receiver: Receiver<Command>,
+    ready: Arc<AtomicBool>,
+    retired: Receiver<()>,
+}
+#[cfg(all(
+    feature = "gui",
+    feature = "native-frame-presentation",
+    feature = "native-output-inventory"
+))]
+impl NotificationStop {
+    pub(crate) fn stop(&self) {
+        stop_admission(&self.receiver, &self.ready);
+    }
+    fn connected(&self) -> bool {
+        !self.receiver.is_closed() && self.connection.upgrade().is_some_and(|c| !c.is_closed())
+    }
+    pub(crate) fn is_current(&self) -> bool {
+        self.connected() && self.ready.load(Ordering::Acquire)
+    }
+    pub(crate) async fn retired(&self) {
+        if self.is_current() {
+            let _ = self.retired.recv().await;
+        }
+    }
 }
 
 /// Owns one fresh session-bus connection and *both* legacy names. Call before
 /// loading shared history/settings; activation is deliberately separate. On
 /// ownership conflict the whole connection closes without requesting replacement.
 pub struct NotificationBus {
-    connection: Connection,
+    connection: Arc<Connection>,
     inbox: Inbox,
+    #[cfg(all(
+        feature = "gui",
+        feature = "native-frame-presentation",
+        feature = "native-output-inventory"
+    ))]
+    retired: Receiver<()>,
+    #[cfg(all(
+        feature = "gui",
+        feature = "native-frame-presentation",
+        feature = "native-output-inventory"
+    ))]
+    _retirement: zbus::Task<()>,
 }
 impl NotificationBus {
+    fn from_connection(connection: Connection, inbox: Inbox) -> Self {
+        #[cfg(all(
+            feature = "gui",
+            feature = "native-frame-presentation",
+            feature = "native-output-inventory"
+        ))]
+        let (retired, retirement) = {
+            let (ended, retired) = async_channel::bounded(1);
+            let observed = connection.clone();
+            let closed = inbox.sender.clone();
+            // Existing transport executor, no second service or polling.
+            let retirement = connection.executor().spawn(
+                async move {
+                    futures_lite::future::race(observed.closed(), closed.closed()).await;
+                    ended.close();
+                },
+                "notification lifetime",
+            );
+            (retired, retirement)
+        };
+        Self {
+            connection: Arc::new(connection),
+            inbox,
+            #[cfg(all(
+                feature = "gui",
+                feature = "native-frame-presentation",
+                feature = "native-output-inventory"
+            ))]
+            retired,
+            #[cfg(all(
+                feature = "gui",
+                feature = "native-frame-presentation",
+                feature = "native-output-inventory"
+            ))]
+            _retirement: retirement,
+        }
+    }
     pub async fn connect(capabilities: Capabilities) -> zbus::Result<Self> {
         Self::connect_with_builder(Builder::session()?, capabilities).await
     }
@@ -492,7 +609,7 @@ impl NotificationBus {
                 }
             }
         }
-        Ok(Self { connection, inbox })
+        Ok(Self::from_connection(connection, inbox))
     }
     /// Test-only seam for a fixture-owned private daemon. Production startup
     /// always constructs the session builder itself.
@@ -521,7 +638,7 @@ impl NotificationBus {
     /// disconnect after a job completes but before its foreground resume.
     #[cfg(all(test, feature = "dbus-tests"))]
     pub(super) fn test_connection(&self) -> Connection {
-        self.connection.clone()
+        self.connection.as_ref().clone()
     }
     #[cfg(all(test, feature = "dbus-tests"))]
     pub(super) async fn test_fixture(
@@ -562,7 +679,7 @@ impl NotificationBus {
             .build()
             .await
             .unwrap();
-        (Self { connection, inbox }, peer, probe)
+        (Self::from_connection(connection, inbox), peer, probe)
     }
     pub fn is_connected(&self) -> bool {
         !self.connection.is_closed() && !self.inbox.receiver.is_closed()
@@ -583,6 +700,20 @@ impl NotificationBus {
         let command = self.inbox.receiver.try_recv().ok()?;
         self.can_receive_commands().then_some(command)
     }
+    #[cfg(all(
+        feature = "gui",
+        feature = "native-frame-presentation",
+        feature = "native-output-inventory"
+    ))]
+    pub(super) fn stop_handle(&self) -> NotificationStop {
+        NotificationStop {
+            connection: Arc::downgrade(&self.connection),
+            receiver: self.inbox.receiver.clone(),
+            ready: self.inbox.ready.clone(),
+            retired: self.retired.clone(),
+        }
+    }
+
     /// Wait for work without polling. The single foreground consumer may
     /// race this future with its timer; cancellation before readiness does
     /// not dequeue a command. Once a command is received, no further await
@@ -662,7 +793,7 @@ impl NotificationBus {
     }
     pub async fn shutdown(self) -> zbus::Result<()> {
         self.inbox.deactivate();
-        self.connection.close().await
+        self.connection.as_ref().clone().close().await
     }
 }
 #[derive(Clone, Copy, Debug)]

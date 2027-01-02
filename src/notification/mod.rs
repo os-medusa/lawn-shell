@@ -76,3 +76,10 @@ pub(crate) mod isolated_smoke_target;
 #[cfg(feature = "isolated-content-smoke")]
 #[doc(hidden)]
 pub use hosted_content_probe::run as run_isolated_content_smoke;
+
+#[cfg(all(
+    feature = "dbus",
+    feature = "native-frame-presentation",
+    feature = "native-output-inventory"
+))]
+pub mod runtime;

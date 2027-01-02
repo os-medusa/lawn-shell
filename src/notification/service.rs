@@ -2,6 +2,12 @@
 //! Single notification service lifecycle, driven by the shell's shared
 //! foreground event loop. The serial worker is supplied by that runtime;
 //! this module creates neither an executor nor a second process/loop.
+#[cfg(all(
+    feature = "dbus",
+    feature = "native-frame-presentation",
+    feature = "native-output-inventory"
+))]
+use super::dbus::NotificationStop;
 use super::{
     cache_image::{ImageRowPin, PinnedNotificationImages},
     coordinator::{Batch, NotificationCoordinator, SessionState},
@@ -202,6 +208,14 @@ impl NotificationService {
             .as_ref()
             .filter(|live| live.bus.is_connected())
             .map(|live| &live.coordinator)
+    }
+    #[cfg(all(
+        feature = "dbus",
+        feature = "native-frame-presentation",
+        feature = "native-output-inventory"
+    ))]
+    pub(crate) fn stop_handle(&self) -> Option<NotificationStop> {
+        Some(self.live.as_ref()?.bus.stop_handle())
     }
     /// Only race the receive with timers; once a command is delivered, run
     /// its dispatch to completion before dequeuing another. None is terminal.
