@@ -19,6 +19,18 @@ an actual notification or native lifetime event (at most one additional
 later-turn attempt after a failed read). No polling.
 
 Consumers must read current and recheck the exact observation on use.
+If startup or geometry observation is canceled during D-Bus match
+registration, the already-started registration settles on the same
+connection's executor and its returned stream is dropped. This avoids
+leaking a match registration on the caller's shared bus; it is not a
+second listener or application event loop. During setup all already-active
+signal streams drain only a bounded number of ready messages per poll;
+pending registration and owner verification are also polled every turn.
+Setup completion with an undrained event budget fails conservatively.
+Dropping the sole lifecycle reader also terminates its retained observer
+task through the existing channel's closure. The independently pinned geometry
+transport refuses terminal owner changes and preserves pre-read geometry
+hints for its caller's existing gate.
 The reader also rejects a locally observed closed state of the same
 D-Bus connection without waiting for the foreground task to process it.
 This cannot detect remote events not yet delivered to the connection.

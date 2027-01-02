@@ -2,6 +2,9 @@
 
 pub mod notification;
 
+#[cfg(feature = "dbus")]
+pub(crate) mod dbus_subscription;
+
 #[cfg(all(feature = "gui", feature = "dbus"))]
 pub mod gpui_worker;
 

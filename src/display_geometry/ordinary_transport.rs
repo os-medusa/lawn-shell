@@ -11,7 +11,11 @@ use super::{
     },
 };
 use futures_lite::{StreamExt, future::or};
-use std::future::Future;
+use std::{
+    collections::VecDeque,
+    future::{Future, poll_fn},
+    task::{Context, Poll},
+};
 use zbus::{
     Connection, MatchRule, Message, MessageStream, fdo::DBusProxy, message::Type,
     names::OwnedUniqueName,
@@ -86,6 +90,9 @@ pub struct GeometryTransport {
     owner: OwnedUniqueName,
     owners: MessageStream,
     hints: MessageStream,
+    // Actual changes consumed while settling the first owner check. They
+    // still reach the same caller gate before its first accepted read.
+    setup_pending: VecDeque<Change>,
     retired: bool,
 }
 
@@ -175,6 +182,29 @@ async fn race<T>(
 }
 
 impl GeometryTransport {
+    fn drain_owner_setup(&mut self, cx: &mut Context<'_>) -> zbus::Result<bool> {
+        if self.connection.is_closed() {
+            return Err(zbus::Error::Failure("geometry transport retired".into()));
+        }
+        let owners_drained =
+            crate::dbus_subscription::drain_ready_setup(&mut self.owners, cx, |message| {
+                lifecycle::owner_changed(message).is_none()
+            })?;
+        let hints_drained =
+            crate::dbus_subscription::drain_ready_setup(&mut self.hints, cx, |message| {
+                match geometry_change(message, &self.owner) {
+                    None => true,
+                    Some(Change::Retired) => false,
+                    Some(change) if self.setup_pending.len() < 32 => {
+                        self.setup_pending.push_back(change);
+                        true
+                    }
+                    Some(_) => false,
+                }
+            })?;
+        Ok(owners_drained && hints_drained)
+    }
+
     /// Install both subscriptions before the first service-owner read.
     /// The supplied owner and connection must belong to the caller's
     /// independently verified association. A name lookup is merely an
@@ -210,28 +240,87 @@ impl GeometryTransport {
             .interface(INTERFACE)
             .ok()?
             .build();
-        let owners = MessageStream::for_match_rule(owner_rule, &connection, Some(32))
+        let mut owners = crate::dbus_subscription::subscribe_settled(&connection, owner_rule, 32)
             .await
             .ok()?;
-        let hints = MessageStream::for_match_rule(hint_rule, &connection, Some(32))
-            .await
-            .ok()?;
-        if !current_owner(&connection, &owner).await || connection.is_closed() {
-            return None;
-        }
-        Some(Self {
+        let hints = crate::dbus_subscription::subscribe_draining(
+            &connection,
+            hint_rule,
+            32,
+            &mut owners,
+            // Unlike the initial lifecycle reader, this transport already
+            // pins an independently verified owner. Any daemon owner edge
+            // retires that association; never substitute a replacement.
+            |message| lifecycle::owner_changed(message).is_none(),
+        )
+        .await
+        .ok()?;
+        let mut transport = Self {
             connection,
             owner,
             owners,
             hints,
+            setup_pending: VecDeque::new(),
             retired: false,
-        })
+        };
+        // Keep both bounded streams polled during the actual owner check.
+        // Geometry hints are not ownership changes: retain their order for
+        // the caller's existing gate. A terminal edge or overflow refuses
+        // the attachment, never certifies a stale association.
+        let bus = transport.connection.clone();
+        let owner = transport.owner.clone();
+        let verify = current_owner(&bus, &owner);
+        futures_lite::pin!(verify);
+        let verified = or(
+            async {
+                bus.closed().await;
+                false
+            },
+            poll_fn(|cx| {
+                let Ok(drained) = transport.drain_owner_setup(cx) else {
+                    return Poll::Ready(false);
+                };
+                // Even a continuously ready stream cannot starve the
+                // pending owner-check reply or this bounded setup poll.
+                match verify.as_mut().poll(cx) {
+                    Poll::Ready(result) => Poll::Ready(
+                        result
+                            && drained
+                            // The reply just completed; honor locally queued
+                            // terminal edges before returning the transport.
+                            && transport.drain_owner_setup(cx).unwrap_or(false),
+                    ),
+                    Poll::Pending => {
+                        if !drained {
+                            cx.waker().wake_by_ref();
+                        }
+                        Poll::Pending
+                    }
+                }
+            }),
+        )
+        .await;
+        if !verified {
+            return None;
+        }
+        (!transport.connection.is_closed()).then_some(transport)
     }
 
     /// Wait for the next actual change while a geometry mapping is retained.
     /// The host must also observe its existing native output/renderer and
     /// independent host-lifetime invalidations. Retired is terminal.
     pub async fn changed(&mut self) -> Change {
+        if self.retired || self.connection.is_closed() {
+            self.retired = true;
+            return Change::Retired;
+        }
+        if let Some(change) = self.setup_pending.pop_front() {
+            return change;
+        }
+        self.next_change().await
+    }
+
+    async fn next_change(&mut self) -> Change {
         if self.retired || self.connection.is_closed() {
             self.retired = true;
             return Change::Retired;

@@ -152,8 +152,9 @@ impl Observer {
             async move |cx| {
                 // Race the entire retained observation task, including its
                 // first subscription/read, against the same socket's real
-                // terminal notification. No separate transport or task.
-                or(state.connection.closed(), async {
+                // terminal notification and the sole reader's retirement.
+                // No separate transport, channel, or task.
+                or(or(state.connection.closed(), state.wake.closed()), async {
                     let _ = drive(&state.connection, &state, cx).await;
                 })
                 .await;
@@ -323,10 +324,23 @@ async fn drive(connection: &Connection, state: &State, cx: &mut AsyncApp) -> zbu
         .interface(INTERFACE)?
         .member(wire::INVALIDATED)?
         .build();
-    // Install both exact subscriptions before any owner or service read.
-    let mut owners = MessageStream::for_match_rule(owner_rule, connection, Some(32)).await?;
-    let mut hints = MessageStream::for_match_rule(hint_rule, connection, Some(32)).await?;
+    // Construct the daemon proxy before any bounded signal streams are active.
+    // There is no DisplayConfig owner read until both subscriptions exist.
     let proxy = DBusProxy::new(connection).await?;
+    // Install both exact subscriptions before any owner or service read.
+    let mut owners =
+        crate::dbus_subscription::subscribe_settled(connection, owner_rule, 32).await?;
+    let mut hints = crate::dbus_subscription::subscribe_draining(
+        connection,
+        hint_rule,
+        32,
+        &mut owners,
+        // There is no lifecycle observation yet. An actual earlier owner
+        // transition is covered by the initial fresh unique-owner read;
+        // malformed daemon events remain terminal.
+        |message| wire::owner_changed(message) != Some(false),
+    )
+    .await?;
     let mut high = HighWater::default();
     'observe: while state.ensure_live() {
         state.withdraw();
