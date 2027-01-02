@@ -1,15 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Read-only projection of the explicit Lawn Dock TOML document. Format from
-//! lawn-dock 57472a4 (preferences.rs and Pins::load). No paths, migration,
-//! default pin seeding, writes or material/visibility authority here.
+//! lawn-dock 57472a4 (preferences.rs and Pins::load), c4d265c (config_path).
+//! Production supplies explicit XDG roots for one read-only snapshot. No
+//! migration, default pin seeding, writes or material/visibility authority.
 use super::{
     model::{MAX_PINS, app_id},
     presentation::{Direction, DockOptions, DockStyle, Visibility},
 };
-use std::collections::BTreeSet;
+use std::{
+    collections::BTreeSet,
+    fs::OpenOptions,
+    io::{self, Read},
+    os::unix::fs::OpenOptionsExt,
+    path::{Component, Path, PathBuf},
+};
 use toml::Table;
 
 const MAX_DOCUMENT_BYTES: usize = 64 * 1024;
+const CONFIG_FILE: &str = "ru.medusium.lawn.Dock.toml";
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum OverviewBehavior {
@@ -24,6 +32,50 @@ pub enum MaterialPreset {
     Frosted,
     Solid,
 }
+/// Retained exact source spelling and order. Legacy app and Bundle paths
+/// remain inert; this snapshot never opens them or infers installed identity.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Pin {
+    Desktop(String),
+    LegacyApp(String),
+    Bundle(String),
+}
+impl Pin {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Desktop(id) | Self::LegacyApp(id) | Self::Bundle(id) => id,
+        }
+    }
+    fn parse(id: &str) -> Option<Self> {
+        if id.is_empty() || id.contains(['\n', '\r', '\0']) {
+            return None;
+        }
+        let path = Path::new(id);
+        if path.is_absolute() {
+            if !path
+                .components()
+                .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
+            {
+                return None;
+            }
+            return match path.extension()?.to_str()? {
+                "app" => Some(Self::LegacyApp(id.to_owned())),
+                "bundle" => Some(Self::Bundle(id.to_owned())),
+                _ => None,
+            };
+        }
+        (id.ends_with(".desktop") && !id.contains(['/', '\\']))
+            .then(|| Self::Desktop(id.to_owned()))
+    }
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PinSource {
+    /// The current array, even explicitly empty, wins over the legacy list.
+    Current,
+    Legacy,
+    /// Neither pin source exists; never seed or rewrite either file here.
+    Absent,
+}
 /// A complete effective settings snapshot. Private fields ensure invalid
 /// settings cannot be constructed by callers. Material/overview are retained
 /// for the future host; stock strip continues using its opaque fallback.
@@ -35,6 +87,8 @@ pub struct DockSettings {
     glass_tint: f64,
     minimized_area: bool,
     pins: Vec<String>,
+    retained: Vec<Pin>,
+    pin_source: PinSource,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SettingsError {
@@ -42,35 +96,138 @@ pub enum SettingsError {
     MalformedDocument,
     MissingPins,
     InvalidPins,
-    /// Standalone Dock supports path/package pins; shared Shell catalog has
-    /// no canonical relation for them yet. Refuse this whole projection.
+    /// The explicit strict parser rejects unsupported aliases. Production
+    /// loading retains valid legacy pins inertly rather than dropping them.
     UnsupportedPin,
+    MissingConfigRoot,
+    Read,
+    NotRegular,
     InvalidPreference(&'static str),
 }
+/// Same explicit XDG_CONFIG_HOME/HOME precedence as standalone Dock.
+/// No environment or file lookup is used to discover a different owner.
+pub fn config_path(
+    config_home: Option<&Path>,
+    home: Option<&Path>,
+) -> Result<PathBuf, SettingsError> {
+    config_home
+        .filter(|p| p.is_absolute())
+        .map(Path::to_path_buf)
+        .or_else(|| home.filter(|p| p.is_absolute()).map(|p| p.join(".config")))
+        .map(|p| p.join("medusium").join(CONFIG_FILE))
+        .ok_or(SettingsError::MissingConfigRoot)
+}
+fn read_optional(path: &Path) -> Result<Option<String>, SettingsError> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(SettingsError::Read),
+    };
+    if !file.metadata().map_err(|_| SettingsError::Read)?.is_file() {
+        return Err(SettingsError::NotRegular);
+    }
+    let mut bytes = Vec::new();
+    file.take((MAX_DOCUMENT_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| SettingsError::Read)?;
+    if bytes.len() > MAX_DOCUMENT_BYTES {
+        return Err(SettingsError::TooLarge);
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| SettingsError::MalformedDocument)
+}
+fn parse_document(document: &str) -> Result<Table, SettingsError> {
+    if document.len() > MAX_DOCUMENT_BYTES {
+        return Err(SettingsError::TooLarge);
+    }
+    document
+        .parse()
+        .map_err(|_| SettingsError::MalformedDocument)
+}
+fn current_values(root: &Table) -> Result<Option<Vec<&str>>, SettingsError> {
+    let Some(raw) = root.get("pinned") else {
+        return Ok(None);
+    };
+    let values = raw.as_array().ok_or(SettingsError::InvalidPins)?;
+    values
+        .iter()
+        .map(|value| value.as_str().ok_or(SettingsError::InvalidPins))
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
+}
 impl DockSettings {
+    /// Existing explicit detached parser: complete, supported pinned array
+    /// only. Its previous strict behavior and preference parser remain intact.
     pub fn parse(document: &str) -> Result<Self, SettingsError> {
-        if document.len() > MAX_DOCUMENT_BYTES {
-            return Err(SettingsError::TooLarge);
-        }
-        let root: Table = document
-            .parse()
-            .map_err(|_| SettingsError::MalformedDocument)?;
-        let raw = root.get("pinned").ok_or(SettingsError::MissingPins)?;
-        let array = raw.as_array().ok_or(SettingsError::InvalidPins)?;
-        if array.len() > MAX_PINS {
+        let root = parse_document(document)?;
+        let values = current_values(&root)?.ok_or(SettingsError::MissingPins)?;
+        if values.len() > MAX_PINS {
             return Err(SettingsError::InvalidPins);
         }
-        // Standalone Pins::load keeps the first occurrence in persisted order.
+        Self::from_document(&root, values, PinSource::Current, true)
+    }
+    /// Production's bounded read-only config snapshot. Never rewrite unknown
+    /// TOML keys/comments or legacy files, acquire a writer lock, or seed pins.
+    /// A live standalone writer is not an ownership handoff.
+    pub fn load(config_home: Option<&Path>, home: Option<&Path>) -> Result<Self, SettingsError> {
+        let path = config_path(config_home, home)?;
+        let root = match read_optional(&path)? {
+            Some(document) => parse_document(&document)?,
+            None => Table::new(),
+        };
+        if let Some(values) = current_values(&root)? {
+            return Self::from_document(&root, values, PinSource::Current, false);
+        }
+        let legacy = path
+            .parent()
+            .and_then(Path::parent)
+            .ok_or(SettingsError::MissingConfigRoot)?
+            .join("lawn-dock")
+            .join("pins");
+        match read_optional(&legacy)? {
+            Some(data) => Self::from_document(&root, data.lines(), PinSource::Legacy, false),
+            None => Self::from_document(&root, std::iter::empty(), PinSource::Absent, false),
+        }
+    }
+    fn from_document<'a>(
+        root: &Table,
+        values: impl IntoIterator<Item = &'a str>,
+        source: PinSource,
+        strict: bool,
+    ) -> Result<Self, SettingsError> {
+        // One parser and active projection. Standalone Pins::load keeps the
+        // first exact spelling in persisted order; historical plain-text
+        // legacy list skips bad lines, but current TOML remains strict.
         let mut unique = BTreeSet::new();
         let mut pins = Vec::new();
-        for value in array {
-            let id = value.as_str().ok_or(SettingsError::InvalidPins)?;
-            if !app_id(id) {
+        let mut retained = Vec::new();
+        for id in values {
+            if strict && !app_id(id) {
                 return Err(SettingsError::UnsupportedPin);
             }
-            if unique.insert(id) {
-                pins.push(id.to_owned());
+            let Some(pin) = Pin::parse(id) else {
+                if source == PinSource::Legacy {
+                    continue;
+                }
+                return Err(SettingsError::InvalidPins);
+            };
+            if !unique.insert(id) {
+                continue;
             }
+            if let Pin::Desktop(id) = &pin
+                && app_id(id)
+            {
+                pins.push(id.clone());
+            }
+            retained.push(pin);
+        }
+        if pins.len() > MAX_PINS {
+            return Err(SettingsError::InvalidPins);
         }
         let mut settings = Self {
             options: DockOptions::default(),
@@ -79,6 +236,8 @@ impl DockSettings {
             glass_tint: 0.5,
             minimized_area: true,
             pins,
+            retained,
+            pin_source: source,
         };
         let Some(dock) = root.get("dock") else {
             return Ok(settings);
@@ -170,8 +329,19 @@ impl DockSettings {
     pub fn minimized_area(&self) -> bool {
         self.minimized_area
     }
+    /// Only supported exact keys for the existing Dock model, not proof of
+    /// installed applications. The one shared catalog resolves separately.
     pub fn pins(&self) -> &[String] {
         &self.pins
+    }
+    pub fn retained_pins(&self) -> &[Pin] {
+        &self.retained
+    }
+    pub fn unsupported_pin_count(&self) -> usize {
+        self.retained.len() - self.pins.len()
+    }
+    pub fn pin_source(&self) -> PinSource {
+        self.pin_source
     }
 }
 

@@ -5,7 +5,7 @@
 //! descriptor-safe notification::installed_apps. No scan, path, Exec, PID,
 //! normalization, launch, D-Bus or environment lookup in this adapter.
 use crate::{
-    dock::model::{Application as DockApp, DockModel, Scope as DockScope},
+    dock::model::{Application as DockApp, DockModel, Scope as DockScope, app_id as dock_app_id},
     launcher::{
         launch::{EntryKind, Launcher, VerifiedEntry},
         model::App,
@@ -66,11 +66,7 @@ fn valid(r: &Record) -> bool {
         && a.categories.len() <= 64
         && a.categories.iter().all(|s| s.len() <= 128)
         && r.dock_id.as_ref().is_none_or(|key| {
-            id(key, MAX_DOCK)
-                && key.ends_with(".desktop")
-                && !key.contains(['/', '\\'])
-                && !a.name.is_empty()
-                && text(&a.name, MAX_DOCK)
+            id(key, MAX_DOCK) && dock_app_id(key) && !a.name.is_empty() && text(&a.name, MAX_DOCK)
         })
         && r.notification
             .as_ref()

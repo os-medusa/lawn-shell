@@ -4,6 +4,7 @@
 //! timer, environment fallback or process/launch authority is introduced.
 use crate::{
     application_catalog::{CatalogFence, MAX_RECORDS, Record, Stamp},
+    dock::model::app_id as dock_app_id,
     launcher::{launch::EntryKind, locale::LauncherLocale, model::App as LauncherApp},
     shell_modules::ShellModules,
 };
@@ -147,11 +148,9 @@ fn project(entries: &[Rc<DesktopEntry>], inputs: &CatalogInputs) -> Option<Vec<R
             && !inputs.self_entries.contains(&entry.id)
             && entry.should_show_in(&inputs.desktops);
         let dock_id = ordinary_id.filter(|id| {
-            visible
-                && text(id, MAX_DOCK)
-                && !id.contains(['/', '\\'])
-                && id.ends_with(".desktop")
-                && text(&entry.name, MAX_DOCK)
+            // The registry row remains available to Launcher even when
+            // the Dock's reserved visual-key space cannot represent it.
+            visible && dock_app_id(id) && text(&entry.name, MAX_DOCK)
         });
         records.push(Record {
             app: LauncherApp {

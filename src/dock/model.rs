@@ -168,8 +168,13 @@ pub struct Intent {
 fn textual(value: &str) -> bool {
     !value.is_empty() && value.len() <= MAX_TEXT && !value.chars().any(char::is_control)
 }
-pub(super) fn app_id(value: &str) -> bool {
-    textual(value) && value.ends_with(".desktop") && !value.contains(['/', '\\'])
+/// Dock row key space reserves leading '@' for source strip controls and
+/// minimized task keys. Preserve the original unsupported pin separately.
+pub(crate) fn app_id(value: &str) -> bool {
+    textual(value)
+        && !value.starts_with('@')
+        && value.ends_with(".desktop")
+        && !value.contains(['/', '\\'])
 }
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Association {
