@@ -105,37 +105,130 @@ fn local_bus_address(address: zbus::Address, published_guid: &str) -> Option<zbu
 }
 
 #[cfg(feature = "dbus")]
+use crate::display_geometry::{
+    ordinary_transport::{Change, GeometryTransport},
+    supervised::{Qualified, attach, fresh_scope, qualify},
+};
+
+#[cfg(feature = "dbus")]
+fn same_session_targets(
+    original: &gpui::LawnGeometryPublication,
+    next: &gpui::LawnGeometryPublication,
+) -> bool {
+    original.bus_guid == next.bus_guid
+        && original.unique_owner == next.unique_owner
+        && original.lifecycle_revision == next.lifecycle_revision
+        && original.dock_incarnation == next.dock_incarnation
+        && original.panel_incarnation == next.panel_incarnation
+        && next.geometry_revision >= original.geometry_revision
+}
+
+#[cfg(feature = "dbus")]
+fn revoke(scope: crate::display_geometry::mapping::Scope, cx: &mut AsyncApp) {
+    cx.update_global::<ShellModules, _>(|m, _| m.native_geometry_mut().revoke(scope));
+}
+
+#[cfg(feature = "dbus")]
+async fn refresh(
+    original: &gpui::LawnGeometryPublication,
+    prior: &Qualified,
+    transport: &mut GeometryTransport,
+    host: &LawnShellHostObservation,
+    cx: &mut AsyncApp,
+) -> Result<
+    (
+        gpui::LawnGeometryWatch,
+        gpui::LawnGeometryObservation,
+        Qualified,
+    ),
+    StartupError,
+> {
+    // Repeated, explicitly observed changes may coalesce, but cannot loop
+    // indefinitely or create concurrent children. The outer deadline covers all attempts.
+    for attempt in 0..4 {
+        if attempt > 0 {
+            async_io::Timer::after(Duration::from_millis(32)).await;
+        }
+        let watch = cx
+            .update(|app| app.watch_lawn_geometry(host))
+            .ok_or(StartupError::SupervisedPublisherUnavailable)?;
+        let receipt = or(
+            async {
+                match transport.changed().await {
+                    Change::Geometry(_) => Err(StartupError::SupervisedGeometryChanged),
+                    _ => Err(StartupError::SupervisedPublisherUnavailable),
+                }
+            },
+            publisher(&watch),
+        )
+        .await;
+        let receipt = match receipt {
+            Err(StartupError::SupervisedGeometryChanged) => continue,
+            other => other?,
+        };
+        let Some(gpui::LawnGeometryState::Published(next)) = receipt.state() else {
+            return Err(StartupError::SupervisedPublisherUnavailable);
+        };
+        if receipt.host() != host || !same_session_targets(original, next) {
+            return Err(StartupError::SupervisedPublisherUnavailable);
+        }
+        let scope =
+            fresh_scope(Some(prior.scope)).ok_or(StartupError::SupervisedMappingUnavailable)?;
+        let result = or(
+            async {
+                receipt.invalidated().await;
+                Err(StartupError::SupervisedGeometryChanged)
+            },
+            qualify(transport, scope, &receipt, cx),
+        )
+        .await;
+        match result {
+            Ok(q) if prior.panel.same_binding(&q.panel) && prior.dock.same_binding(&q.dock) => {
+                return Ok((watch, receipt, q));
+            }
+            Err(StartupError::SupervisedGeometryChanged) => revoke(scope, cx),
+            _ => {
+                revoke(scope, cx);
+                return Err(StartupError::SupervisedMappingUnavailable);
+            }
+        }
+    }
+    Err(StartupError::SupervisedMappingUnavailable)
+}
+
+#[cfg(feature = "dbus")]
 async fn active(
     host: LawnShellHostObservation,
     entered: &std::cell::Cell<bool>,
     cx: &mut AsyncApp,
 ) -> Result<(), StartupError> {
-    use crate::display_geometry::supervised::qualify;
     use gpui::LawnPassiveRoleStatus::{Accepted, Pending};
-    let watch = cx
+    let mut watch = cx
         .update(|app| app.watch_lawn_geometry(&host))
         .ok_or(StartupError::SupervisedPublisherUnavailable)?;
+    let scope = fresh_scope(None).ok_or(StartupError::SupervisedMappingUnavailable)?;
     let setup = async {
         let receipt = publisher(&watch).await?;
+        let Some(gpui::LawnGeometryState::Published(p)) = receipt.state() else {
+            return Err(StartupError::SupervisedPublisherUnavailable);
+        };
+        let address = local_bus_address(
+            zbus::Address::session().map_err(|_| StartupError::SupervisedMappingUnavailable)?,
+            &p.bus_guid,
+        )
+        .ok_or(StartupError::SupervisedMappingUnavailable)?;
         let setup = async {
-            let Some(gpui::LawnGeometryState::Published(p)) = receipt.state() else {
-                return Err(StartupError::SupervisedPublisherUnavailable);
-            };
-            let address = local_bus_address(
-                zbus::Address::session().map_err(|_| StartupError::SupervisedMappingUnavailable)?,
-                &p.bus_guid,
-            )
-            .ok_or(StartupError::SupervisedMappingUnavailable)?;
             let bus = zbus::connection::Builder::address(address)
                 .map_err(|_| StartupError::SupervisedMappingUnavailable)?
                 .auth_mechanism(zbus::AuthMechanism::External)
                 .build()
                 .await
                 .map_err(|_| StartupError::SupervisedMappingUnavailable)?;
-            let q = qualify(bus, &receipt, cx).await?;
-            Ok::<_, StartupError>(q)
+            let mut transport = attach(bus, &receipt).await?;
+            let q = qualify(&mut transport, scope, &receipt, cx).await?;
+            Ok((transport, q))
         };
-        let q = or(
+        let (transport, q) = or(
             async {
                 receipt.invalidated().await;
                 Err(StartupError::SupervisedPublisherUnavailable)
@@ -143,71 +236,131 @@ async fn active(
             setup,
         )
         .await?;
-        Ok::<_, StartupError>((receipt, q))
+        Ok::<_, StartupError>((p.clone(), receipt, transport, q))
     };
-    let (receipt, mut q) = or(
+    let setup = or(
         async {
-            async_io::Timer::after(std::time::Duration::from_secs(8)).await;
+            async_io::Timer::after(Duration::from_secs(8)).await;
             Err(StartupError::SupervisedMappingUnavailable)
         },
         setup,
     )
-    .await?;
-
-    let end = async {
-        let bootstrap = async {
-            let opening =
-                cx.update(|app| crate::scoped_views::open(q.panel.clone(), q.dock.clone(), app));
-            let pair = opening
-                .await
-                .map_err(|_| StartupError::PassiveRootsUnavailable)?;
-            loop {
-                let [p, d] = cx
-                    .update(|app| pair.observe(app))
-                    .ok_or(StartupError::PassiveRootsUnavailable)?;
-                match (p.status(), d.status()) {
-                    (Some(Accepted), Some(Accepted)) => return Ok((pair, p, d)),
-                    (Some(Pending | Accepted), Some(Pending | Accepted)) => {
-                        or(p.invalidated(), d.invalidated()).await
-                    }
-                    _ => return Err(StartupError::PassiveRootsUnavailable),
-                }
-            }
-        };
-        // One deadline spans both opens and both acceptances. A partially
-        // constructed pair owns the cancellation of exactly its own windows.
-        let (pair, p, d) = or(
-            async {
-                async_io::Timer::after(PASSIVE_ROOTS_TIMEOUT).await;
-                Err(StartupError::PassiveRootsUnavailable)
-            },
-            bootstrap,
-        )
-        .await?;
-        if p.status() != Some(Accepted) || d.status() != Some(Accepted) || receipt.state().is_none()
-        {
-            cx.update(|app| pair.close(app));
-            return Err(StartupError::PassiveRootsUnavailable);
+    .await;
+    let (mut publication, mut receipt, mut transport, mut q) = match setup {
+        Ok(value) => value,
+        Err(e) => {
+            revoke(scope, cx);
+            return Err(e);
         }
+    };
+    let bootstrap = async {
+        let opening =
+            cx.update(|app| crate::scoped_views::open(q.panel.clone(), q.dock.clone(), app));
+        let pair = opening
+            .await
+            .map_err(|_| StartupError::PassiveRootsUnavailable)?;
+        loop {
+            let [p, d] = cx
+                .update(|app| pair.observe(app))
+                .ok_or(StartupError::PassiveRootsUnavailable)?;
+            match (p.status(), d.status()) {
+                (Some(Accepted), Some(Accepted)) => {
+                    if receipt.state().is_none()
+                        || !cx.update(|app| q.panel.promote(&p, app) && q.dock.promote(&d, app))
+                    {
+                        return Err(StartupError::PassiveRootsUnavailable);
+                    }
+                    return Ok((pair, p, d));
+                }
+                (Some(Pending | Accepted), Some(Pending | Accepted)) => {
+                    or(p.invalidated(), d.invalidated()).await
+                }
+                _ => return Err(StartupError::PassiveRootsUnavailable),
+            }
+        }
+    };
+    let end = or(
+        async {
+            or(
+                or(receipt.invalidated(), async {
+                    transport.changed().await;
+                }),
+                async {
+                    async_io::Timer::after(PASSIVE_ROOTS_TIMEOUT).await;
+                },
+            )
+            .await;
+            Err(StartupError::PassiveRootsUnavailable)
+        },
+        bootstrap,
+    )
+    .await;
+    let (pair, p, d) = match end {
+        Ok(value) => value,
+        Err(e) => {
+            revoke(scope, cx);
+            return Err(e);
+        }
+    };
+    let panel = q.panel.clone();
+    let dock = q.dock.clone();
+    let outcome = async {
         cx.update(crate::shell_startup::install_supervised_catalog)?;
         entered.set(true);
-        // Both roles are still passive: no desktop-ready notification, input,
-        // reservation or component service grant follows from this outcome.
-        or(p.invalidated(), d.invalidated()).await;
-        cx.update(|app| pair.close(app));
-        Err(StartupError::PassiveRootsUnavailable)
-    };
-    let changed = async {
-        q.transport.changed().await;
-        Err(StartupError::SupervisedMappingUnavailable)
-    };
-    let retired = async {
-        receipt.invalidated().await;
-        Err(StartupError::SupervisedPublisherUnavailable)
-    };
-    let result = or(or(retired, changed), end).await;
-    cx.update_global::<ShellModules, _>(|m, _| m.native_geometry_mut().revoke(q.scope));
-    result
+        loop {
+            let changed = or(
+                async {
+                    or(receipt.invalidated(), q.panel.inventory_changed()).await;
+                    Ok(())
+                },
+                async {
+                    match transport.changed().await {
+                        Change::Geometry(_) => Ok(()),
+                        _ => Err(StartupError::SupervisedPublisherUnavailable),
+                    }
+                },
+            );
+            let loss = || async {
+                or(p.invalidated(), d.invalidated()).await;
+                Err(StartupError::PassiveRootsUnavailable)
+            };
+            or(loss(), changed).await?;
+            panel.set_facts_current(false);
+            dock.set_facts_current(false);
+            if cx.update(|app| pair.observe(app)).is_none() {
+                return Err(StartupError::PassiveRootsUnavailable);
+            }
+            revoke(q.scope, cx);
+            drop(watch); // One live companion child on the original exact manager.
+            let updated = or(
+                async {
+                    or(or(p.invalidated(), d.invalidated()), async {
+                        async_io::Timer::after(Duration::from_secs(8)).await;
+                    })
+                    .await;
+                    Err(StartupError::SupervisedMappingUnavailable)
+                },
+                refresh(&publication, &q, &mut transport, &host, cx),
+            )
+            .await?;
+            (watch, receipt, q) = updated;
+            let Some(gpui::LawnGeometryState::Published(next)) = receipt.state() else {
+                return Err(StartupError::SupervisedPublisherUnavailable);
+            };
+            publication = next.clone();
+            panel.set_facts_current(true);
+            dock.set_facts_current(true);
+            if cx.update(|app| pair.observe(app)).is_none() {
+                return Err(StartupError::PassiveRootsUnavailable);
+            }
+        }
+    }
+    .await;
+    cx.update(|app| pair.close(app));
+    // If an outer cancellation cut a new G1/G2 short, retire the actual bound
+    // generation, not just the previous q.scope. This owner never reuses an App.
+    cx.update_global::<ShellModules, _>(|m, _| m.native_geometry_mut().retire());
+    outcome
 }
 
 /// One App on the strict supervisor-provided renderer. Public paths and
@@ -294,6 +447,63 @@ mod tests {
         ] {
             assert!(local_bus_address(value.parse().unwrap(), guid).is_none());
         }
+    }
+
+    #[cfg(feature = "dbus")]
+    #[test]
+    fn work_area_update_can_renew_only_the_original_publisher_and_outputs() {
+        let first = gpui::LawnGeometryPublication {
+            bus_guid: "959427fc35721bd0b154977489427565".into(),
+            unique_owner: ":1.12".into(),
+            lifecycle_revision: 7,
+            geometry_revision: 8,
+            dock_incarnation: 12,
+            panel_incarnation: 4,
+        };
+        let next = gpui::LawnGeometryPublication {
+            geometry_revision: 9,
+            ..first.clone()
+        };
+        assert!(same_session_targets(&first, &next));
+        for replacement in [
+            gpui::LawnGeometryPublication {
+                bus_guid: "00000000000000000000000000000000".into(),
+                ..next.clone()
+            },
+            gpui::LawnGeometryPublication {
+                unique_owner: ":1.22".into(),
+                ..next.clone()
+            },
+            gpui::LawnGeometryPublication {
+                lifecycle_revision: 8,
+                ..next.clone()
+            },
+            gpui::LawnGeometryPublication {
+                geometry_revision: 6,
+                ..next.clone()
+            },
+            gpui::LawnGeometryPublication {
+                dock_incarnation: 4,
+                ..next.clone()
+            },
+            gpui::LawnGeometryPublication {
+                panel_incarnation: 12,
+                ..next
+            },
+        ] {
+            assert!(!same_session_targets(&first, &replacement));
+        }
+        let s = fresh_scope(None).unwrap();
+        let renewed = fresh_scope(Some(s)).unwrap();
+        assert!(renewed.generation > s.generation);
+        assert_eq!(
+            (s.session, s.dbus_owner, s.wayland_connection),
+            (
+                renewed.session,
+                renewed.dbus_owner,
+                renewed.wayland_connection
+            )
+        );
     }
 
     #[test]

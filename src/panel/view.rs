@@ -29,9 +29,41 @@ fn strip_surface(cx: &App) -> Div {
 /// Read-only clock contents on the shared panel chrome. No action, host
 /// role, exclusive reservation, or input is installed by this view builder.
 pub fn passive_clock_strip(clock: &ClockPresentation, window: &Window, cx: &App) -> Option<Div> {
-    let text = clock.text()?;
+    passive_clock_paint(clock, None, window, cx)
+}
+
+/// Colors come from a complete scoped replacement; unset uses the ordinary
+/// Toolkit theme. The compositor still owns wallpaper, blur and composition.
+pub(crate) fn passive_clock_paint(
+    clock: &ClockPresentation,
+    paint: Option<ClockPaint>,
+    window: &Window,
+    cx: &App,
+) -> Option<Div> {
+    use lawn_toolkit::ui::geometry::Color;
+    let mut label = Label::new(clock.text()?);
+    let mut strip = strip_surface(cx).relative();
+    if let Some(paint) = paint {
+        strip = strip.bg(gpui::Rgba::from(Color::from_argb(paint.fill)));
+        label.set_color(Some(
+            Color::rgb(if paint.light_contents {
+                0xffffff
+            } else {
+                0x000000
+            })
+            .into(),
+        ));
+        if let Some(top) = paint.gradient {
+            let top = Color::from_argb(top);
+            strip = strip.child(div().absolute().size_full().bg(gpui::linear_gradient(
+                180.,
+                gpui::linear_color_stop(gpui::Rgba::from(top), 0.),
+                gpui::linear_color_stop(gpui::Rgba::from(top.with_alpha(0.)), 1.),
+            )));
+        }
+    }
     Some(
-        strip_surface(cx)
+        strip
             .justify_end()
             .debug_selector(|| "passive-panel-strip".into())
             .child(
@@ -42,11 +74,15 @@ pub fn passive_clock_strip(clock: &ClockPresentation, window: &Window, cx: &App)
                     .items_center()
                     .px(px(ITEM_PAD))
                     .debug_selector(|| "passive-panel-clock".into())
-                    .child(Label::new(text).element(window, cx)),
+                    .child(label.element(window, cx)),
             ),
     )
 }
-
+pub(crate) struct ClockPaint {
+    pub fill: u32,
+    pub gradient: Option<u32>,
+    pub light_contents: bool,
+}
 /// True LayerShell, opposing left/right anchors with requested width zero
 /// delegate output width to compositor. No simulated global position.
 pub fn options(display: DisplayId) -> WindowOptions {

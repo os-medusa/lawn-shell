@@ -12,15 +12,15 @@ use crate::{
     panel::{
         clock::ClockPreferences,
         live_clock::{ClockZone, LiveClockConfig, LivePanelClock},
-        view::passive_clock_strip,
+        view::{ClockPaint, passive_clock_paint},
     },
     scoped_roots::{Component, Target},
     shell_modules::ShellModules,
 };
 use gpui::{
-    AnyWindowHandle, App, AppContext, Context, Div, Entity, IntoElement,
+    AnyWindowHandle, App, AppContext, Context, Div, Entity, InteractiveElement, IntoElement,
     LawnPassiveRoleObservation as Role, LawnPassiveRoleStatus as Status, ParentElement, Render,
-    Styled, Subscription, Task, Window, WindowHandle, div, px,
+    StatefulInteractiveElement, Styled, Subscription, Task, Window, WindowHandle, div, px,
 };
 use lawn_toolkit::{base::locale::Locale, ui::label::Label};
 use std::{cell::RefCell, collections::BTreeMap, env, io, path::PathBuf, rc::Rc};
@@ -68,6 +68,9 @@ struct Root {
     target: Target,
     component: Component,
     body: Contents,
+    read_started: bool,
+    facts: Option<Facts>,
+    reader: Option<Task<()>>,
 }
 impl Root {
     fn role(&self, window: &Window, cx: &App) -> Option<Role> {
@@ -75,6 +78,71 @@ impl Root {
     }
 }
 
+enum Watch {
+    Panel(gpui::LawnPanelAppearanceWatch),
+    Dock(gpui::LawnDockListWatch),
+}
+#[derive(Clone)]
+enum Facts {
+    Panel(gpui::LawnPanelAppearanceObservation),
+    Dock(gpui::LawnDockListObservation),
+}
+impl Watch {
+    fn read(&self) -> Option<Facts> {
+        match self {
+            Self::Panel(w) => w.observation().map(Facts::Panel),
+            Self::Dock(w) => w.observation().map(Facts::Dock),
+        }
+    }
+}
+impl Facts {
+    async fn changed(&self) {
+        match self {
+            Self::Panel(row) => row.invalidated().await,
+            Self::Dock(list) => list.invalidated().await,
+        }
+    }
+}
+fn scoped_paint(row: Option<&gpui::LawnPanelPaint>, output: &str) -> Option<ClockPaint> {
+    let row = row.filter(|row| row.output == output)?;
+    Some(ClockPaint {
+        fill: row.fill_argb,
+        gradient: (row.flags & 32 != 0).then_some(row.gradient_argb),
+        light_contents: row.flags & 1 != 0,
+    })
+}
+fn observed_count(rows: &[gpui::LawnObservedToplevel]) -> Option<String> {
+    (!rows.is_empty()).then(|| format!("{}+", rows.len()))
+}
+impl Root {
+    fn start_reader(&mut self, role: &Role, window: &Window, cx: &mut Context<Self>) {
+        if self.read_started || !self.target.promoted(role) {
+            return;
+        }
+        self.read_started = true;
+        let watch = match self.component {
+            Component::Panel => window.watch_lawn_panel_appearance(role).map(Watch::Panel),
+            Component::Dock { .. } => window.watch_lawn_dock_list(role).map(Watch::Dock),
+        };
+        let Some(watch) = watch else { return };
+        self.reader = Some(cx.spawn(async move |weak, cx| {
+            loop {
+                let next = watch.read();
+                if weak
+                    .update(cx, |root, cx| {
+                        root.facts = next.clone();
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                let Some(next) = next else { break };
+                next.changed().await;
+            }
+        }));
+    }
+}
 fn clock(cx: &mut Context<Root>) -> Clock {
     // The standalone panel reads Cutefish shell.conf. Do not import it.
     // Use the existing clock defaults and the session's actual local time.
@@ -106,6 +174,7 @@ fn strip(
     settings: &DockSettings,
     metrics: DockMetrics,
     catalog: Option<&Snapshot>,
+    observed: Option<String>,
     window: &mut Window,
     cx: &App,
 ) -> Div {
@@ -120,9 +189,35 @@ fn strip(
             .justify_center()
             .overflow_hidden()
     };
-    let mut row = strip_chrome(horizontal, metrics, cx).child(tile().child(
-        application_icons::element(None, 0, size, "grid", window, cx),
-    ));
+    let grid = tile()
+        .relative()
+        .id("application-grid")
+        .role(gpui::Role::Image)
+        .aria_label("Applications")
+        .child(application_icons::element(
+            None, 0, size, "grid", window, cx,
+        ));
+    let grid = if let Some(lower_bound) = observed {
+        let theme = lawn_toolkit::ui::theme::Theme::current(cx);
+        // An ext-list has per-handle done only. The '+' means a lower bound;
+        // zero or unknown never paints a closed/no-windows indicator.
+        grid.aria_description(format!("Observed windows: {lower_bound}"))
+            .child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .right_0()
+                    .rounded(px(5.))
+                    .px(px(3.))
+                    .bg(gpui::Rgba::from(theme.second_background))
+                    .text_color(gpui::Rgba::from(theme.text))
+                    .text_size(px(10.))
+                    .child(lower_bound),
+            )
+    } else {
+        grid
+    };
+    let mut row = strip_chrome(horizontal, metrics, cx).child(grid);
     if let Some(snapshot) = catalog {
         let icons = snapshot.display_icons();
         let installed: BTreeMap<_, _> = snapshot
@@ -155,16 +250,30 @@ fn strip(
 
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.role(window, cx).and_then(|r| r.status()) != Some(Status::Accepted) {
+        let Some(role) = self
+            .role(window, cx)
+            .filter(|role| role.status() == Some(Status::Accepted))
+        else {
             return div();
-        }
+        };
+        self.start_reader(&role, window, cx);
+        let facts = self.facts.as_ref().filter(|_| self.target.facts_current());
         match &mut self.body {
             Contents::Panel(live) => {
                 let live = live.get_or_insert_with(|| clock(cx));
+                let paint = match facts {
+                    Some(Facts::Panel(o)) => match o.value() {
+                        Some(gpui::LawnPanelAppearanceState::Snapshot { row, .. }) => {
+                            scoped_paint(row.as_ref(), self.target.output_name())
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
                 live.model
                     .read(cx)
                     .presentation()
-                    .and_then(|value| passive_clock_strip(value, window, cx))
+                    .and_then(|value| passive_clock_paint(value, paint, window, cx))
                     .unwrap_or_else(div)
             }
             Contents::Dock(settings, _subscription) => {
@@ -179,7 +288,13 @@ impl Render for Root {
                 let snapshot = cx
                     .try_global::<ShellModules>()
                     .and_then(|m| m.catalog().current());
-                strip(settings, metrics, snapshot, window, cx)
+                let observed = match facts {
+                    Some(Facts::Dock(o)) => o
+                        .value()
+                        .and_then(|gpui::LawnDockListState::Observed(rows)| observed_count(rows)),
+                    _ => None,
+                };
+                strip(settings, metrics, snapshot, observed, window, cx)
             }
         }
     }
@@ -251,6 +366,9 @@ pub(crate) fn open(panel: Target, dock: Target, cx: &mut App) -> Task<gpui::Resu
                         target: p,
                         component: Component::Panel,
                         body: Contents::Panel(None),
+                        read_started: false,
+                        facts: None,
+                        reader: None,
                     })
                 })
             })
@@ -266,6 +384,9 @@ pub(crate) fn open(panel: Target, dock: Target, cx: &mut App) -> Task<gpui::Resu
                             target: d,
                             component,
                             body: Contents::Dock(settings, changes),
+                            read_started: false,
+                            facts: None,
+                            reader: None,
                         }
                     })
                 })
@@ -282,6 +403,36 @@ pub(crate) fn open(panel: Target, dock: Target, cx: &mut App) -> Task<gpui::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn paint_uses_only_the_exact_correlated_output_and_premultiplies_nothing() {
+        let row = gpui::LawnPanelPaint {
+            output: "DP-2".into(),
+            flags: 33,
+            fill_argb: 0x70aabbcc,
+            gradient_argb: 0x10ffffff,
+        };
+        assert!(scoped_paint(None, "DP-2").is_none());
+        assert!(scoped_paint(Some(&row), "DP-1").is_none());
+        let p = scoped_paint(Some(&row), "DP-2").unwrap();
+        assert_eq!(p.fill, 0x70aabbcc);
+        assert_eq!(p.gradient, Some(0x10ffffff));
+        assert!(p.light_contents);
+        assert!(
+            scoped_paint(Some(&gpui::LawnPanelPaint { flags: 0, ..row }), "DP-2")
+                .unwrap()
+                .gradient
+                .is_none()
+        );
+    }
+    #[test]
+    fn observed_handle_counts_are_never_an_exhaustive_roster_or_a_task_id() {
+        assert_eq!(observed_count(&[]), None);
+        let row = gpui::LawnObservedToplevel {
+            title: "same title".into(),
+            app_id: "untrusted".into(),
+        };
+        assert_eq!(observed_count(&[row.clone(), row]).as_deref(), Some("2+"));
+    }
     #[test]
     fn fits_persisted_side_dock_to_the_selected_output() {
         let settings = DockSettings::parse(

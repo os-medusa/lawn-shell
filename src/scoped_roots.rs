@@ -12,16 +12,24 @@ use gpui::{
     LawnPassiveWindow, LawnShellHostObservation, LawnShellHostStatus, Render, Task,
     WaylandOutputRevision, WaylandOutputToken, Window, WindowHandle, WindowKind, WindowOptions, px,
 };
-use std::io;
+use std::{
+    cell::{Cell, RefCell},
+    io,
+    rc::Rc,
+};
 
 #[derive(Clone)]
 pub struct Target {
     host: LawnShellHostObservation,
     mapping: MappingPin,
     incarnation: u64,
+    output_name: String,
     output: WaylandOutputToken,
     revision: WaylandOutputRevision,
     withdrawn: async_channel::Receiver<()>,
+    // Set only once both original roots are actually accepted under this mapping.
+    accepted: Rc<RefCell<Option<LawnPassiveRoleObservation>>>,
+    facts_current: Rc<Cell<bool>>,
 }
 
 #[derive(Clone, Copy)]
@@ -94,10 +102,53 @@ impl Target {
             host: host.clone(),
             mapping,
             incarnation,
+            output_name: target.row().wayland_name.clone(),
             output: output.clone(),
             revision: revision.clone(),
             withdrawn: target.mapping_withdrawn(),
+            accepted: Default::default(),
+            facts_current: Rc::new(Cell::new(true)),
         })
+    }
+
+    /// Correlation only. The original token/revision and role still have to
+    /// match; a protocol output string is never native window authority.
+    pub(crate) fn output_name(&self) -> &str {
+        &self.output_name
+    }
+
+    pub(crate) fn inventory_changed(&self) -> impl std::future::Future<Output = ()> + use<> {
+        self.revision.invalidated()
+    }
+
+    pub(crate) fn same_binding(&self, other: &Self) -> bool {
+        self.host == other.host
+            && self.incarnation == other.incarnation
+            && self.output == other.output
+            && self.output.is_live()
+            && self.output_name == other.output_name
+    }
+
+    pub(crate) fn promote(&self, role: &LawnPassiveRoleObservation, cx: &App) -> bool {
+        if self.accepted.borrow().is_some()
+            || self.geometry(cx).is_none()
+            || role.host() != &self.host
+            || role.output() != (&self.output, &self.revision)
+            || role.status() != Some(LawnPassiveRoleStatus::Accepted)
+        {
+            return false;
+        }
+        *self.accepted.borrow_mut() = Some(role.clone());
+        true
+    }
+    pub(crate) fn set_facts_current(&self, value: bool) {
+        self.facts_current.set(value);
+    }
+    pub(crate) fn promoted(&self, role: &LawnPassiveRoleObservation) -> bool {
+        self.accepted.borrow().as_ref() == Some(role)
+    }
+    pub(crate) fn facts_current(&self) -> bool {
+        self.facts_current.get()
     }
 
     pub(crate) fn geometry(&self, cx: &App) -> Option<(i32, i32)> {
@@ -188,6 +239,13 @@ impl Target {
                                 }
                                 Err(_) => return,
                             };
+                            // A complete initial mapping is required until the session owner
+                            // has admitted the pair. Accepted roots then follow *their own*
+                            // native output bindings, not unrelated work-area revisions.
+                            if retained.accepted.borrow().as_ref() == Some(&role) {
+                                role.invalidated().await;
+                                continue;
+                            }
                             futures_lite::future::or(role.invalidated(), async {
                                 let _ = retained.withdrawn.recv().await;
                             })
@@ -208,8 +266,12 @@ impl Target {
         window: &Window,
         cx: &App,
     ) -> Option<LawnPassiveRoleObservation> {
-        self.geometry(cx)?;
         let role = window.lawn_passive_role_observation()?;
+        if self.accepted.borrow().as_ref() != Some(&role) {
+            self.geometry(cx)?;
+        } else if ShellModules::scoped_host_observation(cx).ok().as_ref() != Some(&self.host) {
+            return None;
+        }
         (role.kind() == component.kind()
             && role.host() == &self.host
             && role.output() == (&self.output, &self.revision)

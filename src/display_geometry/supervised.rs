@@ -15,23 +15,22 @@ use zbus::{Connection, names::OwnedUniqueName};
 
 pub(crate) struct Qualified {
     pub(crate) scope: Scope,
-    pub(crate) transport: GeometryTransport,
     pub(crate) panel: Target,
     pub(crate) dock: Target,
 }
 
 // These are process-local incarnations, allocated only after the actual
 // host, bus, unique service owner and native session have all been attested.
-fn fresh_scope() -> Option<Scope> {
+pub(crate) fn fresh_scope(previous: Option<Scope>) -> Option<Scope> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let serial = NEXT
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
         .ok()?;
     Some(Scope {
         generation: serial,
-        session: serial,
-        dbus_owner: serial,
-        wayland_connection: serial,
+        session: previous.map_or(serial, |s| s.session),
+        dbus_owner: previous.map_or(serial, |s| s.dbus_owner),
+        wayland_connection: previous.map_or(serial, |s| s.wayland_connection),
     })
 }
 
@@ -74,21 +73,22 @@ fn complete<T>(step: Step<T>) -> Result<T, StartupError> {
 }
 
 fn received<T>(reading: Observation<T>) -> Result<T, StartupError> {
-    if let Observation::Complete(v) = reading {
-        Ok(v)
-    } else {
-        Err(unavailable())
+    match reading {
+        Observation::Complete(v) => Ok(v),
+        Observation::Invalidated(super::ordinary_transport::Change::Geometry(_)) => {
+            Err(StartupError::SupervisedGeometryChanged)
+        }
+        _ => Err(unavailable()),
     }
 }
 
 /// Caller holds observation owner and races the *whole* transaction against
 /// its invalidation. The one ordinary D-Bus connection carries no role
 /// authority; independently check its original GUID before any service call.
-pub(crate) async fn qualify(
+pub(crate) async fn attach(
     connection: Connection,
     receipt: &LawnGeometryObservation,
-    cx: &mut AsyncApp,
-) -> Result<Qualified, StartupError> {
+) -> Result<GeometryTransport, StartupError> {
     let Some(LawnGeometryState::Published(p)) = receipt.state() else {
         return Err(unavailable());
     };
@@ -101,11 +101,23 @@ pub(crate) async fn qualify(
         return Err(unavailable());
     }
     let owner = OwnedUniqueName::try_from(p.unique_owner.as_str()).map_err(|_| unavailable())?;
-    let mut transport = GeometryTransport::attach(connection, owner)
+    GeometryTransport::attach(connection, owner)
         .await
-        .ok_or_else(unavailable)?;
+        .ok_or_else(unavailable)
+}
+
+/// Reuses the original subscribed connection and unique owner for the lifetime
+/// of both accepted windows. Only a new geometry generation may replace G1/G2.
+pub(crate) async fn qualify(
+    transport: &mut GeometryTransport,
+    scope: Scope,
+    receipt: &LawnGeometryObservation,
+    cx: &mut AsyncApp,
+) -> Result<Qualified, StartupError> {
+    let Some(LawnGeometryState::Published(p)) = receipt.state() else {
+        return Err(unavailable());
+    };
     let first_lifecycle = received(transport.lifecycle().await)?.ok_or_else(unavailable)?;
-    let scope = fresh_scope().ok_or_else(unavailable)?;
     let first = cx
         .update(|app| {
             // ShellModules is moved temporarily by update_global; check it before
@@ -165,12 +177,7 @@ pub(crate) async fn qualify(
     }
     .await;
     match result {
-        Ok((panel, dock)) => Ok(Qualified {
-            scope,
-            transport,
-            panel,
-            dock,
-        }),
+        Ok((panel, dock)) => Ok(Qualified { scope, panel, dock }),
         Err(e) => {
             cx.update_global::<ShellModules, _>(|m, _| m.native_geometry_mut().revoke(scope));
             Err(e)

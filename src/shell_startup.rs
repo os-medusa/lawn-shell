@@ -34,6 +34,7 @@ pub enum StartupError {
     NativeHostRetired,
     NativeHostTimedOut,
     SupervisedMappingUnavailable,
+    SupervisedGeometryChanged,
     SupervisedPublisherUnavailable,
     PassiveRootsUnavailable,
     NativeConnectionUnavailable,
@@ -60,6 +61,7 @@ impl std::fmt::Display for StartupError {
             Self::NativeHostTimedOut => f.write_str("the compositor did not report a Shell host state before the startup deadline"),
             Self::SupervisedPublisherUnavailable => f.write_str("the compositor's scoped display publisher is unavailable"),
             Self::PassiveRootsUnavailable => f.write_str("scoped Dock or Panel could not open, was not accepted, or was withdrawn"),
+            Self::SupervisedGeometryChanged => f.write_str("the compositor changed geometry during the display transaction"),
             Self::SupervisedMappingUnavailable => f.write_str("Shell host observed, but no verified display mapping is available for Dock and Panel"),
             Self::NativeConnectionUnavailable => {
                 f.write_str("required Wayland render connection unavailable")
