@@ -80,6 +80,52 @@ impl Root {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Reader {
+    Appearance,
+    DockList,
+    UnplacedStatus,
+    GlobalMenu,
+}
+impl Reader {
+    // The existing v1 scoped appearance/menu constructors can disconnect
+    // the sole renderer if their optional service is unavailable. Unlike
+    // status.revoked/list.finished, those legacy child protocols have no
+    // nonfatal unavailable response. Never probe them from passive startup.
+    fn supports_unavailable(self) -> bool {
+        matches!(self, Self::DockList | Self::UnplacedStatus)
+    }
+
+    fn open(self, window: &Window, role: &Role) -> Option<Watch> {
+        match self {
+            Self::Appearance => window.watch_lawn_panel_appearance(role).map(Watch::Panel),
+            Self::DockList => window.watch_lawn_dock_list(role).map(Watch::Dock),
+            Self::UnplacedStatus => window.watch_lawn_panel_status(role).map(Watch::Status),
+            Self::GlobalMenu => window.watch_lawn_panel_menu(role).map(Watch::Menu),
+        }
+    }
+}
+
+// Keep the existing scoped adapters and slot ownership. Only constructors
+// with a defined nonfatal unavailable result run in the minimal host.
+fn bootstrap_readers(component: Component) -> impl Iterator<Item = (usize, Reader)> {
+    match component {
+        Component::Panel => [
+            Some(Reader::Appearance),
+            Some(Reader::UnplacedStatus),
+            Some(Reader::GlobalMenu),
+        ],
+        Component::Dock { .. } => [Some(Reader::DockList), None, None],
+    }
+    .into_iter()
+    .enumerate()
+    .filter_map(|(slot, reader)| {
+        reader
+            .filter(|reader| reader.supports_unavailable())
+            .map(|reader| (slot, reader))
+    })
+}
+
 enum Watch {
     Panel(gpui::LawnPanelAppearanceWatch),
     Dock(gpui::LawnDockListWatch),
@@ -185,20 +231,21 @@ impl Root {
             return;
         }
         self.read_started = true;
-        let streams = match self.component {
-            Component::Panel => [
-                window.watch_lawn_panel_appearance(role).map(Watch::Panel),
-                window.watch_lawn_panel_status(role).map(Watch::Status),
-                window.watch_lawn_panel_menu(role).map(Watch::Menu),
-            ],
-            Component::Dock { .. } => [
-                window.watch_lawn_dock_list(role).map(Watch::Dock),
-                None,
-                None,
-            ],
-        };
-        for (slot, watch) in streams.into_iter().enumerate() {
-            let Some(watch) = watch else { continue };
+        match self.component {
+            Component::Panel => eprintln!(
+                "Lawn Shell: passive Panel uses the Toolkit theme; scoped appearance and menu are deferred until unavailable services can be reported without disconnecting."
+            ),
+            Component::Dock { settings, .. } if settings.visibility != Visibility::AlwaysShow => {
+                eprintln!(
+                    "Lawn Shell: Dock stays hidden for the configured visibility policy until the scoped visibility source is available."
+                );
+            }
+            _ => {}
+        }
+        for (slot, reader) in bootstrap_readers(self.component) {
+            let Some(watch) = reader.open(window, role) else {
+                continue;
+            };
             self.readers.push(cx.spawn(async move |weak, cx| {
                 loop {
                     let next = watch.read();
@@ -515,6 +562,37 @@ pub(crate) fn open(panel: Target, dock: Target, cx: &mut App) -> Task<gpui::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn minimum_passive_host_does_not_probe_optional_children_that_can_disconnect_it() {
+        assert_eq!(
+            bootstrap_readers(Component::Panel).collect::<Vec<_>>(),
+            vec![(1, Reader::UnplacedStatus)]
+        );
+        assert!(!Reader::Appearance.supports_unavailable());
+        assert!(!Reader::GlobalMenu.supports_unavailable());
+        // A configured hidden Dock observes the same nonfatal list; changing
+        // its display policy is not a reason to open another service.
+        for visibility in [
+            Visibility::AlwaysShow,
+            Visibility::AlwaysHide,
+            Visibility::IntellHide,
+        ] {
+            let component = Component::Dock {
+                settings: crate::dock::presentation::DockOptions {
+                    visibility,
+                    ..Default::default()
+                },
+                metrics: DockMetrics::default(),
+                width: 160,
+                height: 80,
+            };
+            assert_eq!(
+                bootstrap_readers(component).collect::<Vec<_>>(),
+                vec![(0, Reader::DockList)]
+            );
+        }
+    }
+
     #[test]
     fn real_menu_outlives_clock_unavailability_but_status_counts_are_not_visible_frames() {
         let rows = ["_".to_string(), "_View".into()];
