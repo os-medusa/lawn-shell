@@ -3,11 +3,20 @@
 //! roles, service names, application launch or capture. Read only the same
 //! Lawn preferences and installed-app catalogue as the existing Shell.
 use crate::{
-    dock::{presentation::Visibility, settings::DockSettings, strip::PassiveDockStrip},
-    launcher::config::StartupLayout,
+    dock::{
+        presentation::{Direction, Visibility},
+        settings::DockSettings,
+        strip::{PassiveDockStrip, passive_window_size},
+    },
+    launcher::{
+        config::StartupLayout,
+        metrics::{Margins, Metrics},
+        view::preview_grid,
+    },
     panel::{
         clock::ClockPreferences,
         live_clock::{ClockZone, LiveClockConfig, LivePanelClock},
+        model::HEIGHT as PANEL_HEIGHT,
         view::passive_clock_strip,
     },
     shell_app::{self, HostError},
@@ -79,6 +88,47 @@ impl Preview {
         }
     }
 }
+// The preview's local header and Dock reserve space inside this regular
+// window only. These are not compositor output/role/zone observations.
+const HEADER_BOTTOM: i32 = PANEL_HEIGHT as i32 + 108;
+
+fn launcher_margins(
+    size: (i32, i32),
+    scale: f32,
+    visible_dock: Option<&DockSettings>,
+) -> Option<Margins> {
+    let mut margins = Margins {
+        top: HEADER_BOTTOM,
+        ..Margins::default()
+    };
+    if let Some(settings) = visible_dock {
+        if !scale.is_finite() || !(1. ..=4.).contains(&scale) {
+            return None;
+        }
+        let (_, w, h) = passive_window_size(settings, size, (scale * 120.).round() as u32)?;
+        match settings.options().direction {
+            Direction::Left => margins.left = w as i32,
+            Direction::Right => margins.right = w as i32,
+            Direction::Bottom => margins.bottom = h as i32,
+        }
+    }
+    Some(margins)
+}
+
+fn launcher_metrics(size: (i32, i32), margins: Margins) -> Option<Metrics> {
+    let (width, height) = size;
+    if !(1..=32768).contains(&width) || !(1..=32768).contains(&height) {
+        return None;
+    }
+    let metrics = Metrics::fullscreen(width, height, margins);
+    // Source minimum cell dimensions do not fit every tiny ordinary window.
+    // Withhold rather than drawing tiles into the existing Panel/Dock/header.
+    metrics
+        .grid_area
+        .contains(metrics.page_grid())
+        .then_some(metrics)
+}
+
 impl Render for Preview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current(cx);
@@ -87,25 +137,56 @@ impl Render for Preview {
             .read(cx)
             .presentation()
             .and_then(|clock| passive_clock_strip(clock, window, cx));
-        let snapshot = cx
-            .try_global::<ShellModules>()
-            .and_then(|m| m.catalog().current());
+        let modules = cx.try_global::<ShellModules>();
+        let snapshot = modules.and_then(|m| m.catalog().current());
         let dock = self
             .settings
             .as_ref()
             .filter(|settings| settings.options().visibility == Visibility::AlwaysShow)
             .and_then(|settings| self.dock.render(settings, snapshot, window, cx));
         let dock_message = if dock.is_some() {
-            "Original Dock and Panel visuals only; session not attached."
+            "Original Dock and Panel visuals; session not attached."
         } else {
             "Dock unavailable at this size or under current preferences; session not attached."
         };
+        let viewport = window.viewport_size();
+        let size = (
+            viewport.width.as_f32().round() as i32,
+            viewport.height.as_f32().round() as i32,
+        );
+        let margins = launcher_margins(
+            size,
+            window.scale_factor(),
+            self.settings.as_ref().filter(|_| dock.is_some()),
+        );
+        let metrics = margins.and_then(|m| launcher_metrics(size, m));
+        // The existing registry route binds the same generation fence to
+        // Catalog and Launcher. Do not paint retained rows while either
+        // side's complete current projection is unavailable.
+        let launcher = modules
+            .filter(|m| m.launcher().has_catalog())
+            .and_then(|m| snapshot.map(|s| (s, m.launcher().model())));
+        let (grid, launcher_message) = match (launcher, metrics.as_ref()) {
+            (Some((catalogue, model)), Some(metrics)) => {
+                let (grid, shown, count) = preview_grid(catalogue, model, metrics, window, cx);
+                (
+                    Some(grid),
+                    format!("Original Launcher grid: {shown} of {count} entries (read-only)."),
+                )
+            }
+            (None, _) => (None, "Application catalogue unavailable.".to_owned()),
+            (_, None) => (None, "Launcher grid unavailable at this size.".to_owned()),
+        };
+        let header_margins = margins.unwrap_or_default();
         let mut canvas = div()
             .relative()
             .size_full()
             .overflow_hidden()
             .bg(gpui::Rgba::from(theme.background))
             .text_color(gpui::Rgba::from(theme.text));
+        if let Some(grid) = grid {
+            canvas = canvas.child(div().absolute().left_0().top_0().size_full().child(grid));
+        }
         if let Some(view) = dock {
             canvas = canvas.child(view);
         }
@@ -116,6 +197,7 @@ impl Render for Preview {
                     .left_0()
                     .right_0()
                     .top_0()
+                    .h(px(PANEL_HEIGHT as f32))
                     .child(clock.unwrap_or_else(|| {
                         div()
                             .p(px(12.))
@@ -125,15 +207,19 @@ impl Render for Preview {
             .child(
                 div()
                     .absolute()
-                    .top(px(52.))
-                    .left(px(20.))
+                    .top(px(PANEL_HEIGHT as f32 + 12.))
+                    .left(px(header_margins.left as f32 + 20.))
+                    .right(px(header_margins.right as f32 + 20.))
+                    .h(px((HEADER_BOTTOM - PANEL_HEIGHT as i32 - 12) as f32))
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .gap(px(8.))
+                    .gap(px(4.))
                     .child(Label::new("Lawn Shell preview").element(window, cx))
                     .child(Label::new(dock_message).element(window, cx))
+                    .child(Label::new(launcher_message).element(window, cx))
                     .child(
-                        Label::new("No window management, app launches or desktop roles.")
+                        Label::new("No Launcher actions/search, app launches or desktop roles.")
                             .element(window, cx),
                     ),
             )
@@ -229,6 +315,48 @@ pub fn run() -> Result<(), PreviewError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn source_preview_grid_keeps_panel_and_existing_dock_space() {
+        let size = (1280, 800);
+        for (direction, side) in [
+            ("bottom", Direction::Bottom),
+            ("left", Direction::Left),
+            ("right", Direction::Right),
+        ] {
+            let settings = DockSettings::parse(&format!(
+                "pinned = ['mail.desktop']\n[dock]\ndirection = '{direction}'\n"
+            ))
+            .unwrap();
+            assert_eq!(settings.options().direction, side);
+            let margins = launcher_margins(size, 1.5, Some(&settings)).unwrap();
+            let metrics = launcher_metrics(size, margins).unwrap();
+            assert!(metrics.grid_area.y >= HEADER_BOTTOM);
+            assert!(metrics.grid_area.contains(metrics.page_grid()));
+            match side {
+                Direction::Bottom => {
+                    assert!(margins.bottom > 0);
+                    assert!(metrics.grid_area.bottom() <= size.1 - margins.bottom);
+                }
+                Direction::Left => {
+                    assert!(margins.left > 0);
+                    assert!(metrics.grid_area.x >= margins.left);
+                }
+                Direction::Right => {
+                    assert!(margins.right > 0);
+                    assert!(metrics.grid_area.right() <= size.0 - margins.right);
+                }
+            }
+        }
+        assert!(launcher_metrics((80, 80), Margins::default()).is_none());
+        assert!(
+            launcher_metrics(
+                (1280, 800),
+                launcher_margins((1280, 800), 1., None).unwrap()
+            )
+            .is_some()
+        );
+    }
+
     #[test]
     fn preview_uses_a_regular_application_window() {
         let opts = options();

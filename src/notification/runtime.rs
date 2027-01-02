@@ -229,6 +229,11 @@ impl State {
         }
     }
     fn hide(&self, cx: &mut App) {
+        // The last attempted projection no longer describes an owned frame
+        // once its surfaces are withdrawn. A placement can change A -> B -> A
+        // before the next driver turn; even an equal freshly checked proposal
+        // must not borrow the previous mount. Clear before release callbacks.
+        self.projected.borrow_mut().take();
         if let Some(surface) = self.surface.borrow().as_ref() {
             surface.shutdown(cx);
         }
@@ -322,14 +327,22 @@ impl State {
         loaded: Vec<(ThumbnailRequest, PinnedNotificationImages)>,
         cx: &mut App,
     ) -> bool {
-        if self.proposal(cx).as_ref() != Some(proposal) || proposal.rows.is_empty() {
+        // A withdrawal can clear the serial attempt while images are loading,
+        // even if the freshly observed placement and rows become equal again.
+        if self.projected.borrow().as_ref() != Some(proposal)
+            || self.proposal(cx).as_ref() != Some(proposal)
+            || proposal.rows.is_empty()
+        {
             return false;
         }
         let place = &proposal.placement;
         place
             .anchor
             .update(cx, |_, w, app| {
-                if !place.matching_window(w, app) || self.proposal(app).as_ref() != Some(proposal) {
+                if self.projected.borrow().as_ref() != Some(proposal)
+                    || !place.matching_window(w, app)
+                    || self.proposal(app).as_ref() != Some(proposal)
+                {
                     return false;
                 }
                 let Some(service) = app
@@ -646,7 +659,6 @@ impl State {
         };
         if let Some(stamp) = suppression {
             cx.update(|app| self.hide(app));
-            self.projected.borrow_mut().take();
             let Some(mut service) = cx.update(|app| self.take(app)) else {
                 return Step::Stopped;
             };
@@ -662,7 +674,6 @@ impl State {
         }
         if wanted != actual {
             cx.update(|app| self.hide(app));
-            self.projected.borrow_mut().take();
             let Some(mut service) = cx.update(|app| self.take(app)) else {
                 return Step::Stopped;
             };

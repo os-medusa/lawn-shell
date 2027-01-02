@@ -1969,12 +1969,19 @@ impl LauncherView {
         });
     }
 }
+fn display_leaf_icon(
+    generation: u64,
+    icons: Option<&DisplayIcons>,
+    row: &Row,
+    size: i32,
+    w: &mut Window,
+    cx: &App,
+) -> gpui::AnyElement {
+    let icon = icons.and_then(|icons| icons.launcher(generation, &row.id, &row.icon));
+    application_icons::element(icon, generation, size.max(1) as u32, "info", w, cx)
+}
 fn leaf_icon(s: &Snapshot, row: &Row, size: i32, w: &mut Window, cx: &App) -> gpui::AnyElement {
-    let icon = s
-        .icons
-        .as_ref()
-        .and_then(|icons| icons.launcher(s.pin.catalog, &row.id, &row.icon));
-    application_icons::element(icon, s.pin.catalog, size.max(1) as u32, "info", w, cx)
+    display_leaf_icon(s.pin.catalog, s.icons.as_deref(), row, size, w, cx)
 }
 // Source cell_motion.rs preview_slot: a 3x3 grid with 12% padding,
 // rounded 4% gap and floor child size. No image/identity lookup in geometry.
@@ -1995,8 +2002,18 @@ fn preview_slot(size: f64, index: usize) -> Option<BoxF> {
     })
 }
 fn row_icon(s: &Snapshot, row: &Row, size: i32, w: &mut Window, cx: &App) -> gpui::AnyElement {
+    display_row_icon(s.pin.catalog, s.icons.as_deref(), row, size, w, cx)
+}
+fn display_row_icon(
+    generation: u64,
+    icons: Option<&DisplayIcons>,
+    row: &Row,
+    size: i32,
+    w: &mut Window,
+    cx: &App,
+) -> gpui::AnyElement {
     if !row.is_folder() {
-        return leaf_icon(s, row, size, w, cx);
+        return display_leaf_icon(generation, icons, row, size, w, cx);
     }
     let size = f64::from(size.max(1));
     let theme = Theme::current(cx);
@@ -2012,8 +2029,9 @@ fn row_icon(s: &Snapshot, row: &Row, size: i32, w: &mut Window, cx: &App) -> gpu
         }
         if let Some(slot) = preview_slot(size, index) {
             count += 1;
-            plate = plate.child(place(div(), box_rect(slot)).child(leaf_icon(
-                s,
+            plate = plate.child(place(div(), box_rect(slot)).child(display_leaf_icon(
+                generation,
+                icons,
                 child,
                 slot.w as i32,
                 w,
@@ -2103,28 +2121,66 @@ fn menu_target_visible(
         }
     }
 }
+// The existing modal background's original inert Launcher grid. This paint
+// owns no view pin, dispatcher, pointer region, focus or native receipt.
+fn inert_grid(
+    rows: &[Row],
+    generation: u64,
+    icons: Option<&DisplayIcons>,
+    m: &Metrics,
+    w: &mut Window,
+    cx: &App,
+) -> Div {
+    let theme = Theme::current(cx);
+    let mut root = div()
+        .size_full()
+        .relative()
+        .overflow_hidden()
+        .bg(gpui::Rgba::from(theme.background));
+    for (i, row) in rows.iter().enumerate() {
+        root = root.child(
+            place(div(), m.cell_rect(i))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(m.cell_spacing.max(0) as f32))
+                .child(display_row_icon(generation, icons, row, m.icon_size, w, cx))
+                .child(label(&row.name, w, cx)),
+        );
+    }
+    root
+}
+
+/// The ordinary preview paints only the existing source inert grid. Caller
+/// supplies the current shared catalogue and its accepted Launcher model;
+/// no ViewPin, fake presented frame, LaunchRequest, or action callback.
+pub(crate) fn preview_grid(
+    catalogue: &crate::application_catalog::Snapshot,
+    model: &Model,
+    m: &Metrics,
+    w: &mut Window,
+    cx: &App,
+) -> (Div, usize, usize) {
+    let rows = model.visible_rows();
+    let count = rows.len();
+    let shown = count.min(m.page_count.max(1) as usize);
+    let icons = catalogue.display_icons();
+    let root = inert_grid(
+        &rows[..shown],
+        catalogue.generation(),
+        Some(&icons),
+        m,
+        w,
+        cx,
+    );
+    (root, shown, count)
+}
+
 impl LauncherView {
     fn inert_root(&self, m: &Metrics, w: &mut Window, cx: &App) -> Div {
         let s = &self.snapshot;
-        let theme = Theme::current(cx);
-        let mut root = div()
-            .size_full()
-            .relative()
-            .overflow_hidden()
-            .bg(gpui::Rgba::from(theme.background));
-        for (i, row) in s.page_rows(m).iter().enumerate() {
-            root = root.child(
-                place(div(), m.cell_rect(i))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(m.cell_spacing.max(0) as f32))
-                    .child(row_icon(s, row, m.icon_size, w, cx))
-                    .child(label(&row.name, w, cx)),
-            );
-        }
-        root
+        inert_grid(s.page_rows(m), s.pin.catalog, s.icons.as_deref(), m, w, cx)
     }
     fn render_menu(&self, m: &Metrics, w: &mut Window, cx: &App) -> Div {
         let s = &self.snapshot;
