@@ -29,3 +29,5 @@ pub mod wheel;
 pub mod rename;
 
 pub mod search;
+
+pub mod window_lifecycle;

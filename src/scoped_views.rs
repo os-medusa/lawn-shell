@@ -121,8 +121,32 @@ fn scoped_paint(row: Option<&gpui::LawnPanelPaint>, output: &str) -> Option<Cloc
         light_contents: row.flags & 1 != 0,
     })
 }
-fn observed_count(rows: &[gpui::LawnObservedToplevel]) -> Option<String> {
-    (!rows.is_empty()).then(|| format!("{}+", rows.len()))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DockCensus {
+    AtLeast(std::num::NonZeroUsize),
+    Complete(usize),
+}
+impl DockCensus {
+    fn from_list(state: &gpui::LawnDockListState) -> Option<Self> {
+        match state {
+            gpui::LawnDockListState::Observed(rows) => {
+                std::num::NonZeroUsize::new(rows.len()).map(Self::AtLeast)
+            }
+            gpui::LawnDockListState::Complete { rows, .. } => Some(Self::Complete(rows.len())),
+        }
+    }
+    fn badge(self) -> String {
+        match self {
+            Self::AtLeast(n) => format!("{n}+"),
+            Self::Complete(n) => n.to_string(),
+        }
+    }
+    fn description(self) -> String {
+        match self {
+            Self::AtLeast(n) => format!("Observed windows: at least {n}"),
+            Self::Complete(n) => format!("Windows: {n}"),
+        }
+    }
 }
 impl Root {
     /// One diagnostic per root, only after *this* content reached its
@@ -225,7 +249,7 @@ fn strip(
     settings: &DockSettings,
     metrics: DockMetrics,
     catalog: Option<&Snapshot>,
-    observed: Option<String>,
+    observed: Option<DockCensus>,
     window: &mut Window,
     cx: &App,
 ) -> Div {
@@ -248,23 +272,22 @@ fn strip(
         .child(application_icons::element(
             None, 0, size, "grid", window, cx,
         ));
-    let grid = if let Some(lower_bound) = observed {
+    let grid = if let Some(census) = observed {
         let theme = lawn_toolkit::ui::theme::Theme::current(cx);
-        // An ext-list has per-handle done only. The '+' means a lower bound;
-        // zero or unknown never paints a closed/no-windows indicator.
-        grid.aria_description(format!("Observed windows: {lower_bound}"))
-            .child(
-                div()
-                    .absolute()
-                    .bottom_0()
-                    .right_0()
-                    .rounded(px(5.))
-                    .px(px(3.))
-                    .bg(gpui::Rgba::from(theme.second_background))
-                    .text_color(gpui::Rgba::from(theme.text))
-                    .text_size(px(10.))
-                    .child(lower_bound),
-            )
+        // A per-handle list has no complete delimiter. Only a committed v3
+        // roster can replace its lower bound with an exact count, including zero.
+        grid.aria_description(census.description()).child(
+            div()
+                .absolute()
+                .bottom_0()
+                .right_0()
+                .rounded(px(5.))
+                .px(px(3.))
+                .bg(gpui::Rgba::from(theme.second_background))
+                .text_color(gpui::Rgba::from(theme.text))
+                .text_size(px(10.))
+                .child(census.badge()),
+        )
     } else {
         grid
     };
@@ -370,9 +393,7 @@ impl Render for Root {
                     .try_global::<ShellModules>()
                     .and_then(|m| m.catalog().current());
                 let observed = match facts {
-                    Some(Facts::Dock(o)) => o
-                        .value()
-                        .and_then(|gpui::LawnDockListState::Observed(rows)| observed_count(rows)),
+                    Some(Facts::Dock(o)) => o.value().and_then(DockCensus::from_list),
                     _ => None,
                 };
                 Some(strip(settings, metrics, snapshot, observed, window, cx))
@@ -565,13 +586,22 @@ mod tests {
         );
     }
     #[test]
-    fn observed_handle_counts_are_never_an_exhaustive_roster_or_a_task_id() {
-        assert_eq!(observed_count(&[]), None);
-        let row = gpui::LawnObservedToplevel {
+    fn partial_handles_and_complete_rosters_never_share_an_empty_or_positive_count() {
+        use gpui::{LawnDockListState as List, LawnObservedToplevel};
+        assert_eq!(DockCensus::from_list(&List::Observed(vec![])), None);
+        let row = LawnObservedToplevel {
             title: "same title".into(),
-            app_id: "untrusted".into(),
+            app_id: "not a catalog identity".into(),
         };
-        assert_eq!(observed_count(&[row.clone(), row]).as_deref(), Some("2+"));
+        let partial = DockCensus::from_list(&List::Observed(vec![row.clone(), row])).unwrap();
+        assert_eq!(partial.badge(), "2+");
+        let empty = DockCensus::from_list(&List::Complete {
+            revision: 12,
+            rows: vec![],
+        })
+        .unwrap();
+        assert_eq!(empty.badge(), "0");
+        assert_ne!(DockCensus::Complete(2).description(), partial.description());
     }
     #[test]
     fn fits_persisted_side_dock_to_the_selected_output() {
