@@ -2,6 +2,8 @@
 
 //! Notifications are an internal module of the Lawn Shell process.
 
+mod identity;
+
 pub mod model;
 
 #[cfg(feature = "dbus")]

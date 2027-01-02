@@ -45,7 +45,7 @@ fn main() -> ExitCode {
             );
             #[cfg(feature = "gui")]
             println!(
-                "--preview  Open a regular application window (Panel clock only, not a desktop session)."
+                "--preview  Open a regular application window (Dock and Panel visuals, not a desktop session)."
             );
             #[cfg(feature = "isolated-content-smoke")]
             println!(

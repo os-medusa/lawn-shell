@@ -31,10 +31,7 @@ use zbus::{
     zvariant::{OwnedValue, Str},
 };
 
-pub const SERVICE: &str = "org.freedesktop.Notifications";
-pub const PATH: &str = "/org/freedesktop/Notifications";
-pub const SETTINGS_SERVICE: &str = "org.cutefish.Notification";
-pub const SETTINGS_PATH: &str = "/Notification";
+pub use super::identity::{PATH, SERVICE, SETTINGS_PATH, SETTINGS_SERVICE};
 /// Limit pending foreground operations, including settings traffic.
 pub const QUEUE_CAPACITY: usize = 64;
 pub const MAX_TEXT_BYTES: usize = 64 * 1024;
@@ -364,7 +361,7 @@ impl WireServer {
     ) -> zbus::Result<()>;
 }
 struct WireSettings(WireServer);
-#[zbus::interface(name = "org.cutefish.Notification")]
+#[zbus::interface(name = "ru.medusium.lawn.Notification1")]
 impl WireSettings {
     #[zbus(name = "setDoNotDisturb")]
     async fn set_do_not_disturb(&self, enabled: bool) -> Result<()> {
@@ -521,7 +518,7 @@ impl NotificationStop {
     }
 }
 
-/// Owns one fresh session-bus connection and *both* legacy names. Call before
+/// Owns one fresh session-bus connection and both current notification names. Call before
 /// loading shared history/settings; activation is deliberately separate. On
 /// ownership conflict the whole connection closes without requesting replacement.
 pub struct NotificationBus {

@@ -6,6 +6,7 @@
 //! Current verified icon references share Toolkit theme lookup; unknown entries
 //! use stock embedded glyphs. Native drag/menu/activation remain later bindings.
 use super::{
+    category::{FAVORITE_GLYPH, category_glyph, category_label, glyph_name, register_glyphs},
     drag::DropTarget,
     drag_session::Ticket as DragTicket,
     folder::{self, BoxF, FolderGeometry},
@@ -16,7 +17,7 @@ use super::{
         Target as MenuTarget,
     },
     metrics::{Direction, Margins, Metrics, Rect, pages_for},
-    model::{Model, Row},
+    model::{ALL, FAVORITES, Model, Row},
     motion::FLICK_THRESHOLD,
     rename::{self, Presentation as RenamePresentation, Ticket as RenameTicket},
     search::{
@@ -31,11 +32,15 @@ use gpui::{
     IntoElement, MouseButton, ParentElement, Pixels, Point, Render, StatefulInteractiveElement,
     Styled, Subscription, Task, Window, div, prelude::FluentBuilder, px,
 };
+use lawn_toolkit::base::i18n::tr;
 use lawn_toolkit::ui::{
+    color_id::ColorId,
+    color_mixer::ColorRecipe,
     controls,
     icon::Icon,
     input::{FieldFrame, InputEvent, InputMode, InputState},
-    label::Label,
+    label::{Label, TextAlignment},
+    search_field::SearchFieldStyle,
     theme::Theme,
 };
 use std::{
@@ -768,6 +773,84 @@ fn clip(text: &str, cap: usize) -> &str {
 fn label(text: &str, window: &Window, cx: &App) -> impl IntoElement {
     Label::new(clip(text, 512)).element(window, cx)
 }
+// Source lawn-launcher ui.rs center_label and EmptyFavorites visual geometry;
+// original attribution retained in SOURCE-NOTICES.md. No process/host authority.
+fn source_label(text: impl Into<String>, font: i32, weight: i32, w: &Window, cx: &App) -> Div {
+    let mut label = Label::new(text);
+    label.set_font_size(font as f64);
+    label.set_weight(weight);
+    label.set_vertically_centered(true);
+    label.element(w, cx)
+}
+fn center_label(text: impl Into<String>, font: i32, w: &Window, cx: &App) -> gpui::Div {
+    let mut label = Label::new(text);
+    label.set_font_size(font as f64);
+    label.set_text_alignment(TextAlignment::Center);
+    label.set_vertically_centered(true);
+    label.element(w, cx)
+}
+/// Classic's original EmptyFavorites widget, centered in the grid rather
+/// than the whole window. Both lines wrap at the source's measured width;
+/// a short grid omits the decorative star without removing the guidance.
+fn empty_favorites(grid: Rect, w: &Window, cx: &App) -> gpui::Div {
+    let mut title = Label::new(tr("No favorites yet"));
+    title.set_font_size(16.);
+    title.set_weight(600);
+    title.set_wrap(true);
+    title.set_text_alignment(TextAlignment::Center);
+    let mut hint = Label::new(tr("Right-click an app and choose “Add to Favorites”."));
+    hint.set_font_size(13.);
+    hint.set_wrap(true);
+    hint.set_text_alignment(TextAlignment::Center);
+
+    let width = (grid.w - 16).clamp(1, 340);
+    let title_height = title.height_for_width(f64::from(width), w, cx).ceil() as i32;
+    let hint_height = hint.height_for_width(f64::from(width), w, cx).ceil() as i32;
+    let show_star = grid.h >= title_height + hint_height + 60;
+    let height = if show_star { 39 } else { 0 } + title_height + 5 + hint_height;
+    let x = (f64::from(grid.w - width) / 2.).round() as i32;
+    let mut y = ((f64::from(grid.h - height) / 2.).round() as i32).max(0);
+    let mut body = place(div(), grid).overflow_hidden();
+    if show_star {
+        let icon_x = (f64::from(grid.w - 28) / 2.).round() as i32;
+        body = body.child(
+            place(div(), Rect::new(icon_x, y, 28, 28))
+                .debug_selector(|| "empty-favorites-star".into())
+                .opacity(0.6)
+                .child(Icon::new(glyph_name(FAVORITE_GLYPH), 28.).element(cx)),
+        );
+        y += 39;
+    }
+    body.child(
+        place(title.element(w, cx), Rect::new(x, y, width, title_height))
+            .debug_selector(|| "empty-favorites-title".into()),
+    )
+    .child(
+        place(
+            hint.element(w, cx),
+            Rect::new(x, y + title_height + 5, width, hint_height),
+        )
+        .debug_selector(|| "empty-favorites-hint".into())
+        .opacity(0.78),
+    )
+}
+
+fn compact_categories_rect(m: &Metrics) -> Option<Rect> {
+    if m.sidebar.w != 0 || m.grid_header.w <= 0 || m.grid_header.h <= 0 {
+        return None;
+    }
+    Some(Rect::new(
+        m.grid_header.x,
+        m.grid_header.y,
+        190.min(m.grid_header.w),
+        m.grid_header.h,
+    ))
+}
+
+fn categories_control_visible(m: &Metrics) -> bool {
+    (m.sidebar.w > 0 && m.sidebar.h > 0) || compact_categories_rect(m).is_some()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct RenameGeometry {
     width: i32,
@@ -851,9 +934,18 @@ fn search_entities(
     Entity<FieldFrame<InputMode>>,
     Subscription,
 ) {
-    let prompt = "Search all applications";
-    let search = cx.new(|cx| InputState::new(window, cx).placeholder(prompt));
-    let search_frame = cx.new(|cx| FieldFrame::search(&search, prompt, cx).font_size(px(13.)));
+    let prompt = tr("Search all applications");
+    let search = cx.new(|cx| InputState::new(window, cx).placeholder(prompt.clone()));
+    let search_frame = cx.new(|cx| {
+        FieldFrame::search(&search, prompt, cx)
+            .search_style(SearchFieldStyle {
+                inset: 12.,
+                gap: 6.,
+                fill: Some(ColorRecipe::new(|p| p.get(ColorId::Text).with_alpha(0.083))),
+                ..Default::default()
+            })
+            .font_size(px(13.))
+    });
     search.update(cx, |f, cx| f.set_value(query, window, cx));
     let subscription = cx.subscribe_in(
         &search,
@@ -920,6 +1012,7 @@ impl LauncherView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        register_glyphs();
         let (search, search_frame, subscription) = search_entities(&snapshot.query, window, cx);
         let mut view = Self {
             snapshot,
@@ -1973,7 +2066,7 @@ fn menu_target_visible(
     }
     match target {
         MenuTarget::Categories => {
-            s.folder.is_none() && matches!(s.style, Style::Classic) && m.sidebar.w > 0
+            s.folder.is_none() && matches!(s.style, Style::Classic) && categories_control_visible(m)
         }
         MenuTarget::Item {
             scope: MenuScope::Root,
@@ -2089,31 +2182,32 @@ impl LauncherView {
         if valid {
             for (index, item) in p.items().iter().enumerate() {
                 let action = item.action.clone();
+                // The original Category names are display labels; only the
+                // existing typed action carries its exact canonical ID.
+                let title = match &action {
+                    MenuAction::Category(id) => category_label(id),
+                    _ => clip(&item.label, 4096).to_string(),
+                };
                 let emit = self.dispatch.clone();
                 body = body.child(
                     div()
                         .debug_selector(move || format!("launcher-menu-choice-{index}"))
                         .child(
-                            controls::button(
-                                format!("launcher-menu-choice-{index}"),
-                                clip(&item.label, 4096),
-                                w,
-                                cx,
-                            )
-                            .w_full()
-                            .h(px(30.))
-                            .on_click(move |_, _, cx| {
-                                emit(
-                                    Intent {
-                                        pin,
-                                        operation: Op::MenuChoice {
-                                            ticket,
-                                            action: action.clone(),
+                            controls::button(format!("launcher-menu-choice-{index}"), title, w, cx)
+                                .w_full()
+                                .h(px(30.))
+                                .on_click(move |_, _, cx| {
+                                    emit(
+                                        Intent {
+                                            pin,
+                                            operation: Op::MenuChoice {
+                                                ticket,
+                                                action: action.clone(),
+                                            },
                                         },
-                                    },
-                                    cx,
-                                )
-                            }),
+                                        cx,
+                                    )
+                                }),
                         ),
                 );
             }
@@ -2998,6 +3092,120 @@ impl LauncherView {
         }))
     }
 }
+impl LauncherView {
+    // Source ui.rs::category_button. Keep the actual source visual controls,
+    // but route selections through the existing frame-pinned local bridge.
+    fn category_button(
+        &self,
+        id: &str,
+        height: i32,
+        w: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let theme = Theme::current(cx).clone();
+        let selected = self.snapshot.query.is_empty() && self.snapshot.category == id;
+        let target = id.to_owned();
+        let pin = self.snapshot.pin;
+        let icon = glyph_name(category_glyph(id));
+        let title = category_label(id);
+        let el = controls::Button::new(format!("launcher-category-{id}"))
+            .focusable(false)
+            .accessibility_label(title.clone())
+            .aria_selected(selected)
+            .relative()
+            .h(px(height as f32))
+            .w_full()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .px(px(10.))
+            .rounded(px(7.))
+            .cursor_pointer()
+            .hover(move |s| s.bg(gpui::Rgba::from(theme.highlight.with_alpha(0.11))))
+            .justify_start()
+            .child(Icon::new(icon, 20.).element(cx))
+            .child(source_label(title, 13, if selected { 600 } else { 400 }, w, cx).flex_1())
+            .on_click(cx.listener(move |view, _, w, cx| {
+                if view.snapshot.pin == pin
+                    && view.snapshot.catalog_ready
+                    && matches!(view.snapshot.style, Style::Classic)
+                    && view.snapshot.folder.is_none()
+                    && view.snapshot.menu.is_none()
+                    && view.snapshot.rename.is_none()
+                    && view.snapshot.categories.contains(&target)
+                    && view.metrics(w).sidebar.w > 0
+                    && !cx.has_active_drag()
+                {
+                    view.choose_search_category(&target, pin, w, cx);
+                }
+            }));
+        if selected {
+            el.bg(gpui::Rgba::from(theme.highlight.with_alpha(0.20)))
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(2.))
+                        .top(px((height - 14) as f32 / 2.))
+                        .w(px(3.))
+                        .h(px(14.))
+                        .rounded(px(1.5))
+                        .bg(gpui::Rgba::from(theme.highlight)),
+                )
+                .into_any_element()
+        } else {
+            el.into_any_element()
+        }
+    }
+    fn request_categories_menu(
+        &mut self,
+        pin: ViewPin,
+        control: Rect,
+        compact: bool,
+        position: Point<Pixels>,
+        w: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        // An intent only. A late callback cannot replace the current
+        // exact projection or make a category menu visible on Fullscreen.
+        let m = self.metrics(w);
+        if self.snapshot.pin != pin
+            || !self.snapshot.catalog_ready
+            || self.snapshot.folder.is_some()
+            || self.snapshot.menu.is_some()
+            || self.snapshot.rename.is_some()
+            || !matches!(self.snapshot.style, Style::Classic)
+            || !categories_control_visible(&m)
+            || (if compact {
+                compact_categories_rect(&m) != Some(control)
+            } else {
+                m.sidebar != control || m.sidebar.is_empty()
+            })
+            || cx.has_active_drag()
+        {
+            return;
+        }
+        if let Some(anchor) = menu_position(position)
+            && anchor.0 >= control.x
+            && anchor.0 < control.right()
+            && anchor.1 >= control.y
+            && anchor.1 < control.bottom()
+        {
+            cx.stop_propagation();
+            (self.dispatch)(
+                Intent {
+                    pin,
+                    operation: Op::RequestMenu {
+                        target: MenuTarget::Categories,
+                        anchor,
+                    },
+                },
+                cx,
+            );
+        }
+    }
+}
+
 impl Render for LauncherView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.root_search_key = None;
@@ -3045,52 +3253,92 @@ impl Render for LauncherView {
             blank.as_ref(),
             cx,
         );
-        let theme = Theme::current(cx);
+        let theme = Theme::current(cx).clone();
         if matches!(s.style, Style::Classic) {
-            let menu_emit = self.dispatch.clone();
             let menu_pin = s.pin;
-            let mut side = place(div(), m.sidebar)
-                .on_mouse_up(MouseButton::Right, move |e, _, cx| {
-                    if let Some(anchor) = menu_position(e.position) {
-                        cx.stop_propagation();
-                        menu_emit(
-                            Intent {
-                                pin: menu_pin,
-                                operation: Op::RequestMenu {
-                                    target: MenuTarget::Categories,
-                                    anchor,
-                                },
-                            },
-                            cx,
-                        );
-                    }
-                })
-                .flex()
-                .flex_col()
-                .gap(px(3.))
-                .overflow_hidden();
-            for category in s.categories.iter().take(16) {
-                let key = category.clone();
-                let pin = s.pin;
-                let selected = s.category == *category && s.query.is_empty();
-                let mut button = controls::button(
-                    format!("launcher-category-{category}"),
-                    category,
-                    window,
-                    cx,
-                )
-                .w_full()
-                .accessibility_label(category.clone())
-                .aria_selected(selected)
-                .on_click(cx.listener(move |view, _, w, cx| {
-                    view.choose_search_category(&key, pin, w, cx);
-                }));
-                if selected {
-                    button = button.bg(gpui::Rgba::from(theme.second_background));
-                }
-                side = side.child(button);
+            let title = if !s.query.is_empty() {
+                tr("Search results")
+            } else if s.category == ALL {
+                tr("My apps")
+            } else {
+                category_label(&s.category)
+            };
+            if m.sidebar.w > 0 {
+                let control = m.sidebar;
+                let sidebar = place(div(), control)
+                    .on_mouse_up(
+                        MouseButton::Right,
+                        cx.listener(move |view, e: &gpui::MouseUpEvent, w, cx| {
+                            view.request_categories_menu(
+                                menu_pin, control, false, e.position, w, cx,
+                            );
+                        }),
+                    )
+                    .flex()
+                    .flex_col()
+                    .child(self.category_button(FAVORITES, 35, window, cx))
+                    .child(div().h(px(13.)).flex_none())
+                    .child(
+                        source_label(tr("Categories"), 15, 600, window, cx)
+                            .h(px(m.grid_header.h as f32))
+                            .pl(px(4.))
+                            .flex_none(),
+                    )
+                    .child(
+                        div()
+                            .id("launcher-category-list")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .children(
+                                s.categories
+                                    .iter()
+                                    .filter(|id| id.as_str() != FAVORITES)
+                                    .map(|id| self.category_button(id, 34, window, cx)),
+                            ),
+                    );
+                root = root.child(sidebar).child(place(
+                    source_label(title, 15, 600, window, cx),
+                    m.grid_header,
+                ));
+            } else if let Some(rect) = compact_categories_rect(&m) {
+                // Source compact category picker; unlike the old simplified
+                // zero-width sidebar it is a real visible semantic control.
+                root = root.child(place(
+                    div().debug_selector(|| "compact-categories".into()).child(
+                        controls::Button::new("compact-categories")
+                            .focusable(false)
+                            .accessibility_label(category_label(&s.category))
+                            .size_full()
+                            .rounded(px(7.))
+                            .bg(gpui::Rgba::from(theme.text.with_alpha(0.07)))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .px(px(7.))
+                            .cursor_pointer()
+                            .child(
+                                Icon::new(glyph_name(category_glyph(&s.category)), 18.).element(cx),
+                            )
+                            .child(
+                                source_label(category_label(&s.category), 13, 400, window, cx)
+                                    .flex_1(),
+                            )
+                            .child(Icon::new("chevron-down", 12.).element(cx))
+                            .on_click(cx.listener(move |view, e: &gpui::ClickEvent, w, cx| {
+                                view.request_categories_menu(
+                                    menu_pin,
+                                    rect,
+                                    true,
+                                    e.position(),
+                                    w,
+                                    cx,
+                                );
+                            })),
+                    ),
+                    rect,
+                ));
             }
-            root = root.child(side);
         }
         let mut search_field = div()
             .relative()
@@ -3117,22 +3365,27 @@ impl Render for LauncherView {
         if drag_bridge.is_some() {
             root = root.child(place(div(), m.grid_area).child(grid_marker(painted.clone())));
         }
-        if !s.catalog_ready || s.rows.is_empty() {
-            root = root.child(
-                place(div(), m.grid_area)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(label(
-                        if s.catalog_ready {
-                            "No applications"
-                        } else {
-                            "Application catalogue unavailable"
-                        },
-                        window,
-                        cx,
-                    )),
-            );
+        if s.catalog_ready
+            && s.rows.is_empty()
+            && s.query.is_empty()
+            && matches!(s.style, Style::Classic)
+            && s.category == FAVORITES
+        {
+            root = root.child(empty_favorites(m.grid_area, window, cx));
+        } else if !s.catalog_ready || s.rows.is_empty() {
+            let message = if !s.catalog_ready {
+                tr("Application catalogue unavailable")
+            } else if !s.query.is_empty() {
+                tr("Not found")
+            } else if s.category == FAVORITES {
+                tr("No favorites")
+            } else {
+                tr("No applications")
+            };
+            root = root.child(place(
+                center_label(message, m.not_found_pixel_size, window, cx),
+                m.grid_area,
+            ));
         } else {
             for (idx, row) in s.page_rows(&m).iter().enumerate() {
                 let pin = s.pin;
@@ -3306,6 +3559,29 @@ impl Render for LauncherView {
     }
 }
 
+#[cfg(test)]
+mod original_category_geometry_tests {
+    use super::*;
+    #[test]
+    fn compact_classic_keeps_visible_source_category_picker() {
+        let narrow = Metrics::classic(600, 500);
+        assert_eq!(narrow.sidebar.w, 0);
+        let r = compact_categories_rect(&narrow).expect("source compact picker");
+        assert_eq!(r.x, narrow.grid_header.x);
+        assert_eq!(r.y, narrow.grid_header.y);
+        assert_eq!(r.w, narrow.grid_header.w.min(190));
+        assert_eq!(r.h, narrow.grid_header.h);
+        assert!(categories_control_visible(&narrow));
+
+        let wide = Metrics::classic(800, 500);
+        assert!(wide.sidebar.w > 0);
+        assert!(compact_categories_rect(&wide).is_none());
+        assert!(categories_control_visible(&wide));
+
+        let full = Metrics::fullscreen(800, 500, Margins::default());
+        assert!(!categories_control_visible(&full));
+    }
+}
 #[cfg(all(test, feature = "ui-tests"))]
 mod tests {
     use super::*;
@@ -3387,6 +3663,73 @@ mod tests {
                 .is_none()
         );
         assert_eq!(emitted.borrow().len(), 1);
+    }
+    #[gpui::test]
+    fn original_compact_category_picker_emits_existing_local_intent(cx: &mut TestAppContext) {
+        cx.update(lawn_toolkit::ui::init);
+        let mut model = Model::new(Layout::default());
+        model.reconcile(vec![InstalledApp {
+            id: "fixture.desktop".into(),
+            name: "Fixture".into(),
+            categories: vec!["Network".into()],
+            ..Default::default()
+        }]);
+        let pin = ViewPin {
+            context: ContextPin {
+                authority: 1,
+                session: 2,
+                output: 3,
+            },
+            context_revision: 4,
+            catalog: 5,
+            frame: 6,
+        };
+        let snapshot = Snapshot::from_model(pin, Style::Classic, &model, 0, None, true);
+        let emitted = Rc::new(RefCell::new(Vec::new()));
+        let capture = emitted.clone();
+        let (host, visual) = cx.add_window_view(move |w, cx| {
+            LauncherView::new(
+                snapshot,
+                Rc::new(move |intent, _| capture.borrow_mut().push(intent)),
+                w,
+                cx,
+            )
+        });
+        visual.simulate_resize(gpui::size(px(600.), px(500.)));
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        let control = visual
+            .debug_bounds("compact-categories")
+            .expect("source compact picker");
+        let click = gpui::point(
+            control.left() + control.size.width / 2.,
+            control.top() + control.size.height / 2.,
+        );
+        visual.simulate_click(click, Modifiers::default());
+        assert_eq!(
+            emitted.borrow().as_slice(),
+            &[Intent {
+                pin,
+                operation: Op::RequestMenu {
+                    target: MenuTarget::Categories,
+                    anchor: menu_position(click).unwrap(),
+                },
+            }]
+        );
+        emitted.borrow_mut().clear();
+        let unavailable = Snapshot::from_model(pin, Style::Classic, &model, 0, None, false);
+        visual.update(|w, cx| host.update(cx, |v, cx| v.replace_snapshot(unavailable, w, cx)));
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        visual.simulate_click(click, Modifiers::default());
+        assert!(emitted.borrow().is_empty());
+        // EmptyFavorites is the actual source widget rather than a generic
+        // "No applications" label, and has no independent launch action.
+        model.select_category(FAVORITES);
+        let favorites = Snapshot::from_model(pin, Style::Classic, &model, 0, None, true);
+        visual.update(|w, cx| host.update(cx, |v, cx| v.replace_snapshot(favorites, w, cx)));
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(visual.debug_bounds("empty-favorites-title").is_some());
+        assert!(visual.debug_bounds("empty-favorites-hint").is_some());
+        assert!(emitted.borrow().is_empty());
     }
     #[gpui::test]
     fn fullscreen_background_requires_exact_blank_press_and_release(cx: &mut TestAppContext) {

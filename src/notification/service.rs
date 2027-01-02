@@ -100,16 +100,19 @@ pub struct NotificationService {
     live: Option<Live>,
 }
 impl NotificationService {
-    /// Claim BOTH service names first, then read legacy storage on the host's
-    /// worker, and only activate admission with an Unknown, suppressed model.
+    /// Select only the Lawn storage identity (no I/O), claim BOTH service
+    /// names, then open the storage on the host's worker. Activate admission
+    /// with an Unknown, suppressed model. The caller still owns native authorization.
     pub async fn open(
         worker: &impl SerialWorker,
         capabilities: Capabilities,
     ) -> Result<Self, ServiceError> {
+        let paths = StoragePaths::from_lawn_home(lawn_toolkit::base::paths::home())
+            .map_err(ServiceError::Persistence)?;
         let bus = NotificationBus::connect(capabilities)
             .await
             .map_err(ServiceError::Bus)?;
-        Self::open_reserved(worker, bus, StoragePaths::legacy).await
+        Self::open_reserved(worker, bus, move || paths).await
     }
     async fn open_reserved(
         worker: &impl SerialWorker,

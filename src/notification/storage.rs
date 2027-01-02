@@ -3,7 +3,7 @@
 // Copyright 2026 Reion Wong <reionwong@gmail.com>
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file. Original terms remain in LICENSES/Cutefish-BSD-3-Clause.txt.
-//! Legacy-compatible notification persistence.
+//! Lawn-owned notification persistence using the existing source format.
 //!
 //! Adapted from lawn-compositor at 3b2dad0c87e13a240acd3f4da1e8bd651538a321:
 //! src/core/preferences.rs, src/shell/notification/{notification.rs,
@@ -12,12 +12,12 @@
 //! storage. All I/O is explicit and must be serialized by the owning runtime.
 #[cfg(feature = "dbus")]
 use super::cache_image::{VerifiedCacheImage, load_cache_image};
+pub use super::identity::StoragePaths;
 use super::model::{ApplicationMode, HISTORY_LIMIT, Notification};
 use lawn_toolkit::{
     base::{
         geometry::{Rect, Size},
         json::Value,
-        paths,
         settings::Settings,
         url,
         uuid::Uuid,
@@ -37,27 +37,6 @@ const MAX_IMAGE_BYTES: usize = 68 * 1024 * 1024;
 const THUMBNAIL_PIXELS: i32 = 132;
 const GROUP: &str = "Notifications/Applications";
 const DND: &str = "Notifications/DoNotDisturb";
-
-/// Constructing paths performs no reads or writes.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StoragePaths {
-    pub settings: PathBuf,
-    pub history: PathBuf,
-    pub images: PathBuf,
-}
-
-impl StoragePaths {
-    /// Preserve Toolkit's passwd-home compatibility paths rather than silently
-    /// choosing a second store using a different XDG environment.
-    pub fn legacy() -> Self {
-        let config = paths::config_home().join("cutefish");
-        Self {
-            settings: config.join("shell.conf"),
-            history: config.join("notification-history.json"),
-            images: paths::cache_home().join("cutefish/notification-images"),
-        }
-    }
-}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Application {
@@ -124,7 +103,7 @@ fn load_settings(path: &Path) -> io::Result<NotificationSettings> {
 pub struct Storage {
     paths: StoragePaths,
     settings: NotificationSettings,
-    // Legacy paths are not proof of ownership, so only this instance may
+    // Loaded paths are not proof of ownership, so only this instance may
     // delete paths it generated and recorded itself.
     generated_images: BTreeMap<PathBuf, GeneratedImage>,
     committed_images: BTreeSet<PathBuf>,

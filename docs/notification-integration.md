@@ -23,20 +23,23 @@ complete authenticated configure, input or secure-presentation receipt.
   and [`SessionServicesRuntime`](https://github.com/os-medusa/lawn-compositor/blob/384f24991a75d17f6428cd6e7796ddfe544499a7/src/core/session_services_runtime.rs#L230-L298).
   [#17](https://github.com/os-medusa/lawn-compositor/issues/17) is a closed scope
   decision, not a request for a compositor storage manager.
-- Source inspection cannot certify the running installed session. Independently
-  verify that no deployed legacy history/cache writer is active, or stop and
-  drain its outstanding jobs if present, without terminating the compositor
-  or applications. D-Bus name absence alone is insufficient:
-  [the retained legacy constructor](https://github.com/os-medusa/lawn-compositor/blob/384f24991a75d17f6428cd6e7796ddfe544499a7/src/shell/notification/notification_models.rs#L70-L109)
-  starts a history load and cache prune before service registration. Shell and
-  the session supervisor own this migration and startup/shutdown coordination.
-- Only after handoff may Shell acquire both `org.freedesktop.Notifications`
-  and `org.cutefish.Notification`, without replacement or queueing. Roll
-  back partial acquisition before opening production storage.
-- Hold the cooperating lease for the exact history through worker completion,
-  including cancellation and disconnect. Preserve the legacy settings,
-  history format and cache paths. A lease and metadata revision checks do
-  not lock a noncooperating legacy writer.
+- Source inspection cannot certify the running installed session. The actual
+  supervisor must verify the sole current notification owner before startup.
+  No legacy service or settings path is consulted, migrated or imported.
+- Only after actual session/owner handoff may Shell acquire both
+  `org.freedesktop.Notifications` and its Lawn-owned settings service
+  `ru.medusium.lawn.Notification1` at `/ru/medusium/lawn/Notification`, without
+  replacement or queueing. Roll back partial acquisition before opening storage.
+  The production host does not yet call `NotificationService::open` or attach
+  a notification presentation owner.
+- Keep the existing history/settings codec and cooperative writer lease through
+  worker completion, including cancellation and disconnect. The fixed paths
+  under the Toolkit-selected user home are
+  `.config/medusium/ru.medusium.lawn.Notification.conf`,
+  `.config/medusium/ru.medusium.lawn.Notification.history.json` and
+  `.cache/medusium/ru.medusium.lawn.Notification.images`. Never load, copy,
+  rename or prune another desktop's files. Lease/revision checks coordinate
+  participating Lawn Shell owners, not arbitrary external writers.
 - On unexpected ownership or persistence loss, stop admission and publication,
   close surfaces, preserve uncertain data, and do not replay or force takeover.
 

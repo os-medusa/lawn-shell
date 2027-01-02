@@ -37,8 +37,40 @@ pub(crate) fn options_on(
     height: u32,
     metrics: DockMetrics,
 ) -> Option<WindowOptions> {
-    if width == 0
-        || height == 0
+    layer_options(display, settings, width, height, metrics, false)
+}
+
+/// Source native_dock::{requested, anchor}: restore the standalone strip's
+/// full-along layout on its exact compositor-selected work area, with the
+/// original opposite anchors. The host still owns actual typed native role
+/// preparation and empty input; this is just window geometry.
+pub(crate) fn passive_options(
+    settings: DockOptions,
+    width: u32,
+    height: u32,
+    metrics: DockMetrics,
+) -> Option<WindowOptions> {
+    layer_options(None, settings, width, height, metrics, true)
+}
+
+fn layer_options(
+    display: Option<DisplayId>,
+    settings: DockOptions,
+    width: u32,
+    height: u32,
+    metrics: DockMetrics,
+    passive: bool,
+) -> Option<WindowOptions> {
+    let shape_valid = if passive {
+        if settings.direction == Direction::Bottom {
+            width == 0 && height > 0
+        } else {
+            width > 0 && height == 0
+        }
+    } else {
+        width > 0 && height > 0
+    };
+    if !shape_valid
         || width > 32_768
         || height > 32_768
         || !(1..=128).contains(&metrics.icon_size)
@@ -52,12 +84,22 @@ pub(crate) fn options_on(
         Direction::Right => Anchor::RIGHT,
         Direction::Bottom => Anchor::BOTTOM,
     };
-    let reserve = if settings.visibility == Visibility::AlwaysShow {
+    let anchor = if passive {
+        anchor
+            | if settings.direction == Direction::Bottom {
+                Anchor::LEFT | Anchor::RIGHT
+            } else {
+                Anchor::TOP | Anchor::BOTTOM
+            }
+    } else {
+        anchor
+    };
+    let reserve = if !passive && settings.visibility == Visibility::AlwaysShow {
         fixed_reservation(settings, metrics)
     } else {
         0
     };
-    Some(WindowOptions {
+    let mut options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds {
             origin: point(px(0.), px(0.)),
             size: size(px(width as f32), px(height as f32)),
@@ -81,7 +123,13 @@ pub(crate) fn options_on(
         window_background: WindowBackgroundAppearance::Transparent,
         app_id: Some("lawn-shell".into()),
         ..Default::default()
-    })
+    };
+    if passive {
+        // The standalone source requests native animation cadence for its
+        // non-focusable layer, while keeping GPUI low-power/thermal policy.
+        options.inactive_frame_interval = None;
+    }
+    Some(options)
 }
 pub(crate) fn strip_chrome(horizontal: bool, metrics: DockMetrics, cx: &App) -> Div {
     let theme = Theme::current(cx);
@@ -281,6 +329,38 @@ pub fn strip_with_icons(
 }
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn source_stretched_passive_role_preserves_actual_empty_input_and_zone_shape() {
+        for direction in [Direction::Bottom, Direction::Left, Direction::Right] {
+            let settings = DockOptions {
+                direction,
+                ..Default::default()
+            };
+            let (width, height) = if direction == Direction::Bottom {
+                (0, 128)
+            } else {
+                (128, 0)
+            };
+            let options = passive_options(settings, width, height, DockMetrics::default()).unwrap();
+            let WindowKind::LayerShell(layer) = options.kind else {
+                panic!("not LayerShell")
+            };
+            let anchor = match direction {
+                Direction::Bottom => Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
+                Direction::Left => Anchor::LEFT | Anchor::TOP | Anchor::BOTTOM,
+                Direction::Right => Anchor::RIGHT | Anchor::TOP | Anchor::BOTTOM,
+            };
+            assert_eq!(layer.anchor, anchor);
+            assert_eq!(layer.exclusive_zone, Some(px(0.)));
+            assert!(layer.exclusive_edge.is_none());
+            assert_eq!(layer.keyboard_interactivity, KeyboardInteractivity::None);
+            assert!(options.display_id.is_none() && !options.focus);
+            assert_eq!(options.inactive_frame_interval, None);
+            assert!(passive_options(settings, 128, 128, DockMetrics::default()).is_none());
+        }
+    }
+
     use super::*;
     #[test]
     fn layer_role_reservation_is_resting_only() {

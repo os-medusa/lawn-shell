@@ -406,19 +406,260 @@ impl DockStrip {
         {
             return None;
         }
-        let root = strip_paint::render_strip(
+        Some(self.paint(
             &frame.visual,
+            icons,
+            frame.catalogue_revision,
+            material,
+            window,
+            cx,
+        ))
+    }
+
+    fn paint(
+        &mut self,
+        frame: &VisualFrame,
+        icons: Option<&DisplayIcons>,
+        generation: u64,
+        material: DockMaterial,
+        window: &mut Window,
+        cx: &App,
+    ) -> Div {
+        let root = strip_paint::render_strip(
+            frame,
             &mut self.assets,
             material,
             icons,
-            frame.catalogue_revision,
+            generation,
             window,
             cx,
         );
         if self.strip.moving() {
             window.request_animation_frame();
         }
-        Some(root)
+        root
+    }
+}
+
+/// The original native Dock's full-along layout and bounded cross-axis
+/// window, on the already mapped output's settled work area. `scale120`
+/// is the exact qualified OutputRow numerator. The original zero along
+/// size allows the compositor to stretch between the opposite anchors;
+/// these dimensions grant neither reservation nor input.
+pub(crate) fn passive_window_size(
+    settings: &super::settings::DockSettings,
+    (width, height): (i32, i32),
+    scale120: u32,
+) -> Option<(DockMetrics, u32, u32)> {
+    if !(1..=32768).contains(&width)
+        || !(1..=32768).contains(&height)
+        || !(120..=480).contains(&scale120)
+    {
+        return None;
+    }
+    let options = settings.options();
+    let horizontal = options.direction == Direction::Bottom;
+    let (along, across) = if horizontal {
+        (width, height)
+    } else {
+        (height, width)
+    };
+    let count = i32::try_from(settings.retained_pins().len())
+        .ok()?
+        .checked_add(2)?;
+    let metrics = DockMetrics::fit(options.icon_size, Some(along), count, 1, options.edge_gap());
+    let length = metrics
+        .length(count)
+        .checked_add(metrics.section_extent())?;
+    if length > along {
+        return None;
+    }
+    // Standalone native_dock::cross_for uses DockLayout's existing window
+    // thickness/bounce room and snapping. The already fitted metrics avoid
+    // demanding space outside the original selected output.
+    let layout = super::presentation::DockLayout::new(metrics);
+    let cross = layout.window_across(
+        options,
+        f64::from(scale120) / 120.,
+        layout.window_thickness(options),
+    );
+    if cross <= 0 || cross > across {
+        return None;
+    }
+    let (w, h) = if horizontal { (0, cross) } else { (cross, 0) };
+    Some((metrics, w.try_into().ok()?, h.try_into().ok()?))
+}
+
+/// Source native_dock.rs::items/group_for: preserve the persisted ordering
+/// and the source artwork. Unknown entries have the original Missing art,
+/// not a fabricated installed association. No partial task list can mark
+/// a pin running or create an actionable task.
+fn passive_items(
+    settings: &super::settings::DockSettings,
+    installed: &BTreeMap<String, String>,
+) -> Vec<Item> {
+    let mut apps = strip_layout::apps_item();
+    apps.interactive = false;
+    let mut items = vec![apps];
+    for pin in settings.retained_pins() {
+        let key = pin.id();
+        let (label, artwork) = match installed.get(key) {
+            Some(label) => (
+                label.clone(),
+                Artwork::Theme {
+                    name: key.into(),
+                    fallback: "info".into(),
+                },
+            ),
+            None => (key.to_owned(), Artwork::Missing),
+        };
+        items.push(Item {
+            key: key.into(),
+            label,
+            artwork,
+            running: false,
+            pinned: true,
+            interactive: false,
+        });
+    }
+    items
+}
+
+/// One passive native Dock root's original layout/motion/artwork owner.
+/// The outer host must independently keep the original accepted role.
+/// This wrapper exposes the same painter, not the interactive DockStrip's
+/// proposed targets, local stamps, or a native capability. No second App.
+pub(crate) struct PassiveDockStrip {
+    source: DockStrip,
+    clock: std::time::Instant,
+    generation: Option<u64>,
+    pins: Vec<super::settings::Pin>,
+    items: Vec<Item>,
+    icons: Option<DisplayIcons>,
+}
+impl Default for PassiveDockStrip {
+    fn default() -> Self {
+        Self {
+            source: DockStrip::default(),
+            clock: std::time::Instant::now(),
+            generation: None,
+            pins: Vec::new(),
+            items: Vec::new(),
+            icons: None,
+        }
+    }
+}
+impl PassiveDockStrip {
+    fn update_catalogue(
+        &mut self,
+        settings: &super::settings::DockSettings,
+        snapshot: Option<&crate::application_catalog::Snapshot>,
+    ) {
+        let generation = snapshot.map(crate::application_catalog::Snapshot::generation);
+        if self.items.is_empty()
+            || self.generation != generation
+            || self.pins.as_slice() != settings.retained_pins()
+        {
+            let installed = snapshot
+                .map(|s| s.dock().into_iter().map(|app| (app.id, app.name)).collect())
+                .unwrap_or_default();
+            self.items = passive_items(settings, &installed);
+            self.icons = snapshot.map(crate::application_catalog::Snapshot::display_icons);
+            self.generation = generation;
+            self.pins = settings.retained_pins().to_vec();
+        }
+    }
+
+    // The original native_dock::render's layout update, animation clock and
+    // frame sequence, with only an untrusted-action-free content source.
+    fn frame(
+        &mut self,
+        options: DockOptions,
+        width: i32,
+        height: i32,
+        scale: f64,
+        now_ms: f64,
+        animate: bool,
+    ) -> Option<VisualFrame> {
+        if !valid_options(options)
+            || !valid_scale(scale)
+            || !now_ms.is_finite()
+            || !(1..=32768).contains(&width)
+            || !(1..=32768).contains(&height)
+            || self.items.is_empty()
+        {
+            return None;
+        }
+        let bound = if options.direction == Direction::Bottom {
+            width
+        } else {
+            height
+        };
+        // The original minimum/maximum fitting rule; fail rather than clip
+        // a malformed viewport outside its real mapped output.
+        let count = i32::try_from(self.items.len()).ok()?.checked_add(1)?;
+        let fit = DockMetrics::fit(options.icon_size, Some(bound), count, 1, options.edge_gap());
+        if fit.length(count).checked_add(fit.section_extent())? > bound {
+            return None;
+        }
+        let layout = super::presentation::DockLayout::new(fit);
+        let across = if options.direction == Direction::Bottom {
+            height
+        } else {
+            width
+        };
+        if layout.window_across(options, scale, layout.window_thickness(options)) > across {
+            return None;
+        }
+        let mut trash = strip_layout::trash_item(false);
+        trash.artwork = Artwork::TrashUnknown;
+        trash.interactive = false;
+        self.source.strip.set_minimized(Vec::new());
+        self.source
+            .strip
+            .update(&self.items, trash, options, Some(bound), animate);
+        self.source.strip.advance(now_ms);
+        let (mut visual, _) =
+            self.source
+                .strip
+                .frame(options, RectI::new(0, 0, width, height), scale, None)?;
+        // The compositor already supplies empty input. Never export a
+        // generated region or interactive slot from this passive wrapper.
+        visual.input.clear();
+        Some(visual)
+    }
+
+    pub(crate) fn render(
+        &mut self,
+        settings: &super::settings::DockSettings,
+        snapshot: Option<&crate::application_catalog::Snapshot>,
+        window: &mut Window,
+        cx: &App,
+    ) -> Option<Div> {
+        self.update_catalogue(settings, snapshot);
+        let viewport = window.viewport_size();
+        let width = viewport.width.as_f32().round() as i32;
+        let height = viewport.height.as_f32().round() as i32;
+        let scale = f64::from(window.scale_factor());
+        let now_ms = self.clock.elapsed().as_secs_f64() * 1000.;
+        let visual = self.frame(
+            settings.options(),
+            width,
+            height,
+            scale,
+            now_ms,
+            !cx.reduce_motion(),
+        )?;
+        // Exactly the existing renderer's genuine no-backdrop fallback.
+        // No native material receipt, so do not claim Glass/Frosted.
+        Some(self.source.paint(
+            &visual,
+            self.icons.as_ref(),
+            self.generation.unwrap_or(0),
+            DockMaterial::OpaqueFallback,
+            window,
+            cx,
+        ))
     }
 }
 
@@ -432,4 +673,78 @@ fn valid_options(options: DockOptions) -> bool {
 }
 fn valid_scale(scale: f64) -> bool {
     scale.is_finite() && (0.25..=8.).contains(&scale)
+}
+
+#[cfg(test)]
+mod passive_tests {
+    use super::*;
+    use crate::dock::settings::DockSettings;
+
+    #[test]
+    fn source_window_and_strip_keep_original_geometry_on_each_edge() {
+        for direction in ["bottom", "left", "right"] {
+            for style in ["floating", "docked"] {
+                let settings = DockSettings::parse(&format!(
+                    "pinned = ['mail.desktop', 'editor.desktop']\n[dock]\ndirection = '{direction}'\nstyle = '{style}'"
+                )).unwrap();
+                let (metrics, request_w, request_h) =
+                    passive_window_size(&settings, (1920, 1048), 150).unwrap();
+                assert_eq!(metrics.icon_size, 54);
+                let horizontal = direction == "bottom";
+                assert_eq!(request_w == 0, horizontal);
+                assert_eq!(request_h == 0, !horizontal);
+                let width = if horizontal { 1920 } else { request_w as i32 };
+                let height = if horizontal { request_h as i32 } else { 1048 };
+                let mut owner = PassiveDockStrip::default();
+                owner.update_catalogue(&settings, None);
+                let frame = owner
+                    .frame(settings.options(), width, height, 1.25, 0., false)
+                    .unwrap();
+                assert!(frame.panel.valid());
+                assert_eq!(
+                    frame
+                        .items
+                        .iter()
+                        .map(|item| item.key.as_str())
+                        .collect::<Vec<_>>(),
+                    ["@apps", "mail.desktop", "editor.desktop", "@trash"]
+                );
+                assert!(frame.input.is_empty());
+                assert!(frame.items.iter().all(|item| !item.interactive
+                    && item.dot.is_none()
+                    && item.raster_logical == 54
+                    && item.icon.x >= 0.0
+                    && item.icon.y >= 0.0
+                    && item.icon.right() <= width as f32 + 0.001
+                    && item.icon.bottom() <= height as f32 + 0.001));
+                assert_eq!(
+                    frame.docked_edge,
+                    (style == "docked").then_some(settings.options().direction)
+                );
+                assert!(matches!(
+                    frame.items.last().unwrap().artwork,
+                    Artwork::TrashUnknown
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn exact_source_pin_order_and_missing_artwork_do_not_create_task_or_launch_state() {
+        let settings = DockSettings::parse("pinned = ['mail.desktop', 'editor.desktop']").unwrap();
+        let installed = BTreeMap::from([("mail.desktop".into(), "Mail".into())]);
+        let items = passive_items(&settings, &installed);
+        assert!(matches!(items[0].artwork, Artwork::Launchpad));
+        assert!(
+            matches!(items[1].artwork, Artwork::Theme { ref name, .. } if name == "mail.desktop")
+        );
+        assert!(matches!(items[2].artwork, Artwork::Missing));
+        assert!(
+            items
+                .iter()
+                .all(|item| item.pinned && !item.interactive && !item.running)
+        );
+        assert!(passive_window_size(&settings, (1920, 1), 120).is_none());
+        assert!(passive_window_size(&settings, (1920, 1048), 0).is_none());
+    }
 }

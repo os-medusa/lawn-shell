@@ -47,6 +47,15 @@ windowed `b9331feaf41b332672d4f0d4302056552a5a8323`, FullScreen
 retains its original Copyright 2026 Sacha Grandcolas and Medusa OS
 contributors. New local launch-request fencing remains GPL-3.0-only.
 
+The original category glyph artwork, translated labels and category-button,
+Classic sidebar/compact-picker, search-field style and measured EmptyFavorites
+presentation are reused from standalone launcher `3c38bfe0fbce4ace05423070df918e8dc3c51b69`,
+`src/ui.rs` (source-identical to the earlier `543924e` source). The artwork
+table is in `src/launcher/category.rs`; the view retains the shared Toolkit App,
+model, exact local intent pins and host lifecycle. No standalone provider,
+process, window creator, or independent appearance watcher is imported.
+Original BSD-3-Clause terms and attribution above remain in force.
+
 ## Clipboard history
 
 The pure clipboard history codec/picker and subsequent local-store modules
@@ -102,9 +111,25 @@ notice is retained in `LICENSES/Medusa-MIT.txt`. Historical
 Copyright 2026 Reion Wong <reionwong@gmail.com>, BSD-3-Clause; original
 terms in `LICENSES/Cutefish-BSD-3-Clause.txt`.
 
+`src/panel/bar.rs` (geometry, appearance and source geometry tests) and
+`src/panel/panel_strip.rs` (native GPUI strip and entries) are copied from
+standalone os-medusa/lawn-panel `17cb4b3fa1664d4f4e1242086a50847a1a20bd6b`,
+`src/bar.rs` and `src/panel_strip.rs`. Their original BSD-3-Clause notice
+(Copyright 2026 Reion Wong) is retained. The Palette enum from its
+`src/lib.rs` retains the MIT notice (Copyright (c) 2026 Medusa OS
+contributors). The existing source licenses are unchanged. Shell supplies
+the shared host's current paint, theme and admission state; the standalone
+process, settings watcher and native connection are not copied.
+
 ## Panel calendar and clock
 
 The standalone Lawn Panel MonthCalendar model and tests (src/calendar_model.rs, MIT) are ported from prior source snapshot 0df756f44a76d6649207ac0d00cee4740ded09c2; retained MIT notice in LICENSES/Medusa-MIT.txt. Clock fallback pattern from src/clock_format.rs, original source notice: Copyright 2026 Reion Wong <reionwong@gmail.com>, BSD-style terms retained in LICENSES/Cutefish-BSD-3-Clause.txt.
+
+`src/panel/calendar_view.rs` adapts the original `CalendarView::render`
+from lawn-panel `17cb4b3fa1664d4f4e1242086a50847a1a20bd6b`, `src/calendar.rs`
+(MIT, Medusa OS contributors). The original grid, paint, and month/date
+controls retain source geometry; Shell owns the fenced local intents and
+popup/clock lifetime. The retained MIT license applies to its source.
 
 ## Launcher configuration
 

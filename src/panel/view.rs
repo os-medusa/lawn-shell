@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Source MenuBar strip composition using the one shared Toolkit App. The
 //! panel owns no private bus, Wayland connection or separate popup renderer.
-use super::clock::ClockPresentation;
 use super::model::{HEIGHT, Intent, Menu, Operation, Projection, Stamp};
+use super::{
+    bar::{Appearance, Palette},
+    clock::ClockPresentation,
+    panel_strip::{self, StripStyle},
+};
 use gpui::{
     AnyElement, App, Bounds, DisplayId, Div, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, Window, WindowBackgroundAppearance, WindowBounds,
@@ -60,95 +64,69 @@ pub(crate) fn passive_panel_sources(
     window: &Window,
     cx: &App,
 ) -> Option<Div> {
-    use lawn_toolkit::ui::geometry::Color;
-    let foreground = paint
-        .as_ref()
-        .map(|p| Color::rgb(if p.light_contents { 0xffffff } else { 0x000000 }));
-    let make_label = |value: &str| {
-        let mut label = Label::new(value);
-        if let Some(color) = foreground {
-            label.set_color(Some(color.into()));
-        }
-        label.element(window, cx)
-    };
     if !labels.has_visible_content(clock) {
         // Unplaced status metadata and a blank clock are not visible root content.
         return None;
     }
-    let clock = clock.filter(|s| !s.trim().is_empty()).map(make_label);
-    let mut strip = strip_surface(cx).relative();
-    if let Some(paint) = paint {
-        strip = strip.bg(gpui::Rgba::from(Color::from_argb(paint.fill)));
-        if let Some(top) = paint.gradient {
-            let top = Color::from_argb(top);
-            strip = strip.child(div().absolute().size_full().bg(gpui::linear_gradient(
-                180.,
-                gpui::linear_color_stop(gpui::Rgba::from(top), 0.),
-                gpui::linear_color_stop(gpui::Rgba::from(top.with_alpha(0.)), 1.),
-            )));
-        }
-    }
-    let mut left = div()
-        .min_w_0()
-        .flex_1()
-        .overflow_hidden()
-        .flex()
-        .items_center()
-        .gap(px(ITEM_PAD));
-    if !labels.title.trim().is_empty() {
-        left = left.child(
-            div()
-                .max_w(px(240.))
-                .overflow_hidden()
-                .pl(px(ITEM_PAD))
-                .child(make_label(labels.title)),
-        );
-    }
-    // Plain display, not buttons: no open, activate, proxy invocation or popup.
-    for text in labels.visible_tops() {
-        left = left.child(
-            div()
-                .flex_none()
-                .max_w(px(160.))
-                .overflow_hidden()
-                .child(make_label(&text)),
-        );
-    }
-    let clock = clock.map(|clock| {
-        div()
-            .id("panel-clock")
-            .role(gpui::Role::Group)
-            .aria_label("Clock")
-            .h_full()
-            .flex_none()
-            .flex()
-            .items_center()
-            .px(px(ITEM_PAD))
-            .debug_selector(|| "passive-panel-clock".into())
-            .child(clock)
+    // Standalone Panel::style supplied its own native appearance and Settings
+    // watcher. Here the sole Shell host supplies the already-current, scoped
+    // paint and shared Toolkit theme. No additional service or inferred flags.
+    let theme = Theme::current(cx);
+    let fallback = Appearance::fallback(if theme.dark_mode {
+        Palette::Dark
+    } else {
+        Palette::Light
     });
-    // Unplaced native surfaces are not tray icons. Report complete metadata
-    // only to accessibility clients; never invent a visible item or rectangle.
-    let strip = strip.debug_selector(|| "passive-panel-strip".into());
-    if labels.title.is_empty() && labels.tops.is_empty() && labels.unplaced_status.is_none() {
-        return Some(strip.justify_end().child(clock?));
+    let appearance = paint.map_or(fallback, |p| {
+        // Existing scoped projection carries the fill, gradient and text
+        // contrast only. Neither maximized state nor native blur is invented.
+        Appearance::from_compositor(p.fill, p.gradient, p.light_contents, false, false)
+    });
+    let style = StripStyle {
+        appearance,
+        font_family: Some(theme.font_family.clone()),
+        small_radius: theme.small_radius as f32,
+        scale_factor: window.scale_factor(),
+    };
+
+    // Production standalone panel.rs composed these same source entries into
+    // the strip. The current shared host has only display observations:
+    // unchecked entries, no click callback and no fabricated status/avatar.
+    let mut leading = Vec::new();
+    if !labels.title.trim().is_empty() {
+        leading.push(panel_strip::menu(&style, labels.title, true, false).into_any_element());
     }
+    for text in labels.visible_tops() {
+        leading.push(panel_strip::menu(&style, &text, false, false).into_any_element());
+    }
+    let mut trailing = Vec::new();
+    if let Some(text) = clock.filter(|text| !text.trim().is_empty()) {
+        trailing.push(
+            panel_strip::clock(&style, text, false)
+                .id("panel-clock")
+                .role(gpui::Role::Group)
+                .aria_label("Clock")
+                .debug_selector(|| "passive-panel-clock".into())
+                .into_any_element(),
+        );
+    }
+    let strip = panel_strip::strip(&style, leading, trailing)
+        .overflow_hidden()
+        .debug_selector(|| "passive-panel-strip".into());
     let group = div()
+        .size_full()
         .id("panel-contents")
         .role(gpui::Role::Group)
         .aria_label("Panel")
-        .size_full()
-        .flex()
-        .items_center()
-        .justify_between()
-        .child(left)
-        .children(clock);
+        .child(strip);
+    // Native unplaced surfaces supply no icon/placement authority. Preserve
+    // the accessibility-only description, not fabricated visual status items.
     let group = if let Some(count) = labels.unplaced_status {
         group.aria_description(format!("Unplaced native status items: {count}"))
     } else {
         group
     };
-    Some(strip.child(group))
+    Some(div().size_full().child(group))
 }
 pub(crate) struct ClockPaint {
     pub fill: u32,

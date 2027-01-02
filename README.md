@@ -96,7 +96,9 @@ both features with the exact pinned overlays.
 
 The ordinary GUI build also supports `./target/debug/lawn-shell --preview`
 on an existing Wayland desktop. This regular application window presents
-the live Panel clock without owning a Panel role or desktop service.
+the existing Dock and Panel visual components with local read-only Lawn
+preferences and the installed-app catalogue, without desktop roles, task
+state, launches or a session service.
 The stock executable cannot start a desktop session. With both native features,
 no arguments start a supervised host handshake on GPUI's existing Wayland
 connection. If GPUI did not capture an inherited transport, startup fails before

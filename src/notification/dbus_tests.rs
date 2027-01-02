@@ -2,6 +2,13 @@
 use super::*;
 use futures_lite::future::block_on;
 
+#[test]
+fn interface_identity_matches_the_current_service_contract() {
+    use zbus::object_server::Interface;
+    assert_eq!(WireServer::name().as_str(), SERVICE);
+    assert_eq!(WireSettings::name().as_str(), SETTINGS_SERVICE);
+}
+
 fn request(summary: &str) -> WireRequest {
     WireRequest {
         app_name: "fixture".into(),

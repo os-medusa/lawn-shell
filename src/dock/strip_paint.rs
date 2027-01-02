@@ -69,6 +69,7 @@ pub enum Artwork {
     // `name` is the exact admitted catalog alias, never a theme path or provider key.
     Theme { name: String, fallback: String },
     Trash { full: bool },
+    TrashUnknown,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct VisualItem {
@@ -137,7 +138,7 @@ fn artwork_paint_rect(item: &VisualItem, scale: f64) -> Rect {
     }
     match item.artwork {
         Artwork::Launchpad | Artwork::Missing => snapped_rect(rect, scale),
-        Artwork::Theme { .. } | Artwork::Trash { .. } => {
+        Artwork::Theme { .. } | Artwork::Trash { .. } | Artwork::TrashUnknown => {
             let extent = (raster * scale).round().max(1.) / scale;
             snapped_rect_f64(
                 RectF {
@@ -480,8 +481,15 @@ impl ArtworkCache {
                     )
                 }
             }
-            Artwork::Trash { full } => {
-                application_icons::dock_trash_artwork(*full, logical.max(1) as u32, window, cx)
+            Artwork::Trash { .. } | Artwork::TrashUnknown => {
+                let size = logical.max(1) as u32;
+                let source = match art {
+                    Artwork::Trash { full } => {
+                        application_icons::dock_trash_artwork(*full, size, window, cx)
+                    }
+                    _ => application_icons::dock_trash_unknown_artwork(size, window, cx),
+                };
+                source
                     .map(|source| gpui::img(source).size_full().into_any_element())
                     .or_else(|| {
                         self.embedded(1, logical, scale, false).map(|view| {

@@ -236,28 +236,56 @@ mod native {
             .clamp(1., 1024.) as u32;
         icon_loader::provider_source(first, fallback, pixels)
     }
-    /// Only the two static source Dock trash roles; caller supplies no name.
+    // Exactly the standalone Dock's static theme names. Without an
+    // observation of the Trash service, only its neutral fallback applies.
+    fn dock_trash_names(full: Option<bool>) -> (&'static str, Option<&'static str>) {
+        match full {
+            Some(true) => ("user-trash-full", Some("user-trash")),
+            Some(false) => ("user-trash-empty", Some("user-trash")),
+            None => ("user-trash", None),
+        }
+    }
+    fn dock_trash_source(
+        full: Option<bool>,
+        size: u32,
+        window: &Window,
+        cx: &App,
+    ) -> Option<ImageSource> {
+        let (name, fallback) = dock_trash_names(full);
+        let first = dock_resolution(name, size, window, cx);
+        let fallback = fallback.and_then(|name| dock_resolution(name, size, window, cx));
+        let pixels = (f64::from(size) * f64::from(window.scale_factor()))
+            .round()
+            .clamp(1., 1024.) as u32;
+        icon_loader::provider_source(first, fallback, pixels)
+    }
+    /// Only the static source Dock trash roles; caller supplies no name.
     pub(crate) fn dock_trash_artwork(
         full: bool,
         size: u32,
         window: &Window,
         cx: &App,
     ) -> Option<ImageSource> {
-        let first = dock_resolution(
-            if full {
-                "user-trash-full"
-            } else {
-                "user-trash-empty"
-            },
-            size,
-            window,
-            cx,
+        dock_trash_source(Some(full), size, window, cx)
+    }
+    pub(crate) fn dock_trash_unknown_artwork(
+        size: u32,
+        window: &Window,
+        cx: &App,
+    ) -> Option<ImageSource> {
+        dock_trash_source(None, size, window, cx)
+    }
+    #[test]
+    fn unavailable_trash_uses_original_neutral_artwork_only() {
+        assert_eq!(dock_trash_names(None), ("user-trash", None));
+        assert_eq!(
+            dock_trash_names(Some(true)),
+            ("user-trash-full", Some("user-trash"))
         );
-        let fallback = dock_resolution("user-trash", size, window, cx);
-        let pixels = (f64::from(size) * f64::from(window.scale_factor()))
-            .round()
-            .clamp(1., 1024.) as u32;
-        icon_loader::provider_source(first, fallback, pixels)
+        assert_eq!(
+            dock_trash_names(Some(false)),
+            ("user-trash-empty", Some("user-trash"))
+        );
     }
     /// Exact frame-bound SNI name uses the same strict syntax and App-wide
     /// bounded lookup set as Launcher/Dock. No path, URI or raw public entry.
@@ -271,7 +299,9 @@ mod native {
     }
 }
 #[cfg(feature = "gui")]
-pub(crate) use native::{dock_artwork, dock_trash_artwork, tray_element};
+pub(crate) use native::{
+    dock_artwork, dock_trash_artwork, dock_trash_unknown_artwork, tray_element,
+};
 #[cfg(feature = "gui")]
 pub use native::{element, init};
 #[cfg(test)]

@@ -3,7 +3,7 @@
 //! session owner supplies its verified mapping; this module never chooses
 //! the first output, queries a bus, or starts an alternate rendering App.
 use crate::{
-    display_geometry::mapping::MappingPin,
+    display_geometry::{OutputRow, mapping::MappingPin},
     dock::presentation::{DockMetrics, DockOptions},
     shell_modules::ShellModules,
 };
@@ -65,7 +65,7 @@ impl Component {
                 {
                     return None;
                 }
-                crate::dock::view::options_on(None, settings, width, height, metrics)?
+                crate::dock::view::passive_options(settings, width, height, metrics)?
             }
         };
         let WindowKind::LayerShell(layer) = &mut options.kind else {
@@ -151,7 +151,7 @@ impl Target {
         self.facts_current.get()
     }
 
-    pub(crate) fn geometry(&self, cx: &App) -> Option<(i32, i32)> {
+    pub(crate) fn geometry_row(&self, cx: &App) -> Option<OutputRow> {
         if self.withdrawn.is_closed()
             || self.host.status() != Some(LawnShellHostStatus::Current)
             || ShellModules::scoped_host_observation(cx).ok().as_ref() != Some(&self.host)
@@ -166,7 +166,12 @@ impl Target {
         if target.native_identity() != (&self.output, &self.revision) {
             return None;
         }
-        Some((target.row().bounds.width, target.row().bounds.height))
+        Some(target.row().clone())
+    }
+
+    pub(crate) fn geometry(&self, cx: &App) -> Option<(i32, i32)> {
+        let row = self.geometry_row(cx)?;
+        Some((row.bounds.width, row.bounds.height))
     }
 
     /// Opens an actual typed LayerShell root (not a preview). The caller owns
@@ -183,11 +188,12 @@ impl Target {
         let retained = target.clone();
         cx.open_lawn_passive_role(
             move |cx| {
-                let (w, h) = target
-                    .geometry(cx)
+                let row = target
+                    .geometry_row(cx)
                     .ok_or_else(|| io::Error::other("Shell output mapping withdrawn"))?;
+                // Passive zone zero is arranged in the settled work area.
                 let options = component
-                    .options(w, h)
+                    .options(row.work.width, row.work.height)
                     .ok_or_else(|| io::Error::other("invalid passive Shell geometry"))?;
                 Ok(LawnPassiveWindow {
                     kind: component.kind(),
@@ -291,7 +297,7 @@ mod tests {
         let dock = Component::Dock {
             settings: DockOptions::default(),
             metrics: DockMetrics::default(),
-            width: 160,
+            width: 0,
             height: 80,
         };
         for component in [Component::Panel, dock] {
@@ -304,7 +310,6 @@ mod tests {
             assert!(layer.exclusive_edge.is_none());
             assert_eq!(layer.keyboard_interactivity, KeyboardInteractivity::None);
         }
-        assert!(dock.options(150, 1080).is_none());
         assert!(dock.options(1920, 70).is_none());
     }
 }

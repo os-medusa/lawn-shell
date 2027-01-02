@@ -2,12 +2,10 @@
 //! Passive content for the two supervised windows. A role observation is not a
 //! presented frame, a task roster, a pointer region or an action capability.
 use crate::{
-    application_catalog::Snapshot,
-    application_icons,
     dock::{
-        presentation::{Direction, DockMetrics, Visibility},
+        presentation::Visibility,
         settings::DockSettings,
-        view::strip_chrome,
+        strip::{PassiveDockStrip, passive_window_size},
     },
     panel::{
         clock::ClockPreferences,
@@ -18,40 +16,20 @@ use crate::{
     shell_modules::ShellModules,
 };
 use gpui::{
-    AnyWindowHandle, App, AppContext, Context, Div, Entity, InteractiveElement, IntoElement,
+    AnyWindowHandle, App, AppContext, Context, Entity, InteractiveElement, IntoElement,
     LawnPassiveRoleObservation as Role, LawnPassiveRoleStatus as Status, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Subscription, Task, Window, WindowHandle, div, px,
+    StatefulInteractiveElement, Styled, Subscription, Task, Window, WindowHandle, div,
 };
-use lawn_toolkit::{base::locale::Locale, ui::label::Label};
-use std::{cell::RefCell, collections::BTreeMap, env, io, path::PathBuf, rc::Rc};
+use lawn_toolkit::base::locale::Locale;
+use std::{cell::RefCell, env, io, path::PathBuf, rc::Rc};
 
-fn dock_component(settings: &DockSettings, (width, height): (i32, i32)) -> Option<Component> {
-    let options = settings.options();
-    let horizontal = options.direction == Direction::Bottom;
-    let (along, across) = if horizontal {
-        (width, height)
-    } else {
-        (height, width)
-    };
-    let count = i32::try_from(settings.pins().len()).ok()?.checked_add(2)?;
-    let metrics = DockMetrics::fit(options.icon_size, Some(along), count, 1, options.edge_gap());
-    let length = metrics
-        .length(count)
-        .checked_add(metrics.section_extent())?;
-    let thickness = metrics.thickness().checked_add(options.edge_gap())?;
-    if length > along || thickness > across {
-        return None;
-    }
-    let (w, h) = if horizontal {
-        (length, thickness)
-    } else {
-        (thickness, length)
-    };
+fn dock_component(settings: &DockSettings, work: (i32, i32), scale120: u32) -> Option<Component> {
+    let (metrics, width, height) = passive_window_size(settings, work, scale120)?;
     Some(Component::Dock {
-        settings: options,
+        settings: settings.options(),
         metrics,
-        width: w.try_into().ok()?,
-        height: h.try_into().ok()?,
+        width,
+        height,
     })
 }
 
@@ -62,7 +40,7 @@ struct Clock {
 
 enum Contents {
     Panel(Option<Clock>),
-    Dock(DockSettings, Subscription),
+    Dock(DockSettings, Subscription, PassiveDockStrip),
 }
 struct Root {
     target: Target,
@@ -181,12 +159,6 @@ impl DockCensus {
             gpui::LawnDockListState::Complete { rows, .. } => Some(Self::Complete(rows.len())),
         }
     }
-    fn badge(self) -> String {
-        match self {
-            Self::AtLeast(n) => format!("{n}+"),
-            Self::Complete(n) => n.to_string(),
-        }
-    }
     fn description(self) -> String {
         match self {
             Self::AtLeast(n) => format!("Observed windows: at least {n}"),
@@ -290,85 +262,6 @@ fn clock(cx: &mut Context<Root>) -> Clock {
     }
 }
 
-// Only the immutable Lawn preference and the shared, current installed-app
-// catalog contribute pins. Do not treat an unavailable roster as "no windows".
-fn strip(
-    settings: &DockSettings,
-    metrics: DockMetrics,
-    catalog: Option<&Snapshot>,
-    observed: Option<DockCensus>,
-    window: &mut Window,
-    cx: &App,
-) -> Div {
-    let horizontal = settings.options().direction == Direction::Bottom;
-    let size = metrics.icon_size as u32;
-    let tile = || {
-        div()
-            .size(px(size as f32))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .overflow_hidden()
-    };
-    let grid = tile()
-        .relative()
-        .id("application-grid")
-        .role(gpui::Role::Image)
-        .aria_label("Applications")
-        .child(application_icons::element(
-            None, 0, size, "grid", window, cx,
-        ));
-    let grid = if let Some(census) = observed {
-        let theme = lawn_toolkit::ui::theme::Theme::current(cx);
-        // A per-handle list has no complete delimiter. Only a committed v3
-        // roster can replace its lower bound with an exact count, including zero.
-        grid.aria_description(census.description()).child(
-            div()
-                .absolute()
-                .bottom_0()
-                .right_0()
-                .rounded(px(5.))
-                .px(px(3.))
-                .bg(gpui::Rgba::from(theme.second_background))
-                .text_color(gpui::Rgba::from(theme.text))
-                .text_size(px(10.))
-                .child(census.badge()),
-        )
-    } else {
-        grid
-    };
-    let mut row = strip_chrome(horizontal, metrics, cx).child(grid);
-    if let Some(snapshot) = catalog {
-        let icons = snapshot.display_icons();
-        let installed: BTreeMap<_, _> = snapshot
-            .dock()
-            .into_iter()
-            .map(|app| (app.id, app.name))
-            .collect();
-        for id in settings.pins() {
-            if let Some(label) = installed.get(id) {
-                let content = match icons.dock(snapshot.generation(), id) {
-                    Some(icon) => application_icons::element(
-                        Some(icon),
-                        snapshot.generation(),
-                        size,
-                        "info",
-                        window,
-                        cx,
-                    ),
-                    None => Label::new(label.as_str())
-                        .element(window, cx)
-                        .into_any_element(),
-                };
-                row = row.child(tile().child(content));
-            }
-        }
-    }
-    // Generic Trash label from the stock view, never an invented fullness state.
-    row.child(tile().child(Label::new("Trash").element(window, cx)))
-}
-
 fn panel_labels<'a>(
     status: Option<&gpui::LawnPanelStatusState>,
     menu: Option<&'a gpui::LawnPanelMenuState>,
@@ -427,13 +320,14 @@ impl Render for Root {
                 let labels = panel_labels(status, menu);
                 passive_panel_sources(live.model.read(cx).text(), paint, labels, window, cx)
             }
-            Contents::Dock(settings, _subscription) => {
-                let Component::Dock { metrics, .. } = self.component else {
-                    return div();
-                };
-                // Until a scoped visibility source is available, an auto-hidden
-                // dock must not be made permanently visible by the passive view.
-                if settings.options().visibility != Visibility::AlwaysShow {
+            Contents::Dock(settings, _subscription, strip) => {
+                // A promoted native role and current facts are necessary. The
+                // source strip uses the real configured viewport, not a stale
+                // work-area mapping or a locally invented roster.
+                if !current
+                    || !self.target.promoted(&role)
+                    || settings.options().visibility != Visibility::AlwaysShow
+                {
                     return div();
                 }
                 let snapshot = cx
@@ -443,7 +337,20 @@ impl Render for Root {
                     Some(Facts::Dock(o)) => o.value().and_then(DockCensus::from_list),
                     _ => None,
                 };
-                Some(strip(settings, metrics, snapshot, observed, window, cx))
+                strip.render(settings, snapshot, window, cx).map(|view| {
+                    if let Some(census) = observed {
+                        div().size_full().child(
+                            div()
+                                .id("dock-content")
+                                .role(gpui::Role::Group)
+                                .aria_description(census.description())
+                                .size_full()
+                                .child(view),
+                        )
+                    } else {
+                        view
+                    }
+                })
             }
         };
         if let Some(view) = view {
@@ -483,7 +390,7 @@ impl OpenRoots {
 }
 
 pub(crate) fn open(panel: Target, dock: Target, cx: &mut App) -> Task<gpui::Result<OpenRoots>> {
-    let geometry = dock.geometry(cx);
+    let geometry = dock.geometry_row(cx);
     let config_home = env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
     let home = env::var_os("HOME")
         .map(PathBuf::from)
@@ -495,7 +402,9 @@ pub(crate) fn open(panel: Target, dock: Target, cx: &mut App) -> Task<gpui::Resu
     cx.spawn(async move |cx| {
         let settings = settings.await?;
         let component = geometry
-            .and_then(|bounds| dock_component(&settings, bounds))
+            .and_then(|row| {
+                dock_component(&settings, (row.work.width, row.work.height), row.scale120)
+            })
             .ok_or_else(|| io::Error::other("passive Dock does not fit its mapped output"))?;
         let (lifetime, cancelled) = async_channel::bounded::<()>(1);
         // Record handles inside the synchronous native build, not after an
@@ -540,7 +449,7 @@ pub(crate) fn open(panel: Target, dock: Target, cx: &mut App) -> Task<gpui::Resu
                         Root {
                             target: d,
                             component,
-                            body: Contents::Dock(settings, changes),
+                            body: Contents::Dock(settings, changes, PassiveDockStrip::default()),
                             read_started: false,
                             facts: Default::default(),
                             readers: Vec::new(),
@@ -562,6 +471,7 @@ pub(crate) fn open(panel: Target, dock: Target, cx: &mut App) -> Task<gpui::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dock::presentation::{Direction, DockMetrics};
     #[test]
     fn minimum_passive_host_does_not_probe_optional_children_that_can_disconnect_it() {
         assert_eq!(
@@ -672,13 +582,13 @@ mod tests {
             app_id: "not a catalog identity".into(),
         };
         let partial = DockCensus::from_list(&List::Observed(vec![row.clone(), row])).unwrap();
-        assert_eq!(partial.badge(), "2+");
+        assert_eq!(partial.description(), "Observed windows: at least 2");
         let empty = DockCensus::from_list(&List::Complete {
             revision: 12,
             rows: vec![],
         })
         .unwrap();
-        assert_eq!(empty.badge(), "0");
+        assert_eq!(empty.description(), "Windows: 0");
         assert_ne!(DockCensus::Complete(2).description(), partial.description());
     }
     #[test]
@@ -692,19 +602,19 @@ mod tests {
             metrics,
             width,
             height,
-        } = dock_component(&settings, (1000, 800)).unwrap()
+        } = dock_component(&settings, (1000, 800), 120).unwrap()
         else {
             panic!()
         };
         assert_eq!(settings.direction, Direction::Left);
         assert_eq!(metrics.icon_size, 44);
-        assert_eq!(width as i32, metrics.thickness() + settings.edge_gap());
-        assert_eq!(height as i32, metrics.length(3) + metrics.section_extent());
+        assert!(width > 0 && width <= 1000);
+        assert_eq!(height, 0);
     }
     #[test]
     fn dock_does_not_overrun_or_replace_an_unusable_output() {
         let settings = DockSettings::parse("pinned = []").unwrap();
-        assert!(dock_component(&settings, (2, 100)).is_none());
-        assert!(dock_component(&settings, (1920, 1)).is_none());
+        assert!(dock_component(&settings, (2, 100), 120).is_none());
+        assert!(dock_component(&settings, (1920, 1), 120).is_none());
     }
 }

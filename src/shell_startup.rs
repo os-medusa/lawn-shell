@@ -230,11 +230,6 @@ fn catalog_inputs(
     Ok(catalog)
 }
 
-#[cfg(all(
-    feature = "native-frame-presentation",
-    feature = "native-output-inventory",
-    feature = "dbus"
-))]
 fn optional_catalog_inputs(
     inputs: Result<CatalogInputs, StartupError>,
 ) -> Result<Option<CatalogInputs>, StartupError> {
@@ -253,6 +248,20 @@ fn optional_catalog_inputs(
         }
         Err(error) => Err(error),
     }
+}
+
+/// The explicit ordinary diagnostic uses the same read-only installed-app
+/// catalogue as the desktop; it acquires no session role or launch authority.
+pub(crate) fn install_preview_catalog(
+    cx: &mut App,
+    environment: &GraphicalEnvironment,
+) -> Result<(), StartupError> {
+    let inputs = desktop_names(environment)
+        .and_then(|desktops| catalog_inputs(desktops, selected_home().as_deref()));
+    let Some(inputs) = optional_catalog_inputs(inputs)? else {
+        return Ok(());
+    };
+    shell_app::start_application_catalog(cx, inputs).map_err(StartupError::CatalogAttachment)
 }
 
 #[cfg(all(
