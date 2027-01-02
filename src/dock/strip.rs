@@ -268,10 +268,12 @@ impl DockStrip {
             }
             minimized.push(Item {
                 key,
-                label: if task.title.is_empty() {
+                label: if !task.title.is_empty() {
+                    task.title.clone()
+                } else if !task.app.is_empty() {
                     task.app.clone()
                 } else {
-                    task.title.clone()
+                    "Window".into()
                 },
                 artwork: Artwork::Theme {
                     name: task.app.clone(),

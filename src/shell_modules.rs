@@ -385,6 +385,14 @@ impl ShellModules {
         self.dock_coordinator
             .admit(&mut self.dock, &self.catalog, scope, settings)
     }
+    /// Local presentation entry for the actual native adapter, after its
+    /// independently admitted session, role and surface lifetime. Task ids
+    /// must still come from the exact live extension receipts; declared
+    /// app metadata is never native authority. No grants or effects here.
+    pub fn admit_observed_dock_scope(&mut self, scope: DockScope, settings: DockSettings) -> bool {
+        self.dock_coordinator
+            .admit_observed(&mut self.dock, &self.catalog, scope, settings)
+    }
     pub fn dock_settings(&self) -> Option<(DockScope, &DockSettings)> {
         self.dock_coordinator.settings()
     }

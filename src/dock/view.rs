@@ -241,10 +241,12 @@ pub fn strip_with_icons(
     for (index, task) in projection.minimized.iter().enumerate() {
         root = root.child(control(
             format!("dock-min-{index}"),
-            if task.title.is_empty() {
+            if !task.title.is_empty() {
+                task.title.clone()
+            } else if !task.app.is_empty() {
                 task.app.clone()
             } else {
-                task.title.clone()
+                "Window".into()
             },
             projection.minimized_operation(task.id),
             false,

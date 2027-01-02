@@ -29,6 +29,27 @@ impl DockCoordinator {
         scope: Scope,
         settings: DockSettings,
     ) -> bool {
+        self.admit_with_policy(model, catalog, scope, settings, false)
+    }
+    /// Native admitted inventory can group observed windows for presentation
+    /// without claiming an installed association from declared app metadata.
+    pub(crate) fn admit_observed(
+        &mut self,
+        model: &mut DockModel,
+        catalog: &Catalog,
+        scope: Scope,
+        settings: DockSettings,
+    ) -> bool {
+        self.admit_with_policy(model, catalog, scope, settings, true)
+    }
+    fn admit_with_policy(
+        &mut self,
+        model: &mut DockModel,
+        catalog: &Catalog,
+        scope: Scope,
+        settings: DockSettings,
+        advisory: bool,
+    ) -> bool {
         if catalog.exhausted()
             || !model.begin_with_settings(
                 scope,
@@ -41,6 +62,7 @@ impl DockCoordinator {
         if let Some((previous, _)) = self.settings() {
             self.roster.forget_scope(previous);
         }
+        self.roster.set_advisory_scope(advisory.then_some(scope));
         self.settings = Some((scope, settings));
         if catalog.generation() > 0 && !self.refresh_catalog(model, catalog) {
             // A malformed or inconsistent current catalog is not accepted.
@@ -55,6 +77,7 @@ impl DockCoordinator {
             return false;
         }
         self.roster.forget_scope(scope);
+        self.roster.set_advisory_scope(None);
         self.settings = None;
         true
     }

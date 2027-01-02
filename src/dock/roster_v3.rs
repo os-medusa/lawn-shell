@@ -6,10 +6,11 @@
 //! The verified host supplies existing manager/list/extension incarnations
 //! from its own admitted Wayland connection. This module creates no objects,
 //! grants, activation, connection, timer or protocol transport. All row
-//! strings are checked and dropped, never logged, persisted or displayed.
-//! That pinned server explicitly emits empty installed_app_id for every row;
-//! only a truly empty Complete can confirm an empty actionable Dock roster.
-use super::model::{DockModel, MAX_TASKS, RefreshTicket, Scope, TaskId};
+//! raw strings are checked and dropped, never logged or persisted. The strict
+//! detached validator only confirms an actual empty roster; the admitted native
+//! consumer may retain bounded advisory display metadata with exact task IDs.
+//! Declared app_id and installed_app_id alone never establish installed association.
+use super::model::{DockModel, MAX_TASKS, RefreshTicket, Scope, Task, TaskId, app_id};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::atomic::{AtomicU64, Ordering},
@@ -116,7 +117,8 @@ impl RequestPin {
 }
 
 /// Existing decoded event fields. Deliberately no Debug/Serialize/Display:
-/// strings may contain private window metadata and are never retained.
+/// strings may contain private window metadata. Only the native projection
+/// retains bounded local display fields, never raw transport data.
 pub struct Row {
     pub handle: u64,
     pub task: u64,
@@ -175,6 +177,11 @@ pub enum Done {
         rows: u32,
         unresolved: u32,
     },
+    /// Exact complete native inventory with advisory grouping only.
+    Observed {
+        revision: u64,
+        rows: u32,
+    },
     Incomplete,
     Retired,
     Malformed,
@@ -191,6 +198,7 @@ struct Pending {
     begin: Option<Begin>,
     seen: BTreeSet<u64>,
     unresolved: u32,
+    observed: Vec<Task>,
 }
 
 /// Single foreground local validator. Host keeps one incarnation alive per
@@ -207,6 +215,7 @@ pub struct RosterV3 {
     cookie_high: u32,
     revision_high: u64,
     pending: Option<Pending>,
+    advisory_scope: Option<Scope>,
 }
 impl Default for RosterV3 {
     fn default() -> Self {
@@ -219,10 +228,18 @@ impl Default for RosterV3 {
             cookie_high: 0,
             revision_high: 0,
             pending: None,
+            advisory_scope: None,
         }
     }
 }
 impl RosterV3 {
+    /// Choose the visual-only association policy for an exact newly admitted
+    /// scope. The coordinator retains this reducer and all high-water marks;
+    /// changing scope never resets request or native inventory identity.
+    pub(super) fn set_advisory_scope(&mut self, scope: Option<Scope>) {
+        self.advisory_scope = scope;
+    }
+
     fn current_pin(&self, model: &DockModel, pin: RequestPin) -> bool {
         self.pending
             .as_ref()
@@ -321,6 +338,7 @@ impl RosterV3 {
             begin: None,
             seen: BTreeSet::new(),
             unresolved: 0,
+            observed: Vec::new(),
         });
         Start::Request(pin)
     }
@@ -397,8 +415,14 @@ impl RosterV3 {
         if row.installed_app_id.is_empty() {
             p.unresolved += 1;
         }
-        // Never retain metadata strings, state flags, desk or output as an
-        // action identity. They are observation data in the decoded event.
+        if self.advisory_scope == Some(pin.context.scope) {
+            // The exact live binding was independently validated above.
+            if let Some(extension) = live {
+                p.observed.push(observe_task(extension.binding, &row));
+            }
+        }
+        // Neither metadata strings nor flags, desk and output are action
+        // identities. TaskId comes solely from the exact mapped extension.
         Step::Accepted
     }
 
@@ -434,16 +458,29 @@ impl RosterV3 {
                     && p.seen.len() == begin.count as usize
                     && inventory_map(pin.context, current).as_ref() == Some(&p.expected) =>
             {
-                // All strings have been validated and dropped. This pinned
-                // compositor never supplies installed association. A future
-                // nonempty field alone is still not an attested shared
-                // catalog relation; do not build actionable task rows.
+                // This pinned compositor never supplies installed association.
+                // A future nonempty field alone still does not attest the
+                // shared catalog relation. The native route keeps exact task
+                // operations separate from advisory grouping and launch.
                 self.revision_high = rev;
                 if begin.count == 0 {
                     if !model.complete_refresh(p.ticket, rev, Vec::new()) {
                         return Done::Ignored;
                     }
                     return Done::ConfirmedEmpty { revision: rev };
+                }
+                if self.advisory_scope == Some(pin.context.scope) {
+                    if p.observed.len() != begin.count as usize
+                        || !model.complete_advisory_refresh(p.ticket, rev, p.observed)
+                    {
+                        // Consume the exact pending ticket if it still exists.
+                        model.fail_refresh(p.ticket);
+                        return Done::Malformed;
+                    }
+                    return Done::Observed {
+                        revision: rev,
+                        rows: begin.count,
+                    };
                 }
                 if !model.fail_refresh(p.ticket) {
                     return Done::Ignored;
@@ -482,6 +519,55 @@ impl RosterV3 {
         } else {
             Step::Ignored
         }
+    }
+}
+
+// Source grouping convention: lawn-dock c4d265c src/lib.rs desktop_id.
+// A suffix is useful for advisory UI grouping only, and accepted catalog
+// keys explicitly exclude path aliases; never authorize launch or dispatch
+// from this string. Preserve an unmatched exact task with an empty hint.
+fn advisory_key(declared: &str) -> String {
+    if declared.is_empty() || declared.contains(['/', '\\']) {
+        return String::new();
+    }
+    let key = if declared.ends_with(".desktop") {
+        declared.to_owned()
+    } else {
+        format!("{declared}.desktop")
+    };
+    if app_id(&key) {
+        key
+    } else {
+        String::new()
+    }
+}
+
+fn display_title(declared: &str) -> String {
+    // Only display text is bounded; never truncate or rewrite task identity.
+    let mut title = String::new();
+    for c in declared.chars() {
+        if c.is_control() {
+            continue;
+        }
+        if title.len() + c.len_utf8() > 512 {
+            break;
+        }
+        title.push(c);
+    }
+    title
+}
+
+fn observe_task(id: TaskId, row: &Row) -> Task {
+    let has = |mask| row.flags & mask != 0;
+    Task {
+        id,
+        app: advisory_key(&row.app_id),
+        title: display_title(&row.title),
+        active: has(1),
+        minimized: has(2),
+        hidden: has(4),
+        other_workspace: has(8),
+        closeable: has(128),
     }
 }
 

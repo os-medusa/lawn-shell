@@ -27,10 +27,23 @@ inventory, begin/row/done order, bounded rows and successful revision. Ordinary
 list/handle/task changes require a new one-shot observation; this is not a
 subscription or an action grant. Failure or stale replies cannot enable launch.
 The [producer](https://github.com/os-medusa/lawn-compositor/blob/5757c9f54384757bef04885754a2164df63c7f91/src/wayland/protocols/toplevel_task_roster.rs)
-always emits an empty `installed_app_id`. Only a verified complete empty
-roster currently enters the Dock model; a nonempty complete observation is
-inert, not a confirmed empty roster. Synthetic reducer and Toolkit input
-fixtures and hosted validator tests pass; no native subscription was tested.
+always emits an empty `installed_app_id`. The default detached validator
+still accepts only an actual complete empty inventory. The opt-in
+`ShellModules::admit_observed_dock_scope` route for the supervised native consumer can also
+project a complete nonempty roster, using only exact live extension bindings
+as task identities. Its bounded declared app-ID suffix follows standalone
+Dock's visual grouping convention against the existing shared catalog and
+pins, not a claim of installed association. Unmatched tasks retain distinct
+non-desktop presentation keys. No window title or app ID authorizes a task
+operation or executable; an explicit current verified pinned-app click may
+propose launch under the existing effect gate. Because an unknown task
+cannot prove an installed app is running, this can launch another instance.
+The existing retained DockCoordinator selects that policy only on successful
+new scope admission; its request, cookie and revision high-water marks do not
+reset. Ordinary strict admission remains unchanged. Pending/incomplete/stale
+observations remain unavailable, not empty.
+Prior synthetic reducer and Toolkit fixtures do not qualify this native
+route or its still-required authenticated transport and action receipts.
 
 ## Missing contracts
 
@@ -51,8 +64,8 @@ Authenticated role/session and exact native press/presentation receipts
 and revision ([#15](https://github.com/os-medusa/lawn-compositor/issues/15)),
 and canonical installed-app binding
 ([#22](https://github.com/os-medusa/lawn-compositor/issues/22)) are distinct
-requirements. No suffix guess, process/PID inference, ordinary-window
-fallback or synthetic configure/presentation receipt. Pin/catalogue data remains
+requirements. No suffix guess as canonical association, process/PID inference,
+ordinary-window fallback or synthetic configure/presentation receipt. Pin/catalogue data remains
 in-memory only. Actual accepted/denied operations, drag/drop/launch/trash,
 dynamic hide/reveal and exclusive-zone ownership, verified minimized previews,
 compositor glass, lock/restart and multi-output acceptance remain unverified.

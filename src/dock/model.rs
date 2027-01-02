@@ -64,6 +64,9 @@ pub struct TaskId {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Task {
     pub id: TaskId,
+    /// A canonical legacy association or a bounded advisory group hint in
+    /// an explicitly advisory native roster. Never a native action identity.
+    /// An empty advisory hint keeps the task distinct from installed apps.
     pub app: String,
     pub title: String,
     pub active: bool,
@@ -168,6 +171,16 @@ fn textual(value: &str) -> bool {
 pub(super) fn app_id(value: &str) -> bool {
     textual(value) && value.ends_with(".desktop") && !value.contains(['/', '\\'])
 }
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Association {
+    Verified,
+    Advisory,
+}
+struct TaskRoster {
+    tasks: Vec<Task>,
+    association: Association,
+}
+
 #[derive(Default)]
 pub struct DockModel {
     owner: Owner,
@@ -178,7 +191,7 @@ pub struct DockModel {
     revision: u64,
     projection: u64,
     unlocked: bool,
-    tasks: Option<Vec<Task>>,
+    tasks: Option<TaskRoster>,
     catalogue_revision: u64,
     catalogue: BTreeMap<String, String>,
     catalogue_complete: bool,
@@ -255,7 +268,7 @@ impl DockModel {
             return false;
         }
         self.observation_route = ObservationRoute::Legacy;
-        self.apply_snapshot(scope, revision, tasks)
+        self.apply_snapshot(scope, revision, tasks, Association::Verified)
     }
     /// Invalidate the current roster synchronously when a relevant change
     /// is observed, before requesting a new coherent snapshot. Supersede
@@ -304,6 +317,30 @@ impl DockModel {
         revision: u64,
         tasks: Vec<Task>,
     ) -> bool {
+        self.complete_refresh_with(ticket, revision, tasks, Association::Verified)
+    }
+
+    /// Consume only the real complete native roster, whose task identities
+    /// are exact but installed associations are not verified. Preserve all
+    /// live tasks as display/action candidates. An explicit current installed
+    /// catalog pin may still propose a Launch under the existing checked
+    /// path; unknown tasks cannot rule out a possible duplicate launch.
+    pub(super) fn complete_advisory_refresh(
+        &mut self,
+        ticket: RefreshTicket,
+        revision: u64,
+        tasks: Vec<Task>,
+    ) -> bool {
+        self.complete_refresh_with(ticket, revision, tasks, Association::Advisory)
+    }
+
+    fn complete_refresh_with(
+        &mut self,
+        ticket: RefreshTicket,
+        revision: u64,
+        tasks: Vec<Task>,
+        association: Association,
+    ) -> bool {
         if !self.owns_pending(ticket) {
             return false;
         }
@@ -313,7 +350,7 @@ impl DockModel {
             self.bump();
             return false;
         }
-        self.apply_snapshot(ticket.scope, revision, tasks)
+        self.apply_snapshot(ticket.scope, revision, tasks, association)
     }
     /// Exact pending failure/incomplete/connection result. Does not retry,
     /// re-enable actions, or destroy the authenticated scope.
@@ -325,7 +362,13 @@ impl DockModel {
         self.tasks = None;
         self.bump()
     }
-    fn apply_snapshot(&mut self, scope: Scope, revision: u64, tasks: Vec<Task>) -> bool {
+    fn apply_snapshot(
+        &mut self,
+        scope: Scope,
+        revision: u64,
+        tasks: Vec<Task>,
+        association: Association,
+    ) -> bool {
         self.revision = revision;
         let mut ids = BTreeSet::new();
         let valid = tasks.len() <= MAX_TASKS
@@ -333,15 +376,16 @@ impl DockModel {
                 t.id.scope == scope
                     && t.id.binding != 0
                     && ids.insert(t.id)
-                    // Unresolved/unattested association is incomplete. The
-                    // host must not silently drop it and certify an empty
-                    // canonical roster.
-                    && app_id(&t.app)
+                    // Legacy canonical path remains unchanged. The explicit
+                    // advisory path permits a distinct task without app hint;
+                    // it never drops a task to fabricate a canonical roster.
+                    && (app_id(&t.app)
+                        || association == Association::Advisory && t.app.is_empty())
                     && (t.title.is_empty() || textual(&t.title))
                     && !(t.active && t.minimized)
             })
             && tasks.iter().filter(|t| t.active).count() <= 1;
-        self.tasks = valid.then_some(tasks);
+        self.tasks = valid.then_some(TaskRoster { tasks, association });
         self.bump() && valid
     }
     /// In-memory application catalogue/pins; persistence remains a separate
@@ -436,20 +480,48 @@ impl DockModel {
         };
         let mut rows: Vec<_> = self.pins.iter().map(|id| row(id, true)).collect();
         let mut minimized = Vec::new();
-        if let Some(tasks) = &self.tasks {
+        if let Some(roster) = &self.tasks {
             // Do not mistake a filtered-out task for a closed application.
-            // Preserve existing visible rows and action policy; an app with
-            // only hidden/foreign-workspace tasks cannot propose Launch.
-            let occupied: BTreeSet<_> = tasks.iter().map(|t| t.app.as_str()).collect();
+            // A declared app_id may group a task alongside a known catalog
+            // row or pin, but cannot establish that installed association or
+            // make a pinned row launchable. Unmatched tasks cannot prove an
+            // installed application is already running; an explicit click on
+            // a separately catalog-verified pin may start another instance.
+            let occupied: BTreeSet<_> = roster.tasks.iter().map(|t| t.app.as_str()).collect();
             for row in &mut rows {
                 row.occupied = occupied.contains(row.id.as_str());
             }
-            for task in tasks.iter().filter(|t| !t.hidden && !t.other_workspace) {
+            for task in roster.tasks.iter().filter(|t| !t.hidden && !t.other_workspace) {
+                let known_group = roster.association == Association::Verified
+                    || (!task.app.is_empty()
+                        && (self.catalogue.contains_key(&task.app) || self.pins.contains(&task.app)));
+                // Unmatched advisory tasks keep their own non-desktop
+                // presentation key, derived only from the exact binding.
+                // This is never a launch key, guessed app ID, or native object ID.
+                let key = if known_group {
+                    task.app.clone()
+                } else {
+                    let s = task.id.scope;
+                    format!(
+                        "native-task:{}:{}:{}:{}",
+                        s.connection, s.session, s.epoch, task.id.binding
+                    )
+                };
                 let i = rows
                     .iter()
-                    .position(|r| r.id == task.app)
+                    .position(|r| r.id == key)
                     .unwrap_or_else(|| {
-                        rows.push(row(&task.app, false));
+                        let mut next = row(&key, false);
+                        if !known_group {
+                            next.label = if !task.title.is_empty() {
+                                task.title.clone()
+                            } else if !task.app.is_empty() {
+                                task.app.clone()
+                            } else {
+                                "Window".into()
+                            };
+                        }
+                        rows.push(next);
                         rows.len() - 1
                     });
                 rows[i].occupied = true;
