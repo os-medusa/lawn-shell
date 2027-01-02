@@ -28,6 +28,8 @@ pub mod power_view;
 #[cfg(feature = "gui")]
 mod privacy_view;
 
+#[cfg(feature = "native-backlight")]
+pub mod brightness_native;
 #[cfg(feature = "dbus")]
 pub mod brightness_wire;
 #[cfg(feature = "dbus")]

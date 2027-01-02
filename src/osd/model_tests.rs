@@ -21,6 +21,7 @@ fn levels() -> Levels {
             muted: false,
         }),
         brightness: Some(50),
+        native_brightness: None,
         keyboard: Some(KeyboardLevel {
             value: 9,
             maximum: 17,

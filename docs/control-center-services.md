@@ -106,6 +106,57 @@ specify the targeted properties and signals.
   existing behavior. No periodic host polling or connectivity-check method
   is introduced.
 
+## Screen brightness: shared native backlight client
+
+The optional existing legacy service is unchanged. A single verified
+ordinary session host can instead select the Framework's
+`lawn_clients::brightness::BacklightClient` on its existing system bus and
+existing session bus. There is no guessed connector/DDC route, new daemon,
+direct sysfs write or hardware-success inference. The Framework reads the
+actual eligible kernel backlight and uses acknowledged logind SetBrightness,
+with authenticated legacy-name absence checks. A legacy service owner or
+unknown conflict suppresses native access.
+
+- Select the native brightness owner with
+  `NativeScreenBinding::bind_for_verified_session` **before any legacy
+  Brightness owner** of this session. The host must verify the actual session
+  and both bus transports, explicitly complete any prior writer handoff,
+  observe legacy-name arrivals, and immediately revoke the same owner/session
+  on ownership or session loss. A local book pin is not that verification.
+  Neither route may replace the other during the same observation session.
+- Create a fresh existing ObservationBook read ticket, consume it through
+  `prepare_read/read_screen`, and finish it against the same binding and
+  current book. Only the actual settled Framework read becomes a confirmed
+  value; a different target retires that owner. Unknown is not zero or
+  available. A later same-target observation may update its actual percent.
+- Control Center retains its reviewed current-frame WriteLease (1–100).
+  OSD retains the existing LevelAuthority, serial dispatch, cancellation
+  mailbox and shared ObservationBook owner. Project both percent and opaque
+  native stamp from `level_observation` into its existing aggregate
+  `Levels`; a changed stamp must come from a fresh accepted read, not another
+  domain's update. Native OSD never sends zero, displays the last observed
+  value while its request is pending, and does not derive a second request
+  before a new actual native readback. Legacy zero/cumulative behavior is
+  unchanged.
+- A successful native submit only acknowledges logind's method. Finish the
+  existing OSD transport receipt first, then perform a fresh authoritative
+  read of its actual owner and project the new revision to both components.
+  Never reissue an ambiguous write or assume the requested integer reached
+  hardware. A read after an unacknowledged possible send must not release
+  that write fence: the earlier method may still apply. No automatic retry
+  or local owner recreation substitutes for a verified session boundary.
+  The host owns scheduling and actual invalidation/readback, not the adapter.
+
+This source adapter is opt-in under the non-default `native-backlight`
+feature, for source-level qualification only. Normal Shell builds do not
+link Framework's clients or add its Toolkit D-Bus features. Do not enable
+the feature for a deployed Shell until its actual authenticated session/level
+owner and startup ownership are integrated (including avoiding an ambient
+Toolkit language/connection watch). It does not attach a new live service,
+system connection, OSD name, input route or startup owner. Neither an
+internal display/connector association nor external DDC/CI is claimed by
+these local changes.
+
 ## Remaining framework integration (not compositor requirements)
 
 - **NetworkManager:** Framework `clients/networkmanager/mod.rs` has a

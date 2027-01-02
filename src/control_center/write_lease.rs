@@ -56,6 +56,22 @@ impl WriteLease {
         }
         Ok(())
     }
+    /// Only a real native method acknowledgment can release the native
+    /// possibly-sent fence after the subsequent actual observed readback.
+    #[cfg(feature = "native-backlight")]
+    pub(super) fn acknowledge_native(&self) -> Result<(), SubmitError> {
+        if !self.current() {
+            return Err(self.revoked_error());
+        }
+        if !self.possibly_sent.mark_accepted() {
+            return Err(SubmitError::UnconfirmedTransport);
+        }
+        if !self.current() {
+            return Err(self.revoked_error());
+        }
+        Ok(())
+    }
+
     pub(super) async fn run(
         &self,
         deadline: impl Future<Output = ()>,

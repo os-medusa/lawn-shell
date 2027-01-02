@@ -96,7 +96,9 @@ impl<'a> OwnerBinding<'a> {
         let (expected_bus, expected_service) = match owner.domain() {
             Domain::Appearance => (Bus::Session, APPEARANCE_SERVICE),
             Domain::Privacy => (Bus::System, PRIVACY_SERVICE),
-            Domain::Brightness => (Bus::Session, super::brightness_wire::SERVICE),
+            Domain::Brightness if !book.native_brightness_owner(owner) => {
+                (Bus::Session, super::brightness_wire::SERVICE)
+            }
             _ => return Err(SubmitError::BindingMismatch),
         };
         if bus != expected_bus || service != expected_service {

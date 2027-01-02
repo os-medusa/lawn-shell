@@ -4,7 +4,9 @@
 //! menubar/brightness.rs: setValue(i32), UPower SetBrightness(i32), both
 //! NoReplyExpected. The same OwnerBinding/KeyboardBinding used to obtain
 //! confirmed level observations carries the exact caller-owned connection.
-//! No second service/connection/worker, no hardware result inference.
+//! Native kernel-backlight dispatch instead uses Framework's typed ack-only
+//! setter and its actual ordered readback, on the same existing serial
+//! transport lease. No second service/connection/worker, no inference.
 use super::{
     adapters::Bus,
     brightness_wire,
@@ -13,6 +15,11 @@ use super::{
     state::KeyboardBrightnessState,
     wire_client::OwnerBinding,
 };
+#[cfg(feature = "native-backlight")]
+use super::{
+    brightness_native::{NativeScreenBinding, NativeWire},
+    observations::NativeBrightnessStamp,
+};
 use crate::osd::{
     controller::{
         LevelAuthority, LevelBatchDispatch, LevelBatchReceipt, LevelLane, OsdController,
@@ -20,12 +27,16 @@ use crate::osd::{
     },
     model::{LevelChange, Levels},
 };
+#[cfg(feature = "native-backlight")]
+use lawn_clients::brightness::{MAX_PERCENT, MIN_PERCENT};
 use std::{future::Future, sync::Arc};
 use zbus::Connection;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConfirmedLevel {
     Screen(i32),
+    #[cfg(feature = "native-backlight")]
+    NativeScreen(i32, NativeBrightnessStamp),
     Keyboard(KeyboardBrightnessState),
 }
 /// Read-only, exact correspondence between the current OSD aggregate
@@ -44,17 +55,33 @@ impl ConfirmedLevel {
     fn from_book(book: &ObservationBook, domain: Domain) -> Option<Self> {
         let state = book.snapshot()?;
         match domain {
-            Domain::Brightness => state
-                .brightness
-                .filter(|v| v.enabled)
-                .map(|v| Self::Screen(v.percent)),
+            Domain::Brightness => {
+                let percent = state.brightness.filter(|v| v.enabled)?.percent;
+                #[cfg(feature = "native-backlight")]
+                {
+                    let owner = book.owner_pin(Domain::Brightness)?;
+                    if book.native_brightness_owner(owner) {
+                        return Some(Self::NativeScreen(
+                            percent,
+                            NativeBrightnessStamp::from_revision(book.owner_revision(owner)?),
+                        ));
+                    }
+                }
+                Some(Self::Screen(percent))
+            }
             Domain::KeyboardBrightness => state.keyboard.filter(|v| v.valid()).map(Self::Keyboard),
             _ => None,
         }
     }
     fn matches(self, levels: &Levels) -> bool {
         match self {
-            Self::Screen(value) => levels.brightness == Some(value),
+            Self::Screen(value) => {
+                levels.brightness == Some(value) && levels.native_brightness.is_none()
+            }
+            #[cfg(feature = "native-backlight")]
+            Self::NativeScreen(value, stamp) => {
+                levels.brightness == Some(value) && levels.native_brightness == Some(stamp)
+            }
             Self::Keyboard(level) => levels
                 .keyboard
                 .is_some_and(|v| v.value == level.value && v.maximum == level.maximum),
@@ -115,11 +142,7 @@ impl OsdLevelBindingStamp {
 /// the entire wrapper reports a terminal failure to the controller mailbox.
 #[must_use = "complete or abort the exact prepared OSD dispatch"]
 pub struct PreparedOsdLevel<'a> {
-    connection: &'a Connection,
-    destination: &'a str,
-    path: &'static str,
-    interface: &'static str,
-    method: &'static str,
+    endpoint: Endpoint<'a>,
     value: i32,
     dispatch: Option<LevelBatchDispatch>,
     transport: Option<OsdTransportLease>,
@@ -154,25 +177,42 @@ impl PreparedOsdLevel<'_> {
         Ok(())
     }
     async fn transmit(&self) -> Result<(), SubmitError> {
-        if self.connection.is_closed() {
-            return Err(SubmitError::Rejected);
+        match &self.endpoint {
+            Endpoint::Legacy {
+                connection,
+                destination,
+                path,
+                interface,
+                method,
+            } => {
+                if connection.is_closed() {
+                    return Err(SubmitError::Rejected);
+                }
+                let proxy: zbus::Proxy<'_> = zbus::proxy::Builder::new(connection)
+                    .destination(*destination)
+                    .map_err(|_| SubmitError::Rejected)?
+                    .path(*path)
+                    .map_err(|_| SubmitError::Rejected)?
+                    .interface(*interface)
+                    .map_err(|_| SubmitError::Rejected)?
+                    .cache_properties(zbus::proxy::CacheProperties::No)
+                    .build()
+                    .await
+                    .map_err(|_| SubmitError::Unknown)?;
+                self.before_send()?;
+                proxy
+                    .call_noreply(*method, &(self.value,))
+                    .await
+                    .map_err(|_| SubmitError::Unknown)
+            }
+            #[cfg(feature = "native-backlight")]
+            Endpoint::NativeScreen(wire) => {
+                let value = u8::try_from(self.value).map_err(|_| SubmitError::Rejected)?;
+                wire.submit(value, || self.before_send().is_ok())
+                    .await
+                    .map_err(|_| self.failure())
+            }
         }
-        let proxy: zbus::Proxy<'_> = zbus::proxy::Builder::new(self.connection)
-            .destination(self.destination)
-            .map_err(|_| SubmitError::Rejected)?
-            .path(self.path)
-            .map_err(|_| SubmitError::Rejected)?
-            .interface(self.interface)
-            .map_err(|_| SubmitError::Rejected)?
-            .cache_properties(zbus::proxy::CacheProperties::No)
-            .build()
-            .await
-            .map_err(|_| SubmitError::Unknown)?;
-        self.before_send()?;
-        proxy
-            .call_noreply(self.method, &(self.value,))
-            .await
-            .map_err(|_| SubmitError::Unknown)
     }
     async fn await_result(&self, deadline: impl Future<Output = ()>) -> Result<(), SubmitError> {
         if !self.current() {
@@ -205,8 +245,10 @@ impl PreparedOsdLevel<'_> {
     }
     fn complete(&mut self, mut result: Result<(), SubmitError>) -> Option<LevelBatchReceipt> {
         let dispatch = self.dispatch.take()?;
-        // Preserve successful same-lane FIFO only after actual local wire
-        // submission. Cancellation cannot imply confirmed hardware state.
+        // Preserve success only after actual transport submission (legacy)
+        // or method acknowledgment (native). Neither confirms hardware.
+        // The observation book separately forbids native same-lane reuse
+        // without a new exact actual readback.
         if result.is_ok() && (!self.current() || !self.attempt.mark_accepted()) {
             result = Err(self.failure());
         }
@@ -238,12 +280,19 @@ impl Drop for PreparedOsdLevel<'_> {
         }
     }
 }
+enum Endpoint<'a> {
+    Legacy {
+        connection: &'a Connection,
+        destination: &'a str,
+        path: &'static str,
+        interface: &'static str,
+        method: &'static str,
+    },
+    #[cfg(feature = "native-backlight")]
+    NativeScreen(NativeWire<'a>),
+}
 struct LevelWire<'a> {
-    connection: &'a Connection,
-    destination: &'a str,
-    path: &'static str,
-    interface: &'static str,
-    method: &'static str,
+    endpoint: Endpoint<'a>,
     value: i32,
 }
 impl<'a> LevelWire<'a> {
@@ -263,11 +312,7 @@ impl<'a> LevelWire<'a> {
             return Err(dispatch.complete(Err(SubmitError::Rejected)));
         };
         Ok(PreparedOsdLevel {
-            connection: self.connection,
-            destination: self.destination,
-            path: self.path,
-            interface: self.interface,
-            method: self.method,
+            endpoint: self.endpoint,
             value: self.value,
             dispatch: Some(dispatch),
             transport: Some(transport),
@@ -317,11 +362,55 @@ impl OwnerBinding<'_> {
             return Err(dispatch.complete(Err(SubmitError::Rejected)));
         }
         LevelWire {
-            connection: self.connection,
-            destination: self.destination.as_str(),
-            path: brightness_wire::PATH,
-            interface: brightness_wire::INTERFACE,
-            method: "setValue",
+            endpoint: Endpoint::Legacy {
+                connection: self.connection,
+                destination: self.destination.as_str(),
+                path: brightness_wire::PATH,
+                interface: brightness_wire::INTERFACE,
+                method: "setValue",
+            },
+            value,
+        }
+        .prepare(controller, book, stamp, current, dispatch)
+    }
+}
+#[cfg(feature = "native-backlight")]
+impl NativeScreenBinding<'_> {
+    pub fn osd_screen_stamp(
+        &self,
+        controller: &OsdController,
+        book: &ObservationBook,
+        current: Option<LevelAuthority>,
+    ) -> Option<OsdLevelBindingStamp> {
+        self.current_wire(book)?;
+        OsdLevelBindingStamp::mint(controller, book, self.owner(), current)
+    }
+    /// Native command uses the same serial dispatch, cancellation and
+    /// exact confirmed-book guards as legacy OSD, but no zero write or
+    /// optimistic same-lane reuse without a new actual readback.
+    pub fn prepare_osd_screen(
+        &self,
+        controller: &mut OsdController,
+        book: &mut ObservationBook,
+        stamp: OsdLevelBindingStamp,
+        current: Option<LevelAuthority>,
+        dispatch: LevelBatchDispatch,
+    ) -> Result<PreparedOsdLevel<'_>, LevelBatchReceipt> {
+        let [LevelChange::Brightness(value)] = dispatch.changes() else {
+            return Err(dispatch.complete(Err(SubmitError::Rejected)));
+        };
+        let value = *value;
+        let Some(wire) = self.current_wire(book) else {
+            return Err(dispatch.complete(Err(SubmitError::Rejected)));
+        };
+        if !matches!(stamp.level, ConfirmedLevel::NativeScreen(..))
+            || !(i32::from(MIN_PERCENT)..=i32::from(MAX_PERCENT)).contains(&value)
+            || !stamp.valid(controller, book, self.owner(), current, &dispatch)
+        {
+            return Err(dispatch.complete(Err(SubmitError::Rejected)));
+        }
+        LevelWire {
+            endpoint: Endpoint::NativeScreen(wire),
             value,
         }
         .prepare(controller, book, stamp, current, dispatch)
@@ -361,11 +450,13 @@ impl KeyboardBinding<'_> {
             return Err(dispatch.complete(Err(SubmitError::Rejected)));
         }
         LevelWire {
-            connection: self.connection,
-            destination: self.destination.as_str(),
-            path: keyboard_wire::PATH,
-            interface: keyboard_wire::INTERFACE,
-            method: "SetBrightness",
+            endpoint: Endpoint::Legacy {
+                connection: self.connection,
+                destination: self.destination.as_str(),
+                path: keyboard_wire::PATH,
+                interface: keyboard_wire::INTERFACE,
+                method: "SetBrightness",
+            },
             value,
         }
         .prepare(controller, book, stamp, current, dispatch)

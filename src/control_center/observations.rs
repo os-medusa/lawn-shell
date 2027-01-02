@@ -74,6 +74,26 @@ impl OwnerRevision {
         self.owner
     }
 }
+/// Exact settled native backlight observation for the existing OSD aggregate.
+/// It is not a role or write grant, and cannot be constructed from a level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeBrightnessStamp {
+    owner: OwnerPin,
+    revision: u64,
+}
+impl NativeBrightnessStamp {
+    pub(crate) fn same_owner(self, other: Self) -> bool {
+        self.owner == other.owner
+    }
+
+    #[cfg(feature = "native-backlight")]
+    pub(super) fn from_revision(stamp: OwnerRevision) -> Self {
+        Self {
+            owner: stamp.owner,
+            revision: stamp.revision,
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReadTicket {
     owner: OwnerPin,
@@ -217,6 +237,8 @@ pub enum BookError {
     Exhausted,
     DomainMismatch,
     PrivacyOriginMismatch,
+    #[cfg(feature = "native-backlight")]
+    BrightnessOriginMismatch,
     Invalid(ObservationError),
 }
 impl std::fmt::Display for BookError {
@@ -226,6 +248,10 @@ impl std::fmt::Display for BookError {
             Self::DomainMismatch => f.write_str("Observation domain does not match its owner"),
             Self::PrivacyOriginMismatch => {
                 f.write_str("Privacy snapshot/read and signal origins differ")
+            }
+            #[cfg(feature = "native-backlight")]
+            Self::BrightnessOriginMismatch => {
+                f.write_str("Native brightness requires an exact Framework observation")
             }
             Self::Invalid(error) => write!(f, "{error}"),
         }
@@ -294,8 +320,8 @@ impl WriteTarget {
 }
 #[cfg(feature = "dbus")]
 use crate::osd::controller::LevelLane;
-/// Per-attempt local transport boundary; accepted means actual no-reply send
-/// returned success, not physical value or method execution confirmation.
+/// Per-attempt local transport boundary; accepted means the legacy no-reply
+/// send or native acknowledged method returned success, not physical value.
 #[cfg(feature = "dbus")]
 #[derive(Default)]
 pub(super) struct WriteAttempt(std::sync::atomic::AtomicU8);
@@ -371,6 +397,10 @@ pub struct ObservationBook {
     slots: [Slot; Domain::ALL.len()],
     state: ServiceState,
     stopped: bool,
+    // Select once before the first screen brightness owner of this session.
+    // Losing that owner does not turn a native route into legacy fallback.
+    #[cfg(feature = "native-backlight")]
+    native_brightness: bool,
 }
 impl Default for ObservationBook {
     fn default() -> Self {
@@ -384,6 +414,8 @@ impl Default for ObservationBook {
             slots: std::array::from_fn(|_| Slot::default()),
             state: ServiceState::default(),
             stopped: instance.is_none(),
+            #[cfg(feature = "native-backlight")]
+            native_brightness: false,
         }
     }
 }
@@ -409,6 +441,10 @@ impl ObservationBook {
     }
     fn reset(&mut self) {
         self.session = None;
+        #[cfg(feature = "native-backlight")]
+        {
+            self.native_brightness = false;
+        }
         for slot in &mut self.slots {
             slot.retire_io();
         }
@@ -489,6 +525,44 @@ impl ObservationBook {
     /// actual service/client owner. Clears stale observations before the
     /// replacement owner can report anything.
     pub fn bind_owner(
+        &mut self,
+        session: SessionPin,
+        domain: Domain,
+    ) -> Result<Option<OwnerPin>, BookError> {
+        #[cfg(feature = "native-backlight")]
+        if domain == Domain::Brightness && self.native_brightness {
+            return Ok(None);
+        }
+        self.bind_owner_inner(session, domain)
+    }
+    /// Shared host chooses a single kernel-backlight route before it
+    /// creates any legacy brightness owner for this actual session. This
+    /// local choice grants no system-bus, device or native input authority.
+    /// It never replaces a live owner or falls back on owner loss.
+    #[cfg(feature = "native-backlight")]
+    pub(super) fn bind_native_brightness_owner(
+        &mut self,
+        session: SessionPin,
+    ) -> Result<Option<OwnerPin>, BookError> {
+        let slot = &self.slots[Domain::Brightness.index()];
+        if self.session != Some(session)
+            || slot.owner.is_some()
+            || (!self.native_brightness && slot.generation != 0)
+        {
+            return Ok(None);
+        }
+        self.native_brightness = true;
+        self.bind_owner_inner(session, Domain::Brightness)
+    }
+    #[cfg(feature = "native-backlight")]
+    pub(super) fn native_brightness_owner(&self, owner: OwnerPin) -> bool {
+        owner.domain == Domain::Brightness && self.current(owner) && self.native_brightness
+    }
+    #[cfg(all(feature = "dbus", not(feature = "native-backlight")))]
+    pub(super) fn native_brightness_owner(&self, _: OwnerPin) -> bool {
+        false
+    }
+    fn bind_owner_inner(
         &mut self,
         session: SessionPin,
         domain: Domain,
@@ -617,7 +691,10 @@ impl ObservationBook {
             .is_none_or(|old| {
                 old.cancel.receiver_count() == 0
                     && (!old.unobserved()
-                        || (old.lane == Some(lane) && old.stamp == stamp && old.attempt.accepted()))
+                        || (!self.native_brightness_owner(owner)
+                            && old.lane == Some(lane)
+                            && old.stamp == stamp
+                            && old.attempt.accepted()))
             })
     }
     #[cfg(feature = "dbus")]
@@ -677,6 +754,34 @@ impl ObservationBook {
             && self.slots[ticket.owner.domain.index()].pending == Some(ticket)
     }
     pub fn finish_read(&mut self, ticket: ReadTicket, update: Update) -> Result<bool, BookError> {
+        #[cfg(feature = "native-backlight")]
+        if self.native_brightness_owner(ticket.owner) && matches!(&update, Update::Brightness(_)) {
+            return Err(BookError::BrightnessOriginMismatch);
+        }
+        self.finish_read_inner(ticket, update)
+    }
+    // The native adapter has already verified this exact binding/target and
+    // retains the opaque Framework observation. A guessed scalar is not a
+    // native readback and cannot release the affected write.
+    #[cfg(feature = "native-backlight")]
+    pub(super) fn finish_native_brightness_read(
+        &mut self,
+        ticket: ReadTicket,
+        observed: Option<&lawn_clients::brightness::BacklightObservation>,
+    ) -> Result<bool, BookError> {
+        if !self.native_brightness_owner(ticket.owner) {
+            return Ok(false);
+        }
+        let update = observed.map_or(Update::Unavailable(Domain::Brightness), |actual| {
+            Update::Brightness(BrightnessState {
+                enabled: true,
+                percent: i32::from(actual.percent()),
+            })
+        });
+        self.finish_read_inner(ticket, update)
+    }
+
+    fn finish_read_inner(&mut self, ticket: ReadTicket, update: Update) -> Result<bool, BookError> {
         if !self.ticket_current(ticket) {
             return Ok(false);
         }
@@ -692,6 +797,10 @@ impl ObservationBook {
     pub fn signal(&mut self, owner: OwnerPin, update: Update) -> Result<bool, BookError> {
         if !self.current(owner) {
             return Ok(false);
+        }
+        #[cfg(feature = "native-backlight")]
+        if self.native_brightness_owner(owner) && matches!(&update, Update::Brightness(_)) {
+            return Err(BookError::BrightnessOriginMismatch);
         }
         self.advance(owner)?;
         self.apply(owner.domain, update, false)?;
@@ -711,10 +820,14 @@ impl ObservationBook {
         // Current state is bounded. Move the new value into a candidate
         // rather than cloning unvalidated input; reject only this domain.
         #[cfg(feature = "dbus")]
-        let refresh_write = self.slots[domain.index()]
-            .write
-            .as_ref()
-            .is_some_and(|w| w.unobserved() && w.target.observed_by(&update));
+        let refresh_write = self.slots[domain.index()].write.as_ref().is_some_and(|w| {
+            w.unobserved()
+                    && w.target.observed_by(&update)
+                    // A fresh value after an unacknowledged native send
+                    // cannot prove that the in-flight method won't apply later.
+                    && (!self.owner_pin(domain).is_some_and(|owner| self.native_brightness_owner(owner))
+                        || w.attempt.accepted())
+        });
         let mut candidate = self.state.clone();
         update.apply(&mut candidate);
         if let Err(e) = candidate.validate() {

@@ -86,6 +86,9 @@ pub struct Levels {
     pub sink_name: String,
     pub microphone: Option<SoundLevel>,
     pub brightness: Option<i32>,
+    /// Present only with the actual shared Framework native read's opaque
+    /// owner revision. Legacy observations retain their zero-capable lane.
+    pub native_brightness: Option<crate::control_center::observations::NativeBrightnessStamp>,
     pub keyboard: Option<KeyboardLevel>,
 }
 impl Levels {
@@ -99,6 +102,9 @@ impl Levels {
             .microphone
             .filter(|level| level.volume.is_finite() && level.volume >= 0.0);
         self.brightness = self.brightness.filter(|value| (0..=100).contains(value));
+        if self.brightness.is_none() {
+            self.native_brightness = None;
+        }
         self.keyboard = self
             .keyboard
             .filter(|level| level.maximum > 0 && (0..=level.maximum).contains(&level.value));
@@ -246,6 +252,9 @@ pub struct OsdModel {
     firmware_candidate: Option<(Admission, LevelStamp)>,
     levels: Levels,
     pending: Pending,
+    // Native backlight is not an optimistic cumulative target. A timed-out
+    // presentation or unrelated aggregate level update cannot release it.
+    native_brightness_pending: Option<crate::control_center::observations::NativeBrightnessStamp>,
     settle_since: Option<u64>,
     next_generation: Option<u64>,
     visible: Option<Visible>,
@@ -266,6 +275,7 @@ impl Default for OsdModel {
             firmware_candidate: None,
             levels: Levels::default(),
             pending: Pending::default(),
+            native_brightness_pending: None,
             settle_since: None,
             next_generation: Some(1),
             visible: None,
@@ -335,6 +345,7 @@ impl OsdModel {
             self.firmware_candidate = None;
             self.cut();
             self.clear_pending();
+            self.native_brightness_pending = None;
         }
     }
     pub fn confirmed_levels(&self) -> &Levels {
@@ -373,12 +384,34 @@ impl OsdModel {
         if stamp.epoch != self.highest_source_epoch {
             self.cut();
             self.clear_pending();
+            self.native_brightness_pending = None;
         }
         self.highest_source_epoch = stamp.epoch;
         self.source_revision = stamp.revision;
         self.source_active = true;
         let previous_keyboard_max = self.levels.keyboard.map(|level| level.maximum);
+        let previous_native_brightness = self.levels.native_brightness;
         self.levels = levels.validated();
+        if previous_native_brightness != self.levels.native_brightness {
+            self.pending.brightness = None;
+            self.native_brightness_pending = None;
+            let owner_changed = match (previous_native_brightness, self.levels.native_brightness) {
+                (Some(old), Some(current)) => !old.same_owner(current),
+                (None, None) => false,
+                _ => true,
+            };
+            // A changed native owner must not inherit the original
+            // visible slider/input pin even when the host's aggregate
+            // epoch did not change or the new percentage is identical.
+            if owner_changed
+                && self
+                    .visible
+                    .as_ref()
+                    .is_some_and(|v| v.kind == Kind::Brightness)
+            {
+                self.cut();
+            }
+        }
         // A trusted host may report one firmware event for this exact
         // accepted observation at its current session/output. No event is
         // inferred from a value difference or from an ordinary level report.
@@ -433,6 +466,7 @@ impl OsdModel {
         self.firmware_candidate = None;
         self.levels = Levels::default();
         self.clear_pending();
+        self.native_brightness_pending = None;
         self.cut();
         true
     }
@@ -549,18 +583,36 @@ impl OsdModel {
                 Kind::Microphone
             }
             Control::BrightnessDown | Control::BrightnessUp => {
-                let current = pending.brightness.unwrap_or(self.levels.brightness?);
+                let native = self.levels.native_brightness.is_some();
+                if native && self.native_brightness_pending.is_some() {
+                    return None;
+                }
+                let confirmed = self.levels.brightness?;
+                let current = if native {
+                    confirmed
+                } else {
+                    pending.brightness.unwrap_or(confirmed)
+                };
                 let steps = if control == Control::BrightnessUp {
                     1.0
                 } else {
                     -1.0
                 };
-                let value = (((f64::from(current) / BRIGHTNESS_STEP).round() + steps)
-                    * BRIGHTNESS_STEP)
-                    .round()
-                    .clamp(0.0, 100.0) as i32;
-                pending.brightness = Some(value);
-                effects.push(LevelChange::Brightness(value));
+                // Native writes cannot extinguish the kernel backlight. At
+                // an observed zero, a down key never increases brightness.
+                if !native || control == Control::BrightnessUp || current > 1 {
+                    let minimum = if native { 1.0 } else { 0.0 };
+                    let value = (((f64::from(current) / BRIGHTNESS_STEP).round() + steps)
+                        * BRIGHTNESS_STEP)
+                        .round()
+                        .clamp(minimum, 100.0) as i32;
+                    if !native {
+                        pending.brightness = Some(value);
+                    }
+                    if !native || value != current {
+                        effects.push(LevelChange::Brightness(value));
+                    }
+                }
                 Kind::Brightness
             }
             Control::KeyboardBrightnessDown | Control::KeyboardBrightnessUp => {
@@ -643,6 +695,9 @@ impl OsdModel {
         if submitted {
             self.pending = plan.pending;
             self.settle_since = Some(now);
+            if plan.kind == Kind::Brightness {
+                self.native_brightness_pending = self.levels.native_brightness;
+            }
         }
         Ok(self.present(plan.kind, now, submitted))
     }
@@ -737,11 +792,15 @@ impl OsdModel {
                 }
             }
             Kind::Brightness => {
-                if self.levels.brightness.is_none() {
+                if self.levels.brightness.is_none() || self.native_brightness_pending.is_some() {
                     return Ok(RequestOutcome::Unavailable);
                 }
-                let value = (fraction * 100.0).round() as i32;
-                pending.brightness = Some(value);
+                let native = self.levels.native_brightness.is_some();
+                let minimum = if native { 1 } else { 0 };
+                let value = ((fraction * 100.0).round() as i32).max(minimum);
+                if !native {
+                    pending.brightness = Some(value);
+                }
                 effects.push(LevelChange::Brightness(value));
             }
             Kind::KeyboardBrightness => {
@@ -761,6 +820,9 @@ impl OsdModel {
         self.tick(now);
         self.pending = pending;
         self.settle_since = Some(now);
+        if kind == Kind::Brightness {
+            self.native_brightness_pending = self.levels.native_brightness;
+        }
         Ok(RequestOutcome::Presented {
             kind,
             submitted: true,
@@ -984,13 +1046,23 @@ impl OsdModel {
                 )
             }
             Kind::Brightness => {
-                let value = pending.brightness.unwrap_or(self.levels.brightness?);
+                let confirmed = self.levels.brightness?;
+                let native = self.levels.native_brightness.is_some();
+                let value = if native {
+                    confirmed
+                } else {
+                    pending.brightness.unwrap_or(confirmed)
+                };
                 (
                     Some(f64::from(value) / 100.0),
                     Some(Icon::Brightness),
                     "Display".into(),
                     None,
-                    pending.brightness.is_some(),
+                    if native {
+                        self.native_brightness_pending.is_some()
+                    } else {
+                        pending.brightness.is_some()
+                    },
                     uniform_steps(BRIGHTNESS_STEPS),
                 )
             }
