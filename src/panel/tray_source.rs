@@ -44,6 +44,7 @@ pub struct TraySource {
     epoch: u64,
     signals: std::sync::Weak<signals::SignalLease>,
     signal_lifetime: Option<async_channel::Sender<()>>,
+    signal_setup: signals::SetupGate,
     targets: Option<Targets>,
     pending: Option<PendingRead>,
 }
@@ -94,6 +95,7 @@ impl TraySource {
             epoch: 0,
             signals: Default::default(),
             signal_lifetime: None,
+            signal_setup: signals::SetupGate::new(),
             targets: None,
             pending: None,
         }
@@ -129,6 +131,9 @@ impl TraySource {
     pub(crate) fn retire_scope(&mut self) {
         self.invalidate();
         self.targets = None;
+        if let Some(lease) = self.signals.upgrade() {
+            lease.retire();
+        }
         self.signals = Default::default();
         self.signal_lifetime.take();
     }
@@ -145,6 +150,11 @@ impl TraySource {
         let (targets, rows) = sample.map(|s| (s.targets, s.rows)).unzip();
         self.targets = targets;
         Ok(rows)
+    }
+}
+impl Drop for TraySource {
+    fn drop(&mut self) {
+        self.retire_scope();
     }
 }
 impl TrayRead {
