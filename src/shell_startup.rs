@@ -235,13 +235,41 @@ fn catalog_inputs(
     feature = "native-output-inventory",
     feature = "dbus"
 ))]
+fn optional_catalog_inputs(
+    inputs: Result<CatalogInputs, StartupError>,
+) -> Result<Option<CatalogInputs>, StartupError> {
+    match inputs {
+        Ok(inputs) => Ok(Some(inputs)),
+        Err(
+            error @ (StartupError::MissingUserDirectory
+            | StartupError::MissingDesktopNames
+            | StartupError::InvalidLocale
+            | StartupError::InvalidCatalog(_)),
+        ) => {
+            // Inputs failed before reserving a registry owner. Leave the
+            // catalogue unobserved, not an empty or fabricated snapshot.
+            eprintln!("Lawn Shell: application catalogue unavailable: {error}");
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(all(
+    feature = "native-frame-presentation",
+    feature = "native-output-inventory",
+    feature = "dbus"
+))]
 pub(crate) fn install_supervised_catalog(cx: &mut App) -> Result<(), StartupError> {
     // Called only after observing two actual accepted roots on the same
-    // qualified session. Reuse the single ShellModules registry owner.
-    let inputs = catalog_inputs(
-        desktop_names(&GraphicalEnvironment::detect())?,
-        selected_home().as_deref(),
-    )?;
+    // qualified session. Catalog input preflight is peripheral; the existing
+    // role/geometry/owner transaction remains mandatory. No retry or second
+    // catalogue; actual registry attachment failures still terminate.
+    let inputs = desktop_names(&GraphicalEnvironment::detect())
+        .and_then(|desktops| catalog_inputs(desktops, selected_home().as_deref()));
+    let Some(inputs) = optional_catalog_inputs(inputs)? else {
+        return Ok(());
+    };
     crate::catalog_runtime::start_supervised(cx, inputs).map_err(StartupError::CatalogAttachment)
 }
 
@@ -394,5 +422,58 @@ impl ProductionStartup {
             lifetime.lifecycle = Some(observer);
             attach(cx, catalog, failure, reader)
         })
+    }
+}
+
+#[cfg(all(
+    test,
+    feature = "native-frame-presentation",
+    feature = "native-output-inventory",
+    feature = "dbus"
+))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn absent_catalog_preflight_leaves_the_source_unobserved() {
+        for failure in [
+            StartupError::MissingUserDirectory,
+            StartupError::MissingDesktopNames,
+            StartupError::InvalidLocale,
+            StartupError::InvalidCatalog(io::Error::new(io::ErrorKind::InvalidInput, "roots")),
+        ] {
+            assert!(optional_catalog_inputs(Err(failure)).unwrap().is_none());
+        }
+        let empty = CatalogInputs {
+            desktop_roots: vec!["/usr/share/applications".into()],
+            bundle_roots: vec![],
+            desktops: vec!["Lawn".into()],
+            language: "C".into(),
+            self_entries: vec![CLASSIC_ID.into()],
+        };
+        assert!(empty.validate().is_ok());
+        let verified = optional_catalog_inputs(Ok(empty)).unwrap().unwrap();
+        assert_eq!(verified.desktops, ["Lawn"]);
+        assert_eq!(
+            verified.desktop_roots,
+            [PathBuf::from("/usr/share/applications")]
+        );
+    }
+
+    #[test]
+    fn native_and_single_registry_failures_remain_terminal() {
+        for failure in [
+            StartupError::NativeHostRetired,
+            StartupError::SupervisedMappingUnavailable,
+            StartupError::SupervisedPublisherUnavailable,
+            StartupError::PassiveRootsUnavailable,
+            HostError::AlreadyInstalled.into(),
+            StartupError::CatalogAttachment(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "registry",
+            )),
+        ] {
+            assert!(optional_catalog_inputs(Err(failure)).is_err());
+        }
     }
 }

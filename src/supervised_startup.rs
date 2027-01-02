@@ -237,6 +237,49 @@ async fn refresh(
     Err(StartupError::SupervisedMappingUnavailable)
 }
 
+// Re-read the actual original native windows. A replaced receipt, an
+// accepted role on a different root, or a prior successful stage is not
+// a live accepted pair.
+#[cfg(feature = "dbus")]
+fn accepted_pair_current(
+    pair: &crate::scoped_views::OpenRoots,
+    panel: &gpui::LawnPassiveRoleObservation,
+    dock: &gpui::LawnPassiveRoleObservation,
+    cx: &mut App,
+) -> bool {
+    use gpui::LawnPassiveRoleStatus::Accepted;
+    pair.observe(cx).is_some_and(|[p, d]| {
+        &p == panel && &d == dock && p.status() == Some(Accepted) && d.status() == Some(Accepted)
+    })
+}
+
+#[cfg(feature = "dbus")]
+fn required_geometry_current(
+    host: &LawnShellHostObservation,
+    receipt: &gpui::LawnGeometryObservation,
+    publication: &gpui::LawnGeometryPublication,
+    q: &Qualified,
+    cx: &App,
+) -> bool {
+    host.status() == Some(LawnShellHostStatus::Current)
+        && receipt.host() == host
+        && matches!(receipt.state(), Some(gpui::LawnGeometryState::Published(current)) if current == publication)
+        && q.panel.geometry(cx).is_some()
+        && q.dock.geometry(cx).is_some()
+}
+
+// The inherited HostRoute has no successful exit/ordinary-stop handshake
+// of its own. The controller task reports actual failure through the first
+// error sink; a renderer loop that stops before that task can report is
+// still a failed lifecycle, even if both roots were accepted earlier.
+fn unreported_loop_exit(entered: bool) -> StartupError {
+    if entered {
+        StartupError::PassiveRootsUnavailable
+    } else {
+        StartupError::NativeConnectionUnavailable
+    }
+}
+
 #[cfg(feature = "dbus")]
 async fn active(
     host: LawnShellHostObservation,
@@ -345,38 +388,84 @@ async fn active(
     };
     let panel = q.panel.clone();
     let dock = q.dock.clone();
+    panel.set_facts_current(false);
+    dock.set_facts_current(false);
+    let entry_deadline = std::time::Instant::now() + Duration::from_secs(8);
     let outcome = async {
-        cx.update(crate::shell_startup::install_supervised_catalog)?;
-        entered.set(true);
+        let mut catalog_attempted = false;
         loop {
-            let changed = or(
-                async {
-                    or(receipt.invalidated(), q.panel.inventory_changed()).await;
-                    Ok(())
-                },
-                async {
-                    match transport.changed().await {
-                        Change::Geometry(_) => Ok(()),
-                        _ => Err(StartupError::SupervisedPublisherUnavailable),
-                    }
-                },
-            );
-            let loss = || async {
-                or(p.invalidated(), d.invalidated()).await;
-                Err(StartupError::PassiveRootsUnavailable)
-            };
-            or(loss(), changed).await?;
+            if !cx.update(|app| accepted_pair_current(&pair, &p, &d, app)) {
+                return Err(StartupError::PassiveRootsUnavailable);
+            }
+            if receipt.host() != &host {
+                return Err(StartupError::SupervisedPublisherUnavailable);
+            }
+
+            // The accepted native roots are necessary, but never a ready
+            // claim. Required geometry can be replaced by the same checked
+            // publisher during startup; none of the view readers is awaited.
+            let mut current =
+                cx.update(|app| required_geometry_current(&host, &receipt, &publication, &q, app));
+            if current && !catalog_attempted {
+                cx.update(crate::shell_startup::install_supervised_catalog)?;
+                catalog_attempted = true;
+                if !cx.update(|app| accepted_pair_current(&pair, &p, &d, app)) {
+                    return Err(StartupError::PassiveRootsUnavailable);
+                }
+                // Catalog setup is not a native receipt. A concurrent change
+                // must pass the existing bounded geometry refresh instead of
+                // borrowing the pre-catalog proof or starting another reader.
+                current = cx.update(|app| {
+                    required_geometry_current(&host, &receipt, &publication, &q, app)
+                });
+            }
+            if current {
+                panel.set_facts_current(true);
+                dock.set_facts_current(true);
+                entered.set(true); // historical acceptance, not presentation
+                let changed = or(
+                    async {
+                        or(receipt.invalidated(), q.panel.inventory_changed()).await;
+                        Ok(())
+                    },
+                    async {
+                        match transport.changed().await {
+                            Change::Geometry(_) => Ok(()),
+                            _ => Err(StartupError::SupervisedPublisherUnavailable),
+                        }
+                    },
+                );
+                let loss = || async {
+                    or(p.invalidated(), d.invalidated()).await;
+                    Err(StartupError::PassiveRootsUnavailable)
+                };
+                or(loss(), changed).await?;
+            }
+
+            // If the geometry is already stale, do not wait for a new
+            // unrelated event: renew the actual original publisher now, with
+            // the same existing bounded timeout/retry and exact root identity.
             panel.set_facts_current(false);
             dock.set_facts_current(false);
-            if cx.update(|app| pair.observe(app)).is_none() {
+            if !cx.update(|app| accepted_pair_current(&pair, &p, &d, app)) {
                 return Err(StartupError::PassiveRootsUnavailable);
+            }
+            let refresh_budget = if entered.get() {
+                Duration::from_secs(8)
+            } else {
+                // A rapid sequence of apparent settlements must not restart
+                // the initial required-enter deadline indefinitely.
+                entry_deadline.saturating_duration_since(std::time::Instant::now())
+            };
+            if refresh_budget.is_zero() {
+                return Err(StartupError::SupervisedMappingUnavailable);
             }
             revoke(q.scope, cx);
             drop(watch); // One live companion child on the original exact manager.
             let updated = or(
                 async {
                     or(or(p.invalidated(), d.invalidated()), async {
-                        async_io::Timer::after(Duration::from_secs(8)).await;
+                        async_io::Timer::after(refresh_budget).await;
                     })
                     .await;
                     Err(StartupError::SupervisedMappingUnavailable)
@@ -389,11 +478,8 @@ async fn active(
                 return Err(StartupError::SupervisedPublisherUnavailable);
             };
             publication = next.clone();
-            panel.set_facts_current(true);
-            dock.set_facts_current(true);
-            if cx.update(|app| pair.observe(app)).is_none() {
-                return Err(StartupError::PassiveRootsUnavailable);
-            }
+            // Keep facts withdrawn until the next iteration rechecks both
+            // exact accepted windows and the actual renewed geometry.
         }
     }
     .await;
@@ -454,16 +540,24 @@ pub fn run() -> Result<(), StartupError> {
             Ok(())
         },
     )?;
-    if entered.get() {
-        Ok(())
-    } else {
-        Err(StartupError::NativeConnectionUnavailable)
-    }
+    Err(unreported_loop_exit(entered.get()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unreported_host_loop_exit_never_borrows_prior_role_acceptance() {
+        assert!(matches!(
+            unreported_loop_exit(false),
+            StartupError::NativeConnectionUnavailable
+        ));
+        assert!(matches!(
+            unreported_loop_exit(true),
+            StartupError::PassiveRootsUnavailable
+        ));
+    }
 
     #[test]
     fn launch_hint_is_not_authentication_and_tokens_are_never_consumed_by_shell() {
