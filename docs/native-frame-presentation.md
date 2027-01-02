@@ -15,24 +15,39 @@ Toolkit follows `main` for development; a native build must use the exact
 Toolkit commit recorded in the canonical generated or retained Shell lock,
 **not** the latest branch tip after resolution. Resolve once for a new build;
 for reproducing a previous build, restore its exact source-bound lock.
-The reviewed Toolkit reference `dad1b86a272acdc44d919b4146a18a9580397428` (tree
-`8b2fcccc350709d54853daa3398bf335f606a5a2`) includes the helper, the three
+The reviewed Toolkit reference `bf33eff07cdb82eb21795d3be291418e5d65b65c` (tree
+`320c7d27ce352d8784bd396bb35a1a9968c4e64a`) includes the helper, the three
 unchanged presentation patches for GPUI Fast presentation, exact output,
 LayerShell configure, host lifecycle and advisory display instance labels
 through GPUI `f837203be3caff8a9a70466ecb0fb8f4c0e8a80c`, and two separate local
 route-observation patches derived from reviewed GPUI candidate tree
-`b2736899a208ff7612441d8afc3f56eb5f6c48c2` on that parent. The latter is a
-local release-overlay delta, not a published GPUI commit or registry release.
+`b2736899a208ff7612441d8afc3f56eb5f6c48c2` on that parent. After that route delta,
+the Linux constructor-cleanup patch derives from reviewed GPUI candidate tree
+`2234331b70098022f52f41452714faaad2010b24` on the route tree. Both are local
+release-overlay deltas, not published GPUI commits or registry releases.
 The exact current rendering connection can report its actual named or
 inherited socket route; this observation alone neither authenticates the
 session or supervisor nor grants roles, input or permissions. No connection
 selection, fallback or credential handling changes in these local patches.
+The constructor delta holds the native root, role and extensions in a temporary
+owner until renderer construction succeeds, releases unfinished objects on
+failure, and retains the fractional-scale object until normal teardown. It does
+not change successful request/render order or enable a new startup or role path.
 The helper verifies the original 0.1.24 registry archive bytes against its own
-immutable SHA-256 constants, independently verifies both local patch byte
+immutable SHA-256 constants, independently verifies all three local patch byte
 checksums and applies each patch without fuzz. Both native features are required by a
 production native host; the commands below retain the existing opt-in
 feedback-only validation scope. Historical hosted evidence below applies to
 its original exact tree and older dependency pin, not this newer pin.
+
+The ordinary native lib/bin check of the constructor delta used Rust 1.101.0,
+Shell `4bcb1151e5b771888dcf9e47192fb49725dc9ff1` (tree
+`d7296d42ff23b25196e7b0710be90b2768fd24fa`) and the previously resolved Toolkit
+`dad1b86a272acdc44d919b4146a18a9580397428` plus the isolated cleanup overlay.
+The published `bf33eff` helper reconstructs the exact same 326 files, including
+file modes and contents. This distinguishes that compile evidence from resolving
+and compiling a fresh canonical/derived lock with the published Toolkit revision
+and this Shell source; it is not a runtime or installed-session qualification.
 The original archive hashes are:
 
 | Crate | SHA-256 |
@@ -49,12 +64,15 @@ canonical bundle (`Cargo.lock`, `source.sha`, `source.tree`,
 and exact lock bytes, never relabel another lock with the current source.
 Otherwise create one new lock and preserve its bundle. The
 qualified Toolkit helper/patch set below does not need a Toolkit lock. Review
-changes to all six files before updating the immutable overlay guard. The
+changes to all seven files before updating the immutable overlay guard. The
 additional patch checksums are
 `b844f7b5130f84909e299ce76ecb2ede7459ea2400a26873e636e493c059dbfd`
 (`gpui-fast`) and
 `dca3b10dcc6a24c41c2a19a71e7408b99d5ce41cb2847a7df0b6f4935cf8f00d`
-(`gpui-fast-linux`); the original archive hashes above remain unchanged.
+(`gpui-fast-linux` route observation), and
+`b6091dc0995c9c2ac6897439fb10f4c28262a378edea386302e652f0e19dd127`
+(`gpui-fast-linux` constructor cleanup); the original archive hashes above
+remain unchanged.
 
 ```sh
 set -eu
@@ -95,9 +113,10 @@ test "$(git -C "$trial/toolkit" rev-parse HEAD)" = "$toolkit_rev"
 overlay_files=$(git -C "$trial/toolkit" ls-tree -r HEAD -- scripts/prepare-gpui-presentation.py \
   patches/gpui-fast-0.1.24-presentation.patch patches/gpui-fast-linux-0.1.24-presentation.patch \
   patches/gpui-fast-wgpu-0.1.24-presentation.patch \
-  patches/gpui-fast-0.1.24-route-observation.patch patches/gpui-fast-linux-0.1.24-route-observation.patch)
+  patches/gpui-fast-0.1.24-route-observation.patch patches/gpui-fast-linux-0.1.24-route-observation.patch \
+  patches/gpui-fast-linux-0.1.24-window-init.patch)
 test "$(printf '%s\n' "$overlay_files" | sha256sum | cut -d' ' -f1)" = \
-  128096d65fa2e0aacd74f66453dcee10460e17dc5e2b77375477912ee2cf33c9
+  4bc29de0b1c33a40784b2c9c8296a5d031592662a96bb13554ca93abf22dbc97
 # The pinned helper verifies archive bytes. Independently require that the
 # canonical Shell lock selects the same upstream registry archives.
 python3 - "$trial/canonical/Cargo.lock" <<'PY'
@@ -123,7 +142,8 @@ cargo fetch --locked --target x86_64-unknown-linux-gnu
 cmp Cargo.lock "$trial/canonical/Cargo.lock"
 # Only the disposable lock changes. The new overlay adds one direct
 # gpui-fast-linux edge to the already resolved wayland-scanner package for
-# generating the read-only display-instance protocol; no package/version drift.
+# generating the read-only display-instance protocol; route observation and
+# constructor cleanup add no dependency edge. No package/version drift.
 cargo --config "$trial/overlay/patch.toml" metadata --offline --format-version=1 \
   --filter-platform x86_64-unknown-linux-gnu \
   --features native-frame-presentation,ui-tests,dbus-tests > "$trial/metadata.json"
