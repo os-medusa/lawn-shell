@@ -33,7 +33,7 @@ pub enum StartupError {
     NativeHostInactive,
     NativeHostRetired,
     NativeHostTimedOut,
-    NativeRolesUnavailable,
+    SupervisedMappingUnavailable,
     NativeConnectionUnavailable,
     NativeContractUnavailable,
 }
@@ -56,7 +56,7 @@ impl std::fmt::Display for StartupError {
             Self::NativeHostInactive => f.write_str("the compositor reports the Shell host is inactive"),
             Self::NativeHostRetired => f.write_str("the original Shell host or render connection was retired"),
             Self::NativeHostTimedOut => f.write_str("the compositor did not report a Shell host state before the startup deadline"),
-            Self::NativeRolesUnavailable => f.write_str("Shell host observed, but scoped Dock and Panel surface setup is not available"),
+            Self::SupervisedMappingUnavailable => f.write_str("Shell host observed, but no verified display mapping is available for Dock and Panel"),
             Self::NativeConnectionUnavailable => {
                 f.write_str("required Wayland render connection unavailable")
             }

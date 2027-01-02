@@ -18,6 +18,11 @@ pub mod shell_startup;
     feature = "native-output-inventory"
 ))]
 pub mod scoped_host;
+#[cfg(all(
+    feature = "native-frame-presentation",
+    feature = "native-output-inventory"
+))]
+pub mod scoped_roots;
 
 #[cfg(all(
     feature = "native-frame-presentation",

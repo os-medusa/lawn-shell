@@ -27,6 +27,16 @@ pub fn options(
     height: u32,
     metrics: DockMetrics,
 ) -> Option<WindowOptions> {
+    options_on(Some(display), settings, width, height, metrics)
+}
+
+pub(crate) fn options_on(
+    display: Option<DisplayId>,
+    settings: DockOptions,
+    width: u32,
+    height: u32,
+    metrics: DockMetrics,
+) -> Option<WindowOptions> {
     if width == 0
         || height == 0
         || width > 32_768
@@ -61,7 +71,7 @@ pub fn options(
             margin: None,
             keyboard_interactivity: KeyboardInteractivity::None,
         }),
-        display_id: Some(display),
+        display_id: display,
         titlebar: None,
         focus: false,
         show: true,

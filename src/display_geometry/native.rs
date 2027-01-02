@@ -36,9 +36,20 @@ pub type NativeBarrier = Pin<Box<dyn Future<Output = BarrierReceipt>>>;
 pub struct NativeGeometry {
     gate: GeometryGate,
     association: Option<Association>,
+    #[cfg(feature = "native-frame-presentation")]
+    supervised: Option<(Scope, gpui::LawnShellHostObservation)>,
     // Keep the real snapshot and exact G2 ticket, not just copied numeric
     // tokens. The gate owns all geometry state and mapping pins.
-    retained: Option<(ReadTicket, OutputInventory)>,
+    retained: Option<Retained>,
+}
+
+// The sole sender lives exactly as long as the G1/barrier/G2 association.
+// Dropping it wakes all windows, including when only the bus mapping changed.
+struct Retained {
+    second: ReadTicket,
+    snapshot: OutputInventory,
+    withdrawn: async_channel::Receiver<()>,
+    _lifetime: async_channel::Sender<()>,
 }
 
 fn valid_label(s: &str) -> bool {
@@ -63,6 +74,55 @@ impl NativeGeometry {
     /// connection. A caller may not derive Scope from public correlation
     /// labels or use this operation to authorize a role.
     pub fn bind_verified(&mut self, scope: Scope, instance: String, seat: String) -> bool {
+        #[cfg(feature = "native-frame-presentation")]
+        if self
+            .supervised
+            .as_ref()
+            .is_some_and(|(bound, _)| *bound == scope)
+        {
+            // An ordinary binding cannot extend or replace a scoped mapping.
+            return false;
+        }
+        self.bind_labels(scope, instance, seat)
+    }
+
+    /// For the supervised session owner only, after it has independently
+    /// verified the bus publisher against this exact native manager. Capture
+    /// the manager before G1: never upgrade an already retained mapping.
+    #[cfg(feature = "native-frame-presentation")]
+    pub fn bind_verified_supervised(
+        &mut self,
+        scope: Scope,
+        instance: String,
+        seat: String,
+        host: &gpui::LawnShellHostObservation,
+        cx: &App,
+    ) -> bool {
+        if self.association.is_some()
+            || host.status() != Some(gpui::LawnShellHostStatus::Current)
+            || crate::shell_modules::ShellModules::scoped_host_observation(cx)
+                .ok()
+                .as_ref()
+                != Some(host)
+            || !self.bind_labels(scope, instance, seat)
+        {
+            return false;
+        }
+        self.supervised = Some((scope, host.clone()));
+        true
+    }
+
+    #[cfg(feature = "native-frame-presentation")]
+    pub(crate) fn belongs_to(&self, scope: Scope, host: &gpui::LawnShellHostObservation) -> bool {
+        self.current_scope(scope)
+            && self.supervised.as_ref().is_some_and(|(original, manager)| {
+                *original == scope
+                    && manager == host
+                    && host.status() == Some(gpui::LawnShellHostStatus::Current)
+            })
+    }
+
+    fn bind_labels(&mut self, scope: Scope, instance: String, seat: String) -> bool {
         let next = Association {
             scope,
             instance,
@@ -293,7 +353,13 @@ impl NativeGeometry {
         };
         let result = self.gate.finish_roundtrip(ticket, inventory, turn);
         if let Step::Next(second) = result {
-            self.retained = Some((second, snapshot));
+            let (_lifetime, withdrawn) = async_channel::bounded(1);
+            self.retained = Some(Retained {
+                second,
+                snapshot,
+                withdrawn,
+                _lifetime,
+            });
             Step::Next(second)
         } else {
             result
@@ -310,13 +376,14 @@ impl NativeGeometry {
         if !self.read_matches(ticket, &read) {
             return self.reject_identity(ticket, read.revision);
         }
-        let Some((_, snapshot)) = self
+        let Some(retained) = self
             .retained
             .as_ref()
-            .filter(|(expected, _)| *expected == ticket)
+            .filter(|retained| retained.second == ticket)
         else {
             return self.reject_read(ticket, turn);
         };
+        let snapshot = &retained.snapshot;
         // Even when the native snapshot became stale before its callback,
         // consume the exact G2 through the existing gate: this records the
         // source revision/positive withdrawal first and only then rejects a
@@ -353,7 +420,8 @@ impl NativeGeometry {
         output_incarnation: u64,
         cx: &App,
     ) -> Option<NativeTarget<'_>> {
-        let (_, snapshot) = self.retained.as_ref()?;
+        let retained = self.retained.as_ref()?;
+        let snapshot = &retained.snapshot;
         if !snapshot_current(snapshot, cx) {
             return None;
         }
@@ -372,6 +440,7 @@ impl NativeGeometry {
             row,
             resource: &native.target,
             revision: snapshot.revision(),
+            withdrawn: &retained.withdrawn,
         })
     }
 }
@@ -385,9 +454,16 @@ pub struct NativeTarget<'a> {
     row: &'a OutputRow,
     resource: &'a WaylandOutputToken,
     revision: &'a WaylandOutputRevision,
+    withdrawn: &'a async_channel::Receiver<()>,
 }
 
 impl NativeTarget<'_> {
+    /// Ends on withdrawal of this exact retained geometry mapping, even if
+    /// the Wayland inventory revision itself is unchanged.
+    pub(crate) fn mapping_withdrawn(&self) -> async_channel::Receiver<()> {
+        self.withdrawn.clone()
+    }
+
     /// Verbatim source logical row, including primary flag and exact geometry.
     pub fn row(&self) -> &OutputRow {
         self.row
@@ -396,5 +472,40 @@ impl NativeTarget<'_> {
     /// Exact borrowed native target and revision retained through G2.
     pub fn native_identity(&self) -> (&WaylandOutputToken, &WaylandOutputRevision) {
         (self.resource, self.revision)
+    }
+}
+
+#[cfg(all(test, feature = "native-frame-presentation"))]
+mod supervised_binding_tests {
+    use super::*;
+    use gpui::{LawnShellHostStatus, WaylandConnectionRoute, WaylandLifetimeOwner};
+
+    #[test]
+    fn an_ordinary_scope_or_replacement_manager_cannot_use_a_scoped_mapping() {
+        let scope = Scope {
+            generation: 1,
+            session: 1,
+            dbus_owner: 1,
+            wayland_connection: 1,
+        };
+        let mut geometry = NativeGeometry::default();
+        assert!(geometry.bind_verified(scope, "one".into(), "seat0".into()));
+        let transport = WaylandLifetimeOwner::default();
+        let renderer =
+            transport.connection_with_route(|| true, Some(WaylandConnectionRoute::InheritedSocket));
+        let mut old = WaylandLifetimeOwner::default();
+        let first = old.lawn_shell_host(&renderer, LawnShellHostStatus::Current, || true);
+        assert!(!geometry.belongs_to(scope, &first));
+        geometry.supervised = Some((scope, first.clone()));
+        assert!(geometry.belongs_to(scope, &first));
+        assert!(!geometry.bind_verified(scope, "one".into(), "seat0".into()));
+        let next = WaylandLifetimeOwner::default();
+        let other = next.lawn_shell_host(&renderer, LawnShellHostStatus::Current, || true);
+        assert!(!geometry.belongs_to(scope, &other));
+        drop(old.retire());
+        assert!(!geometry.belongs_to(scope, &first));
+        assert!(!geometry.belongs_to(scope, &other));
+        assert!(geometry.revoke(scope));
+        assert!(!geometry.belongs_to(scope, &first));
     }
 }

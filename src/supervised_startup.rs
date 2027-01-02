@@ -28,7 +28,7 @@ fn preflight(has_route: bool, has_token: bool) -> Result<(), StartupError> {
 fn handshake(status: Option<LawnShellHostStatus>) -> Result<(), StartupError> {
     match status {
         Some(LawnShellHostStatus::Awaiting) => Ok(()),
-        Some(LawnShellHostStatus::Current) => Err(StartupError::NativeRolesUnavailable),
+        Some(LawnShellHostStatus::Current) => Err(StartupError::SupervisedMappingUnavailable),
         Some(LawnShellHostStatus::Inactive) => Err(StartupError::NativeHostInactive),
         Some(LawnShellHostStatus::Retired) | None => Err(StartupError::NativeHostRetired),
     }
@@ -121,7 +121,7 @@ mod tests {
         assert!(handshake(Some(Awaiting)).is_ok());
         assert!(matches!(
             handshake(Some(Current)),
-            Err(StartupError::NativeRolesUnavailable)
+            Err(StartupError::SupervisedMappingUnavailable)
         ));
         assert!(matches!(
             handshake(Some(Inactive)),

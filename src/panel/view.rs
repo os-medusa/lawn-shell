@@ -50,6 +50,10 @@ pub fn passive_clock_strip(clock: &ClockPresentation, window: &Window, cx: &App)
 /// True LayerShell, opposing left/right anchors with requested width zero
 /// delegate output width to compositor. No simulated global position.
 pub fn options(display: DisplayId) -> WindowOptions {
+    options_on(Some(display))
+}
+
+pub(crate) fn options_on(display: Option<DisplayId>) -> WindowOptions {
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds {
             origin: point(px(0.), px(0.)),
@@ -64,7 +68,7 @@ pub fn options(display: DisplayId) -> WindowOptions {
             margin: None,
             keyboard_interactivity: KeyboardInteractivity::None,
         }),
-        display_id: Some(display),
+        display_id: display,
         titlebar: None,
         focus: false,
         show: true,

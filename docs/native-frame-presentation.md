@@ -15,8 +15,8 @@ Toolkit follows `main` for development; a native build must use the exact
 Toolkit commit recorded in the canonical generated or retained Shell lock,
 **not** the latest branch tip after resolution. Resolve once for a new build;
 for reproducing a previous build, restore its exact source-bound lock.
-The reviewed Toolkit reference `41ed220be995fd63cb1de55a336fc7225eeef865` (tree
-`fc93f8a70fda274e6f2b03eec29bae7363fd7277`) includes the helper, the three
+The reviewed Toolkit reference `c2fc4162ca56075efa8a9e961c812b46a729c7ab` (tree
+`21f266f11ebc4bb1aa131abe8965dcb47bbd6c78`) includes the helper, the three
 unchanged presentation patches for GPUI Fast presentation, exact output,
 LayerShell configure, host lifecycle and advisory display instance labels
 through GPUI `f837203be3caff8a9a70466ecb0fb8f4c0e8a80c`, and two separate local
@@ -36,7 +36,11 @@ not change successful request/render order. Finally, the two scoped-host patches
 observe the canonical manager only on the existing inherited renderer. They do
 not prepare roles, expose child services or grant authority. The separate inherited-startup
 patches prohibit named fallback and subsequent windowing-mode changes for the
-supervised executable without changing ordinary applications.
+supervised executable without changing ordinary applications. The final passive-role
+patches prepare a typed Dock or Panel on that renderer before assigning the native
+window role. Shell requires the designated output from a verified mapping, watches
+withdrawal of that mapping and of the native role, and does not infer readiness
+from opening a passive window.
 The helper verifies the original 0.1.24 registry archive bytes against its own
 immutable SHA-256 constants, independently verifies the additional local patch byte
 checksums and applies each patch without fuzz. Both native features are required by a
@@ -68,7 +72,7 @@ canonical bundle (`Cargo.lock`, `source.sha`, `source.tree`,
 and exact lock bytes, never relabel another lock with the current source.
 Otherwise create one new lock and preserve its bundle. The
 qualified Toolkit helper/patch set below does not need a Toolkit lock. Review
-changes to all eleven files before updating the immutable overlay guard. The
+changes to all thirteen files before updating the immutable overlay guard. The
 additional patch checksums are
 `b844f7b5130f84909e299ce76ecb2ede7459ea2400a26873e636e493c059dbfd`
 (`gpui-fast`) and
@@ -120,9 +124,10 @@ overlay_files=$(git -C "$trial/toolkit" ls-tree -r HEAD -- scripts/prepare-gpui-
   patches/gpui-fast-0.1.24-route-observation.patch patches/gpui-fast-linux-0.1.24-route-observation.patch \
   patches/gpui-fast-linux-0.1.24-window-init.patch \
   patches/gpui-fast-0.1.24-shell-host-observation.patch patches/gpui-fast-linux-0.1.24-shell-host-observation.patch \
-  patches/gpui-fast-0.1.24-inherited-startup.patch patches/gpui-fast-linux-0.1.24-inherited-startup.patch)
+  patches/gpui-fast-0.1.24-inherited-startup.patch patches/gpui-fast-linux-0.1.24-inherited-startup.patch \
+  patches/gpui-fast-0.1.24-passive-role.patch patches/gpui-fast-linux-0.1.24-passive-role.patch)
 test "$(printf '%s\n' "$overlay_files" | sha256sum | cut -d' ' -f1)" = \
-  76d57418e6b776e98174d7a2a27bb45b807cb18e5e24eb099747485fdc7240ae
+  97c1c65ade52af97b06e2fc917c2008f9da47776353df7982be8aac222ce67d5
 # The pinned helper verifies archive bytes. Independently require that the
 # canonical Shell lock selects the same upstream registry archives.
 python3 - "$trial/canonical/Cargo.lock" <<'PY'
